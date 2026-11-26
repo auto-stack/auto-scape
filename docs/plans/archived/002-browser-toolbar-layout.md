@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-002
-status: reviewed
+status: archived
 feature_name: 浏览器页签与导航工具栏布局
 author: [Codex]
 created_at: 2026-11-26
 updated_at: 2026-11-26
 plan_revision: 1
-current_step: 3
+current_step: 4
 total_steps: 4
 supersedes_spec_components: [docs/specs/auto-shell.md]
 new_spec_components: []
@@ -34,7 +34,7 @@ AutoScape 默认 `.at` 外壳、ACE AV、AGE/AutoUI 原生渲染。工作树 `D:
 
 ## 4. 需求分析与背景调查
 
-用户授权实现所列四项调整。AutoScape PLAN-001 已归档，默认 `.at` 外壳是本次改动入口。图片用作操作布局参考。当前产品合同见 [外壳规范](../specs/auto-shell.md)。
+用户授权实现所列四项调整。AutoScape PLAN-001 已归档，默认 `.at` 外壳是本次改动入口。图片用作操作布局参考。当前产品合同见 [外壳规范](../../specs/auto-shell.md)。
 
 ## 5. 详细设计
 
@@ -67,7 +67,7 @@ AutoScape 默认 `.at` 外壳、ACE AV、AGE/AutoUI 原生渲染。工作树 `D:
   - owner_stage: work。依赖 T-01。AC-01、AC-02。
 - [x] T-03 复审核对冻结实现与规范
   - owner_stage: review。依赖 T-02。AC-03。
-- [ ] T-04 落地并归档
+- [x] T-04 落地并归档
   - owner_stage: merge。依赖 T-03。AC-04。
 
 ## 9. 复审记录
@@ -81,6 +81,10 @@ AutoScape 默认 `.at` 外壳、ACE AV、AGE/AutoUI 原生渲染。工作树 `D:
 - 520 DIP 真窗通过 Computer Use 直接点击三点按钮和「新建页签」。画面验证第一页签行、第二行导航地址及工具列，菜单呈纵向浮层。点击菜单项后 2→3 页签且菜单收起。
 
 2026-11-26 · stage: review · r1 · outcome: pass · reviewed_commit `b1bd1d2a9232653edccb836e8a6ca7bde67a7f58`。实施会话内按实际 diff、状态证据与独立窗口操作核验。AC-01、AC-02 通过，检查 SD-01 规则及未改动的依赖锁。现有上游告警保留，无 AutoScape 新告警。next: merge。
+
+2026-11-26 · stage: merge · r1 · outcome: delivered。经审 `b1bd1d2` 已快进到本地 `main`。主检出通过 `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` 物化固定依赖并锁定构建（Cargo 5m07s），生成 `D:/autostack/auto-scape/target/debug/auto-scape.exe`，SHA-256 `d4a758a1c5cab1846db84902465001dd01455c95baba1005fc73652756650e65`。装配版本用 `--script 2:newtab --min-frames 12 --exit-on-script` 启动真实窗口，`.at` 外壳 14 帧、2 页签、退出和清理成功。ACK SD-01 落于 `docs/specs/auto-shell.md`，计划归档。正常启动所需的固定源码留在主检出程序的 `target/auto-os/33f508782bb0/`。
+
+收尾核验通过。5 个专属及依赖工作树均通过 reparse point 扫描，已移除工作树、开发分支及空组目录。验收原件目录 `D:/autostack/plan-artifacts/auto-scape/plan-002/` 共 56 个文件、18,759,291 字节，应用进程已退出，终端策略拒绝递归删除，登记为暂留。证据已折叠至本计划，可由 AutoScape 维护者清理该专属目录。
 
 ## 10. 待澄清事项
 
