@@ -1,5 +1,7 @@
 # AutoScape 浏览器外壳
 
+> [PLAN-003](../../plans/003-native-shell-visual-design.md) 为后继视觉适配草案。[界面参考图](images/autoscape-native-shell-reference.png) 给出靛蓝选中页签、线性导航图标、右侧分组浮层及 Gallery 的视觉层级。实施要求与验收见计划。
+
 > [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 调整了产品顶部布局。页签在第一行，第二行从左到右为导航图标、地址框和工具栏，右端三点按钮展开纵向菜单。实际布局与主题合同见 [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)。下方保留 1118 的设计和验证背景。
 
 > 2026-11-26 · 产品设计归 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。窗口创建与合成继续使用现有宿主。

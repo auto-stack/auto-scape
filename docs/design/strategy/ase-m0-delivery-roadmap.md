@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-26 · r13 · 路线正文迁至 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
+> 2026-11-26 · r14 · 路线正文迁至 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -49,6 +49,8 @@ M0 不切换现有 Gallery 默认入口，不启动专用 HTTP 服务，不修�
 | [1128：AutoScape 原生 Gallery 首批整合](../../../../auto-lang/docs/plans/archive/1128-autoscape-native-gallery-first-integration.md) | 七区同窗打开原 013 Todo、按需装载、持久化和真实教程/源码版本核验 | 已归档 8/8（2026-11-25） | [原生 Gallery 整合规范](../../../../auto-lang/docs/specs/ase/native-gallery-integration.md)记录三项冻结登记、懒准备计量、包视图输入、显式根跨进程重启与修订核验负控。全目录与混合样例按后继合同 |
 | [1138：AutoScape 独立应用迁移](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) | 独立仓承接启动入口与七区产品界面，锁定现有 ACE/AGE 依赖并复验 Gallery 与 HTTPS | 已推送远端 `main`，7/8（2026-11-25） | AutoLang、AutoUI、AutoWeb 固定版本上 GitHub 后复验全新检出构建并归档。旧入口保留作过渡参照 |
 | [AutoScape 001：外壳 Auto 化](../../plans/archived/001-autoscape-auto-shell.md) | `.at` 七区浏览器外壳、ACE/AV 派发、`<outlet>` 视口挂载与独立/AutoOS 双入口 | 已交付归档 6/6（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md)记录 `.at`/ASE/宿主所有权、输入/聚焦/快捷键接缝与双模式入口；公开冷构建与 AutoOS pin 刷新待上游发布 |
+| [AutoScape 002：浏览器顶部布局](../../plans/archived/002-browser-toolbar-layout.md) | 窗口内容首行页签，第二行导航与三点菜单 | 已归档 4/4（2026-11-26） | Windows 浅深主题、窄窗和 AutoOS 桌面协议已验 |
+| [AutoScape 003：原生界面视觉适配](../../plans/003-native-shell-visual-design.md) | 按生成参考图调整主题页签、工具栏、菜单、收藏/状态带及 Gallery 外观 | 草案 | 依据 002 已交付的 Auto 外壳，先用锁定依赖核原生主题、图标与菜单命中 |
 
 既有 ASE 原型计划、规范和实验样例由 AutoLang 持有，UI 宿主实现归 AutoUI。AutoScape 仓维护 ASE/AutoScape 的设计、路线与新的浏览器产品计划，从 001 起独立编号。AutoOS 桌面、安装及组合侧的计划在 AutoOS 登记。
 
@@ -82,6 +84,7 @@ M0 不切换现有 Gallery 默认入口，不启动专用 HTTP 服务，不修�
 | 1128 已归档 | 七区窗口内原 013 的真实包视图、文本输入、本地完成回传、三项目录/懒装载与教程/源码修订核验均已过档 | 消费已交 ACE AV、AGE/AutoUI 与 ASE 宿主接口。无需等待 1099、完整 M2 或 AutoOS 默认入口切换 |
 | 1128 → 1138 | 七区界面、产品入口及浏览器回归已移入 `auto-stack/auto-scape`，共享 ACE/AGE 宿主继续由各自上游维护 | 新仓公开构建需要固定版本可获取 |
 | 1138 → AutoScape 001 | Rust 外壳作为行为基线，先用 Counter/Clock 验 `.at` 外壳的地址提交、选中页变化和真实视口 | 以冻结 ACE/AGE 的实测输入、状态回传与宿主挂载接缝决定七区实施条件 |
+| AutoScape 001 → 002 → 003 | 先交付 Auto 外壳与两行布局，再按参考图做视觉适配 | 003 从现有 ACE/AGE 固定版本开始核验原生样式能力 |
 | AGE 1099 已归档 | 混合场景已验范围供后续 Gallery 样例接入 | 组合、区内输入、挂卸与 SDK 可用面按实际消费版本核验，001 先用已验本地样例 |
 | Gallery 与浏览器后继 | 全目录、默认入口及远程制品/服务按各自合同进入 | 1128 验首批本地样例，混合样例和远程能力各按对应验收 |
 
@@ -101,7 +104,9 @@ flowchart TD
     N --> Q[1128 原生 Gallery 首批整合 已归档]
     P --> Q
     Q --> R[1138 独立应用已推送]
-    R --> A[AutoScape 001 外壳 Auto 化 草案]
+    R --> A[AutoScape 001 外壳 Auto 化 已归档]
+    A --> S2[AutoScape 002 顶部布局 已归档]
+    S2 --> S3[AutoScape 003 原生界面视觉适配 草案]
     G[AGE 1099 混合场景 已归档] --> M[按消费版本验收混合样例]
     Q --> M
 ```
@@ -147,3 +152,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-11-25 r11 登记 1138 的独立应用源码迁移。r12 将正文迁入 AutoScape 仓，核对 AutoOS 077 与 AGE 1099 的状态，登记 [AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md)。001 的第一道验收是独立原生窗口从 `.at` 地址栏打开 Counter，再开 Clock 并切回 Counter。混合 Gallery 接线按独立验证范围安排。
 
 2026-11-26 r13 [AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 交付并归档：七区 `.at` 外壳（`src/front/app.at` + `src/front/types.at`）经 ACE/AV 运行并与 `AutoscapeHost`、`<outlet>` 及独立/AutoOS 双入口接通，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。
+
+2026-11-26 r14 记录 [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 归档，以及 [AutoScape 003](../../plans/003-native-shell-visual-design.md) 的界面参考和视觉适配草案。
