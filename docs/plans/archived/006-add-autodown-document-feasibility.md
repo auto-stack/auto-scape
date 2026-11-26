@@ -122,6 +122,18 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 
 2026-11-27 · stage: merge | PLAN-006 r1 | outcome: delivered-pending-cleanup | completion_kind: delivered | prepared `reviewed 0a3f0ea670105264448433c4a78c088d195c68dc` / spec `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` / delivery `0a3f0ea670105264448433c4a78c088d195c68dc` · landed `main` ff-only tip `0a3f0ea670105264448433c4a78c088d195c68dc` · canonical_verified `docs/specs/auto-shell.md` `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`（无产品规范增量） · archive `docs/plans/archived/006-add-autodown-document-feasibility.md` · next: landing_build_and_cleanup。
 
+- 主检出落地构建与 smoke 计时表（dev/debug，Windows x64）：
+
+| 落地检查项 | 结果（通过/失败/跳过） | 准备/构建 | 执行 | 总墙钟耗时 |
+|---|---|---|---|---|
+| `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` | exit 0（`target/debug/auto-scape.exe` SHA-256 `896c05e6019e0f0e1f3e6d159949b16dd6f7579cdb52b5217931780ab6833ec6`） | 1m 56s（cargo build） | — | 185.601s |
+| `.\target\debug\auto-scape.exe --script "2:newtab" --min-frames 8 --exit-on-script` | exit 0（`shell_kind: auto`, `tabs: 2`, `shutdown.done: true`, `errors: 0`） | 复用上步二进制 | 2.658s | 2.658s |
+| `cargo test --offline --locked --target-dir D:\autostack\auto-scape\target -j 4 --test autoscape_add_autodown p006_v01_add_direct_autodown_window -- --exact --nocapture` | 1 passed, 0 failed, 4 filtered out | 4.54s（test 编译） | 2.966s | 7.938s |
+
+2026-11-27 · stage: merge | PLAN-006 r1 | checkpoint: cleaned | outcome: pass | delivery_commit `0a3f0ea670105264448433c4a78c088d195c68dc` | archive_commit `8f2e02b3e870e91940cc2502e57e5ef91d73dc2d`（archive SHA-256 `97bb15cd742f0c35bd92b23f3ed1173fdbdc50fa938bf2c5458e22c575a4b315`） | spec_sha256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` | cleanup: `D:/autostack/.wt/scape-006/`（1 个实现工作树 + 4 个固定依赖检出）已过 `wt-guard.ps1` 并移除，`codex/plan-006-dev` 分支已删除，无未解决问题保留 | next: none
+
+2026-11-27 · stage: goal | plan_id: PLAN-006 | plan_revision: r1 | round: 3 | from: merge | to: done | status: archived | outcome: pass | commit: 0a3f0ea670105264448433c4a78c088d195c68dc | archive_commit: 8f2e02b3e870e91940cc2502e57e5ef91d73dc2d | next: done
+
 ## 10. 待澄清事项
 
 - T-01 已实查定界：① 普通 WebView2 顶层 HTTPS `text/vnd.autodown` 响应通过 `WebResourceResponseReceived` + `ICoreWebView2WebResourceResponseView::GetContent` 异步读取同一 `IStream` 并 `Stop()` 取消 WebView2 呈现，无需二次请求；WebView2 profile Cookie 与 `add://` 无状态客户端隔离。② 旧 `bookmarks.json` 通过 `BookmarkRoute` 可选字段与 `default_open_as` 向后兼容，缺省 `route` 的旧 `https://` 收藏继续走 PLAN-1119 只读路径，不按扩展名猜类型。③ 首批范围为既有只读 AutoDown 安全子集。
