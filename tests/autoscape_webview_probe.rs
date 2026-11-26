@@ -433,17 +433,21 @@ fn p004_v02_history_tab_switch_focus_and_close_loading() {
          7:wvwait:/page1,\
          8:forward,\
          9:wvwait:/page2,\
-         10:newtab,\
-         12:selecttab:0,\
-         13:closetab:1,\
-         14:focusaddr,\
-         16:focusweb,\
-         17:wveval:foc:check_focus,\
-         18:wvwaiteval:foc,\
-         19:newtab,\
-         20:open:{slow},\
-         22:closetab:1,\
-         24:selecttab:0"
+         10:refresh,\
+         11:wvwait:/page2,\
+         12:newtab,\
+         14:selecttab:0,\
+         15:closetab:1,\
+         16:focusaddr,\
+         18:focusweb,\
+         19:wveval:foc:check_focus,\
+         20:wvwaiteval:foc,\
+         21:newtab,\
+         22:open:{slow},\
+         24:stop,\
+         25:open:{slow},\
+         27:closetab:1,\
+         29:selecttab:0"
     );
     let (_dir, ev) = run_autoscape_probe("v02", &script, None, None, 8000, 10);
     let before = &ev["before_window_close"];
@@ -455,6 +459,25 @@ fn p004_v02_history_tab_switch_focus_and_close_loading() {
             .is_some_and(|a| a.ends_with("/page2")),
         "active tab must stay on /page2: {}",
         before["tabs"][0]
+    );
+    let status = before["status_line"].as_str().unwrap();
+    assert!(
+        status.contains("不安全"),
+        "HTTP tab must show insecure marker: {status}"
+    );
+    let nav_log = before["nav_log"].as_array().unwrap();
+    assert!(
+        nav_log.iter().any(|e| {
+            e["action"] == "navigate"
+                && e["outcome"]
+                    .as_str()
+                    .is_some_and(|o| o.contains("mode Refresh"))
+        }),
+        "missing refresh (mode Refresh) in nav_log: {nav_log:?}"
+    );
+    assert!(
+        nav_log.iter().any(|e| e["action"] == "stop"),
+        "missing stop in nav_log: {nav_log:?}"
     );
 
     let probe = &before["webview_probe"];
@@ -525,6 +548,11 @@ fn p004_v03a_bad_cert_schemes_resize_and_menu_overlay() {
     );
     assert!(before["session_host"]["live"].as_array().unwrap().is_empty());
     assert!(before["session_host"]["closed"].as_array().unwrap().is_empty());
+    let status = before["status_line"].as_str().unwrap();
+    assert!(
+        status.contains("CERTIFICATE_IS_INVALID"),
+        "bad-cert failure must surface in status_line: {status}"
+    );
 
     let probe = &before["webview_probe"];
     let failures = probe["failures"].as_array().unwrap();
