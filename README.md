@@ -39,6 +39,15 @@ $env:AUTO_UI_ASE_M0_E2E = '1'
 cargo test --locked --tests -- --test-threads=1
 ```
 
+## Design and plans
+
+Cross-repository links use the sibling checkout layout of the source build.
+
+- [ASE roadmap](docs/design/strategy/ase-m0-delivery-roadmap.md)
+- [AutoScape and AutoWeb design](docs/design/31-autoscape-autoweb.md)
+- [Browser shell](docs/design/autoscape/browser-shell.md), [native Gallery](docs/design/strategy/autoscape-native-gallery.md), and [AutoWeb access protocol](docs/design/autoscape/autoweb-service-protocol.md)
+- [AutoScape PLAN-001 — Browser shell in Auto](docs/plans/001-autoscape-auto-shell.md)
+
 ## Source ownership
 
 This repository owns the launched application, shell, address bar, tabs, bookmarks, and Gallery screens. AutoLang supplies ACE and ASE execution. AutoUI supplies the AGE-backed native view, input and focus contracts, local package sessions, Gallery source verification, and the AutoWeb client binding. AutoWeb and AutoDown supply protocol and document support.
