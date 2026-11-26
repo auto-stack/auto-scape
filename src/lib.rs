@@ -2,3 +2,5 @@
 
 pub mod auto_shell;
 pub mod browser_shell;
+#[cfg(windows)]
+pub mod webview_probe;

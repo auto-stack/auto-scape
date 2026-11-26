@@ -48,6 +48,10 @@ fn main() {
     let mut config_home: Option<PathBuf> = None;
     let mut fixture_root: Option<PathBuf> = None;
     let mut autoweb_root_ca: Option<Vec<u8>> = None;
+    let mut webview_probe = false;
+    let mut webview_profile: Option<PathBuf> = None;
+    let mut webview_runtime_dir: Option<PathBuf> = None;
+    let mut webview_spki_pin: Option<String> = None;
     let mut hold_ms: u64 = 8000;
     let mut min_frames: usize = 8;
     let mut script_spec: Option<String> = None;
@@ -92,6 +96,11 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            // PLAN-004：Windows 系统 WebView2 探针选项（缺省关闭，不改默认启动路径）。
+            "--webview-probe" => webview_probe = true,
+            "--webview-profile" => webview_profile = args.next().map(PathBuf::from),
+            "--webview-runtime-dir" => webview_runtime_dir = args.next().map(PathBuf::from),
+            "--webview-spki-pin" => webview_spki_pin = args.next(),
             "--evidence" => evidence_path = args.next().map(PathBuf::from),
             "--hold-ms" => hold_ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(8000),
             "--min-frames" => min_frames = args.next().and_then(|v| v.parse().ok()).unwrap_or(8),
@@ -175,6 +184,16 @@ fn main() {
         let mut options = auto_ui_runtime::ui::autoweb_nav::AutowebNavOptions::default();
         options.extra_root_pem = Some(pem);
         host = host.with_autoweb_options(options);
+    }
+    #[cfg(windows)]
+    if webview_probe {
+        let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
+        host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
+            enabled: true,
+            profile_dir,
+            runtime_dir: webview_runtime_dir,
+            spki_pin: webview_spki_pin,
+        });
     }
     let todo_project = todo_project.unwrap_or_else(|| {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../auto-ui/examples/ui/013-todo")
@@ -434,6 +453,53 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                     occurrence,
                     text,
                 }
+            }
+            "wvwait" => ShellAction::WebViewWait(if rest.is_empty() {
+                "*".to_string()
+            } else {
+                rest.join(":")
+            }),
+            "wvwaiterr" => ShellAction::WebViewWaitErr(if rest.is_empty() {
+                "*".to_string()
+            } else {
+                rest.join(":")
+            }),
+            "wvwaiteval" => {
+                let Some(key) = rest.first() else {
+                    eprintln!("auto-scape: wvwaiteval needs a key: {part}");
+                    std::process::exit(2);
+                };
+                ShellAction::WebViewWaitEval((*key).to_string())
+            }
+            "wveval" => {
+                let Some(key) = rest.first() else {
+                    eprintln!("auto-scape: wveval needs <key>:<preset_or_js>: {part}");
+                    std::process::exit(2);
+                };
+                if rest.len() < 2 {
+                    eprintln!("auto-scape: wveval needs <key>:<preset_or_js>: {part}");
+                    std::process::exit(2);
+                }
+                ShellAction::WebViewEval {
+                    key: (*key).to_string(),
+                    script: rest[1..].join(":"),
+                }
+            }
+            "focusaddr" => ShellAction::FocusAddressBar,
+            "focusweb" => ShellAction::FocusWebView,
+            "menu" => ShellAction::ToggleWindowMenu,
+            "resize" => {
+                let dims = rest.join(":");
+                let Some((w, h)) = dims.split_once('x') else {
+                    eprintln!("auto-scape: resize needs <w>x<h>: {part}");
+                    std::process::exit(2);
+                };
+                let (Ok(width), Ok(height)) = (w.trim().parse::<i32>(), h.trim().parse::<i32>())
+                else {
+                    eprintln!("auto-scape: invalid resize dimensions: {part}");
+                    std::process::exit(2);
+                };
+                ShellAction::ResizeWindow { width, height }
             }
             other => {
                 eprintln!("auto-scape: unknown script action `{other}`");

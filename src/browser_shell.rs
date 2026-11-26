@@ -91,6 +91,8 @@ pub enum ShellAppKind {
     Gallery,
     /// AutoWeb 只读网络文档（PLAN-1119；HTTPS/`autoweb://` 同一导航入口）。
     WebDoc,
+    /// PLAN-004：Windows 系统 WebView2 网页页签（仅 `--webview-probe` 模式启用）。
+    WebView,
 }
 
 impl ShellApp {
@@ -127,9 +129,47 @@ pub struct ResolveRefusal(pub String);
 ///   仅根路由、无 userinfo/port/query/fragment）。
 /// - 解析通过但身份未登记 → 具名拒。
 pub fn resolve_address(input: &str, apps: &[ShellApp]) -> Result<ResolvedTarget, ResolveRefusal> {
+    resolve_address_with_webview(input, apps, false)
+}
+
+/// PLAN-004：`webview_enabled == true` 时将 `http://` 与 `https://` 路由到
+/// 系统 WebView2 探针；`false` 时保持默认 PLAN-1119 路由语义不变。
+pub fn resolve_address_with_webview(
+    input: &str,
+    apps: &[ShellApp],
+    webview_enabled: bool,
+) -> Result<ResolvedTarget, ResolveRefusal> {
     let input = input.trim();
     if input.is_empty() {
         return Err(ResolveRefusal("empty address".to_string()));
+    }
+    if webview_enabled {
+        if let Some((scheme, rest)) = input.split_once("://") {
+            let scheme_lower = scheme.to_ascii_lowercase();
+            if matches!(scheme_lower.as_str(), "http" | "https") {
+                if rest.is_empty() || rest.starts_with('/') || input.chars().any(char::is_whitespace)
+                {
+                    return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
+                }
+                let host = rest
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let canonical = if rest.contains('/') {
+                    format!("{scheme_lower}://{rest}")
+                } else {
+                    format!("{scheme_lower}://{rest}/")
+                };
+                return Ok(ResolvedTarget {
+                    identity: format!("webview:{host}"),
+                    display: host,
+                    canonical,
+                    kind: ShellAppKind::WebView,
+                    web: None,
+                });
+            }
+        }
     }
     // PLAN-1119：网络写法先行——协议层具名拒绝（含 http 降级拒）。
     if let Some((scheme, _)) = input.split_once("://") {
@@ -359,6 +399,8 @@ pub struct PendingNav {
     pub ticket: Option<AseOpenTicket>,
     /// 网络目标的取消旗标（PLAN-1119；置位后 worker 在下一 chunk/跳中止）。
     pub web: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// PLAN-004：系统 WebView2 进行中请求标记。
+    pub is_webview: bool,
 }
 
 /// 最近一次失败请求（独立展示 + 重试入口；不动已提交页面）。
@@ -383,6 +425,11 @@ pub struct ShellTab {
     pub preview: Option<Preview>,
     /// 最近一次预览拒绝（具名；已提交页面与历史不动）。
     pub preview_error: Option<String>,
+    /// PLAN-004：WebView2 网页段内历史与标题投影。
+    pub webview_can_go_back: bool,
+    pub webview_can_go_forward: bool,
+    pub webview_title: Option<String>,
+    pub webview_url: Option<String>,
 }
 
 impl ShellTab {
@@ -397,11 +444,24 @@ impl ShellTab {
             nav_generation: 0,
             preview: None,
             preview_error: None,
+            webview_can_go_back: false,
+            webview_can_go_forward: false,
+            webview_title: None,
+            webview_url: None,
         }
     }
 
     /// 页签标题（提交地址的显示名；无提交 = Gallery）。
     pub fn title(&self) -> &str {
+        if let Some(title) = self.webview_title.as_deref().filter(|t| !t.is_empty()) {
+            if self
+                .committed
+                .as_ref()
+                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+            {
+                return title;
+            }
+        }
         self.history
             .get(self.cursor)
             .map(|entry| entry.title.as_str())
@@ -484,6 +544,21 @@ pub enum ShellAction {
         occurrence: usize,
         text: Option<String>,
     },
+    /// PLAN-004：WebView2 探针脚本动作（仅 `--webview-probe` 使用）。
+    WebViewWait(String),
+    WebViewWaitErr(String),
+    WebViewWaitEval(String),
+    WebViewEval {
+        key: String,
+        script: String,
+    },
+    FocusAddressBar,
+    FocusWebView,
+    ToggleWindowMenu,
+    ResizeWindow {
+        width: i32,
+        height: i32,
+    },
 }
 
 /// AutoScape 浏览器宿主：冻结登记表 + 页签表 + 导航状态机 + 收藏 +
@@ -519,12 +594,20 @@ pub struct AutoscapeHost {
     web_options: AutowebNavOptions,
     /// PLAN-1119：网络导航 worker（首次网络导航时惰性启动）。
     web_worker: Option<WebNavWorker>,
+    /// PLAN-004：Windows 系统 WebView2 探针（仅 `--webview-probe` 启用）。
+    #[cfg(windows)]
+    webview_options: Option<crate::webview_probe::WebViewProbeOptions>,
+    #[cfg(windows)]
+    webview_commands: Vec<crate::webview_probe::WebViewCommand>,
+    #[cfg(windows)]
+    webview_evidence: Option<serde_json::Value>,
     /// 待执行的地址栏聚焦（take_focus_request 消费一次）。
     focus_epoch: Arc<AtomicU64>,
     focus_address: bool,
     pub nav_log: Vec<NavEvent>,
     pub errors: Vec<String>,
     script: Vec<(usize, ShellAction)>,
+    script_cursor_tick: usize,
     tick_no: usize,
     /// 脚本收口要求关窗：下一个 tick 在主线程执行 `close_all`（资源终态）。
     shutdown_requested: bool,
@@ -542,7 +625,7 @@ impl AutoscapeHost {
                     key: app.identity.clone(),
                     path: path.clone(),
                 }),
-                ShellAppKind::Gallery | ShellAppKind::WebDoc => None,
+                ShellAppKind::Gallery | ShellAppKind::WebDoc | ShellAppKind::WebView => None,
             })
             .collect();
         let mut errors = Vec::new();
@@ -601,11 +684,18 @@ impl AutoscapeHost {
             hover_hint: None,
             web_options: AutowebNavOptions::default(),
             web_worker: None,
+            #[cfg(windows)]
+            webview_options: None,
+            #[cfg(windows)]
+            webview_commands: Vec::new(),
+            #[cfg(windows)]
+            webview_evidence: None,
             focus_epoch: Arc::new(AtomicU64::new(0)),
             focus_address: false,
             nav_log: Vec::new(),
             errors,
             script: Vec::new(),
+            script_cursor_tick: 0,
             tick_no: 0,
             shutdown_requested: false,
             shutdown_result: None,
@@ -630,6 +720,23 @@ impl AutoscapeHost {
     pub fn with_autoweb_options(mut self, options: AutowebNavOptions) -> Self {
         self.web_options = options;
         self
+    }
+
+    #[cfg(windows)]
+    pub fn with_webview_probe(mut self, options: crate::webview_probe::WebViewProbeOptions) -> Self {
+        self.webview_options = options.enabled.then_some(options);
+        self
+    }
+
+    pub fn webview_probe_enabled(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.webview_options.as_ref().is_some_and(|o| o.enabled)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     /// PLAN-1128：登记原 Gallery 013 工程（轻量：目录条目 + 会话层台账）。
@@ -866,6 +973,13 @@ impl AutoscapeHost {
                 }
                 ShellAppKind::Gallery => format!("本地目录 {}", page.target.canonical),
                 ShellAppKind::WebDoc => format!("网络文档 {}", page.target.canonical),
+                ShellAppKind::WebView => {
+                    if page.target.canonical.starts_with("http://") {
+                        format!("不安全 · 网页 {}", page.target.canonical)
+                    } else {
+                        format!("安全网页 {}", page.target.canonical)
+                    }
+                }
             })
             .unwrap_or_else(|| "就绪".to_string())
     }
@@ -988,6 +1102,11 @@ impl AutoscapeHost {
                 self.errors.push(format!("close tab: {error}"));
             }
         }
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::CloseTab { tab_id: tab.id });
+        }
         if self.tabs.is_empty() {
             self.new_tab();
         } else if self.active >= self.tabs.len() {
@@ -1012,7 +1131,11 @@ impl AutoscapeHost {
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
-        let target = match resolve_address(input, &self.apps) {
+        let target = match resolve_address_with_webview(
+            input,
+            &self.apps,
+            self.webview_probe_enabled(),
+        ) {
             Ok(target) => target,
             Err(refusal) => {
                 let message = refusal.0.clone();
@@ -1043,6 +1166,13 @@ impl AutoscapeHost {
             if let Some(cancel) = &stale.web {
                 cancel.store(true, Ordering::Relaxed);
             }
+            #[cfg(windows)]
+            if stale.is_webview {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::Stop {
+                        tab_id: self.tabs[self.active].id,
+                    });
+            }
             drop(stale.ticket);
             self.nav_log.push(NavEvent {
                 tick: self.tick_no,
@@ -1062,7 +1192,7 @@ impl AutoscapeHost {
         self.tabs[self.active].preview_error = None;
         // 分段装载：guest 真实编译成票据；Gallery 仅元数据；网络目标交
         // worker（事件驱动完成——可更新所属后台页签）。
-        let (ticket, web_cancel) = match &target.kind {
+        let (ticket, web_cancel, is_webview) = match &target.kind {
             ShellAppKind::Node { .. } => match self
                 .sessions
                 .begin_open(session_key_of(&target.identity))
@@ -1097,7 +1227,7 @@ impl AutoscapeHost {
                             return Err(error);
                         }
                     }
-                    (Some(ticket), None)
+                    (Some(ticket), None, false)
                 }
                 Err(error) => {
                     self.tabs[self.active].failure = Some(NavFailure {
@@ -1111,7 +1241,7 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
-            ShellAppKind::Gallery => (None, None),
+            ShellAppKind::Gallery => (None, None, false),
             ShellAppKind::WebDoc => {
                 let address = target
                     .web
@@ -1121,7 +1251,20 @@ impl AutoscapeHost {
                     .web_worker
                     .get_or_insert_with(|| WebNavWorker::spawn(self.web_options.clone()));
                 let cancel = worker.start(self.tabs[self.active].id, generation, address);
-                (None, Some(cancel))
+                (None, Some(cancel), false)
+            }
+            ShellAppKind::WebView => {
+                #[cfg(windows)]
+                {
+                    self.webview_commands.push(
+                        crate::webview_probe::WebViewCommand::Navigate {
+                            tab_id: self.tabs[self.active].id,
+                            generation,
+                            url: target.canonical.clone(),
+                        },
+                    );
+                }
+                (None, None, true)
             }
         };
         self.log(
@@ -1135,6 +1278,7 @@ impl AutoscapeHost {
             mode,
             ticket,
             web: web_cancel,
+            is_webview,
         });
         self.address_editing = None;
         Ok(())
@@ -1147,7 +1291,7 @@ impl AutoscapeHost {
         if self.tabs[self.active]
             .pending
             .as_ref()
-            .is_some_and(|p| p.web.is_some())
+            .is_some_and(|p| p.web.is_some() || p.is_webview)
         {
             return;
         }
@@ -1247,6 +1391,31 @@ impl AutoscapeHost {
     }
 
     fn step_cursor(&mut self, delta: i32) -> Result<(), String> {
+        #[cfg(windows)]
+        if self.webview_probe_enabled()
+            && self.tabs[self.active]
+                .committed
+                .as_ref()
+                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+        {
+            let tab_id = self.tabs[self.active].id;
+            let addr = self.tabs[self.active]
+                .committed_address()
+                .unwrap_or("")
+                .to_string();
+            if delta < 0 && self.tabs[self.active].webview_can_go_back {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::GoBack { tab_id });
+                self.log("back", addr, "webview GoBack".into());
+                return Ok(());
+            }
+            if delta > 0 && self.tabs[self.active].webview_can_go_forward {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::GoForward { tab_id });
+                self.log("forward", addr, "webview GoForward".into());
+                return Ok(());
+            }
+        }
         let (history_len, cursor, committed_address, tab_id) = {
             let tab = &self.tabs[self.active];
             (
@@ -1324,6 +1493,13 @@ impl AutoscapeHost {
         let generation = pending.generation;
         if let Some(cancel) = &pending.web {
             cancel.store(true, Ordering::Relaxed);
+        }
+        #[cfg(windows)]
+        if pending.is_webview {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::Stop {
+                    tab_id: self.tabs[self.active].id,
+                });
         }
         drop(pending.ticket);
         let tab = &mut self.tabs[self.active];
@@ -1486,10 +1662,57 @@ impl AutoscapeHost {
 
     pub fn install_script(&mut self, script: Vec<(usize, ShellAction)>) {
         self.script = script;
+        self.script_cursor_tick = 0;
+    }
+
+    fn wait_action_satisfied(&self, action: &ShellAction) -> bool {
+        match action {
+            ShellAction::WebViewWait(substr) => {
+                let tab = self.active_tab();
+                if tab.pending.is_some() {
+                    return false;
+                }
+                if substr == "*" {
+                    return tab.committed.is_some();
+                }
+                let addr = tab.committed_address().unwrap_or_default();
+                let title = tab.title();
+                addr.contains(substr.as_str()) || title.contains(substr.as_str())
+            }
+            ShellAction::WebViewWaitErr(substr) => {
+                let tab = self.active_tab();
+                if tab.pending.is_some() {
+                    return false;
+                }
+                tab.failure
+                    .as_ref()
+                    .is_some_and(|f| substr == "*" || f.message.contains(substr.as_str()))
+            }
+            ShellAction::WebViewWaitEval(key) => {
+                #[cfg(windows)]
+                {
+                    self.webview_evidence
+                        .as_ref()
+                        .and_then(|ev| ev.get("script_results"))
+                        .and_then(|map| map.get(key))
+                        .is_some()
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = key;
+                    true
+                }
+            }
+            _ => true,
+        }
     }
 
     pub fn script_done(&self) -> bool {
-        self.script.iter().all(|(t, _)| *t <= self.tick_no)
+        let waiting = self
+            .script
+            .iter()
+            .any(|(t, a)| *t == self.script_cursor_tick && !self.wait_action_satisfied(a));
+        !waiting && self.script.iter().all(|(t, _)| *t <= self.script_cursor_tick)
     }
 
     pub fn execute_script_action(&mut self, action: &ShellAction) -> Result<(), String> {
@@ -1548,6 +1771,58 @@ impl AutoscapeHost {
                 occurrence,
                 text,
             } => self.package_input(message, *occurrence, text.clone()),
+            ShellAction::WebViewWait(_)
+            | ShellAction::WebViewWaitErr(_)
+            | ShellAction::WebViewWaitEval(_) => Ok(()),
+            ShellAction::WebViewEval { key, script } => {
+                #[cfg(windows)]
+                if self.webview_probe_enabled() {
+                    let tab_id = self.tabs[self.active].id;
+                    let resolved = crate::webview_probe::preset_probe_script(script);
+                    self.webview_commands.push(
+                        crate::webview_probe::WebViewCommand::Eval {
+                            tab_id,
+                            key: key.clone(),
+                            script: resolved,
+                        },
+                    );
+                }
+                Ok(())
+            }
+            ShellAction::FocusAddressBar => {
+                #[cfg(windows)]
+                if self.webview_probe_enabled() {
+                    self.webview_commands
+                        .push(crate::webview_probe::WebViewCommand::FocusAddressBar);
+                }
+                self.request_address_focus();
+                Ok(())
+            }
+            ShellAction::FocusWebView => {
+                #[cfg(windows)]
+                if self.webview_probe_enabled() {
+                    let tab_id = self.tabs[self.active].id;
+                    self.webview_commands
+                        .push(crate::webview_probe::WebViewCommand::FocusWebView { tab_id });
+                }
+                Ok(())
+            }
+            ShellAction::ToggleWindowMenu => {
+                self.toggle_menu(ShellMenu::Window);
+                Ok(())
+            }
+            ShellAction::ResizeWindow { width, height } => {
+                #[cfg(windows)]
+                if self.webview_probe_enabled() {
+                    self.webview_commands.push(
+                        crate::webview_probe::WebViewCommand::ResizeWindow {
+                            width: *width,
+                            height: *height,
+                        },
+                    );
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1690,18 +1965,31 @@ impl AutoscapeHost {
         mut on_action: impl FnMut(&mut Self, &ShellAction) -> Result<(), String>,
     ) -> StepOutcome {
         self.tick_no += 1;
-        let due: Vec<ShellAction> = self
+        let waiting_at_current = self
             .script
             .iter()
-            .filter(|(t, _)| *t == self.tick_no)
-            .map(|(_, a)| a.clone())
-            .collect();
-        for action in due {
-            if let Err(error) = on_action(self, &action) {
-                self.errors.push(format!("script {action:?}: {error}"));
+            .any(|(t, a)| *t == self.script_cursor_tick && !self.wait_action_satisfied(a));
+        if !waiting_at_current {
+            self.script_cursor_tick += 1;
+            let due: Vec<ShellAction> = self
+                .script
+                .iter()
+                .filter(|(t, _)| *t == self.script_cursor_tick)
+                .map(|(_, a)| a.clone())
+                .collect();
+            for action in due {
+                if let Err(error) = on_action(self, &action) {
+                    self.errors.push(format!("script {action:?}: {error}"));
+                }
             }
         }
         self.drain_web_events();
+        #[cfg(windows)]
+        {
+            let narrow =
+                auto_ui_runtime::ui::style::theme::window_width() < NARROW_WINDOW_PX;
+            self.sync_webview_probe(narrow);
+        }
         self.commit_active_pending();
         let outcome = self.sessions.step_selected();
         // 脚本收口（PLAN-1128）：要求关窗时在主线程执行一次真实 close_all，
@@ -1710,6 +1998,267 @@ impl AutoscapeHost {
             self.shutdown_result = Some(self.close_all());
         }
         outcome
+    }
+
+    #[cfg(windows)]
+    fn sync_webview_probe(&mut self, narrow: bool) {
+        let Some(opts) = self.webview_options.clone() else {
+            return;
+        };
+        let commands = std::mem::take(&mut self.webview_commands);
+        let active_tab = &self.tabs[self.active];
+        let active_is_webview = active_tab
+            .committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+            && active_tab.preview.is_none();
+        let layout = crate::webview_probe::WebViewLayout {
+            active_tab_id: active_tab.id,
+            active_is_webview,
+            narrow,
+            show_favorites_bar: self.show_favorites_bar,
+            favorites_panel_open: self.favorites_panel_open,
+            open_menu: self.open_menu.is_some(),
+            has_failure_banner: active_tab.failure.is_some(),
+            has_pending_banner: active_tab.pending.is_some(),
+        };
+        let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
+        for outcome in outcomes {
+            match outcome {
+                crate::webview_probe::WebViewOutcome::Started {
+                    tab_id,
+                    generation,
+                    url,
+                } => {
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "webview-start",
+                        address: url,
+                        outcome: "started".to_string(),
+                    });
+                }
+                crate::webview_probe::WebViewOutcome::Committed {
+                    tab_id,
+                    generation,
+                    url,
+                    title,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-commit",
+                            address: url,
+                            outcome: "late completion dropped (tab already closed)".to_string(),
+                        });
+                        continue;
+                    };
+                    let pending_matches = self.tabs[index]
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.is_webview && p.generation == generation);
+                    let in_page_matches = self.tabs[index].pending.is_none()
+                        && self.tabs[index].nav_generation == generation
+                        && self.tabs[index]
+                            .committed
+                            .as_ref()
+                            .is_some_and(|c| matches!(c.target.kind, ShellAppKind::WebView));
+                    if pending_matches {
+                        let pending = self.tabs[index].pending.take().unwrap();
+                        let old_session = self.tabs[index]
+                            .committed
+                            .take()
+                            .and_then(|page| page.session);
+                        if let Some(old) = old_session {
+                            if let Err(error) = self.sessions.close_session(old) {
+                                self.errors.push(format!("webview-commit rotate: {error}"));
+                            }
+                        }
+                        let mut target = pending.target;
+                        target.canonical = url.clone();
+                        target.display = title.clone();
+                        self.tabs[index].committed = Some(CommittedPage {
+                            target,
+                            session: None,
+                            web: None,
+                        });
+                        let tab = &mut self.tabs[index];
+                        if pending.mode == NavMode::New {
+                            let current = tab.history.get(tab.cursor);
+                            if current.map(|e| e.address.as_str()) != Some(url.as_str()) {
+                                tab.history.truncate(tab.cursor + 1);
+                                tab.history.push(HistoryEntry {
+                                    address: url.clone(),
+                                    title: title.clone(),
+                                });
+                                tab.cursor = tab.history.len() - 1;
+                            }
+                        } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.address = url.clone();
+                            entry.title = title.clone();
+                        }
+                        tab.failure = None;
+                        tab.webview_can_go_back = can_go_back;
+                        tab.webview_can_go_forward = can_go_forward;
+                        tab.webview_title = Some(title);
+                        tab.webview_url = Some(url.clone());
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-commit",
+                            address: url,
+                            outcome: "committed".to_string(),
+                        });
+                    } else if in_page_matches {
+                        let tab = &mut self.tabs[index];
+                        if let Some(committed) = tab.committed.as_mut() {
+                            committed.target.canonical = url.clone();
+                            committed.target.display = title.clone();
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.address = url.clone();
+                            entry.title = title.clone();
+                        }
+                        tab.webview_can_go_back = can_go_back;
+                        tab.webview_can_go_forward = can_go_forward;
+                        tab.webview_title = Some(title);
+                        tab.webview_url = Some(url.clone());
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-inpage",
+                            address: url,
+                            outcome: "committed".to_string(),
+                        });
+                    } else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-commit",
+                            address: url,
+                            outcome: "stale completion dropped".to_string(),
+                        });
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::StateUpdated {
+                    tab_id,
+                    url,
+                    title,
+                    can_go_back,
+                    can_go_forward,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if tab
+                            .committed
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+                            && tab.pending.is_none()
+                            && tab.failure.is_none()
+                        {
+                            if let Some(u) = url {
+                                if let Some(committed) = tab.committed.as_mut() {
+                                    committed.target.canonical = u.clone();
+                                }
+                                if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                                    entry.address = u.clone();
+                                }
+                                tab.webview_url = Some(u);
+                            }
+                            if let Some(t) = title {
+                                if let Some(committed) = tab.committed.as_mut() {
+                                    committed.target.display = t.clone();
+                                }
+                                if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                                    entry.title = t.clone();
+                                }
+                                tab.webview_title = Some(t);
+                            }
+                            if let Some(b) = can_go_back {
+                                tab.webview_can_go_back = b;
+                            }
+                            if let Some(f) = can_go_forward {
+                                tab.webview_can_go_forward = f;
+                            }
+                        }
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::Failed {
+                    tab_id,
+                    generation,
+                    url,
+                    message,
+                    web_error_status,
+                } => {
+                    let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-fail",
+                            address: url,
+                            outcome: "late failure dropped (tab already closed)".to_string(),
+                        });
+                        continue;
+                    };
+                    let fresh = self.tabs[index]
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.is_webview && p.generation == generation);
+                    if fresh {
+                        self.tabs[index].pending.take();
+                        self.tabs[index].failure = Some(NavFailure {
+                            address: url.clone(),
+                            message: message.clone(),
+                            generation,
+                        });
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-fail",
+                            address: url,
+                            outcome: format!("refused (status {web_error_status}): {message}"),
+                        });
+                    } else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-fail",
+                            address: url,
+                            outcome: "stale failure dropped".to_string(),
+                        });
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::SchemeBlocked {
+                    tab_id,
+                    generation,
+                    uri,
+                    scheme,
+                } => {
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "webview-scheme-blocked",
+                        address: uri,
+                        outcome: format!("refused custom scheme `{scheme}` in WebView2"),
+                    });
+                }
+                crate::webview_probe::WebViewOutcome::FocusAddressBarRequested => {
+                    self.request_address_focus();
+                }
+            }
+        }
+        self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
     }
 
     /// 请求脚本收口关窗（观察线程只置位；真实清理只在窗口 tick 主线程）。
@@ -1736,6 +2285,11 @@ impl AutoscapeHost {
                 }
                 drop(pending.ticket);
             }
+        }
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            crate::webview_probe::close_all_on_ui_thread();
+            self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
         }
         self.sessions.close_all()
     }
@@ -1802,6 +2356,7 @@ impl AutoscapeHost {
                     ShellAppKind::Node { path } => serde_json::json!({"node": path}),
                     ShellAppKind::Gallery => serde_json::json!("gallery"),
                     ShellAppKind::WebDoc => serde_json::json!("webdoc"),
+                    ShellAppKind::WebView => serde_json::json!("webview"),
                 },
             })).collect::<Vec<_>>(),
             "web_in_flight": self.web_in_flight(),
@@ -1845,8 +2400,20 @@ impl AutoscapeHost {
                 "tick": e.tick, "tab": e.tab, "generation": e.generation,
                 "action": e.action, "address": e.address, "outcome": e.outcome,
             })).collect::<Vec<_>>(),
+            "webview_probe": self.webview_evidence_json(),
             "errors": self.errors,
         })
+    }
+
+    fn webview_evidence_json(&self) -> serde_json::Value {
+        #[cfg(windows)]
+        {
+            self.webview_evidence.clone().unwrap_or(serde_json::Value::Null)
+        }
+        #[cfg(not(windows))]
+        {
+            serde_json::Value::Null
+        }
     }
 }
 

@@ -323,8 +323,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         matches!(p.target.kind, ShellAppKind::Node { .. })
     });
     let has_web = tab.committed.as_ref().is_some_and(|p| p.web.is_some());
+    let has_webview = tab
+        .committed
+        .as_ref()
+        .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView));
     let has_preview = tab.preview.is_some();
-    let show_outlet = has_web || has_preview || committed_is_guest;
+    let show_outlet = has_web || has_webview || has_preview || committed_is_guest;
     let show_gallery = !show_outlet && tab.committed.is_some();
 
     let nav = NavSyncRow {
@@ -337,8 +341,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             .map(|f| f.message.clone())
             .unwrap_or_default(),
         status_line: host.status_line(),
-        can_go_back: tab.cursor > 0,
-        can_go_forward: tab.cursor + 1 < tab.history.len(),
+        can_go_back: tab.cursor > 0 || tab.webview_can_go_back,
+        can_go_forward: (tab.cursor + 1 < tab.history.len()) || tab.webview_can_go_forward,
     };
 
     let chrome = ChromeSyncRow {
@@ -740,6 +744,23 @@ impl AutoShellRuntime {
                 occurrence,
                 text,
             } => host.package_input(message, *occurrence, text.clone()),
+            ShellAction::FocusAddressBar => {
+                let _ = host.execute_script_action(action);
+                self.dispatch_ui_event(host, narrow, None, "FocusAddress", &[])
+            }
+            ShellAction::ToggleWindowMenu => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "MenuToggle",
+                &[AceStateValue::Str("window".into())],
+            ),
+            ShellAction::WebViewWait(_)
+            | ShellAction::WebViewWaitErr(_)
+            | ShellAction::WebViewWaitEval(_)
+            | ShellAction::WebViewEval { .. }
+            | ShellAction::FocusWebView
+            | ShellAction::ResizeWindow { .. } => host.execute_script_action(action),
         }
     }
 

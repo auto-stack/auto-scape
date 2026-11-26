@@ -1,0 +1,1763 @@
+//! PLAN-004 Windows 系统 WebView2 Evergreen 最小可复用探针适配器。
+//!
+//! 仅在显式开启 `--webview-probe` 时启用；默认启动路径不初始化 COM/WebView2。
+//!
+//! 职责：
+//! - 在独立 Win32 UI 线程（STA）上惰性创建 `ICoreWebView2Environment` 与每页签
+//!   `ICoreWebView2Controller`（纯本地 Gallery/App 页签零创建）。
+//! - 导航前关闭 `AreHostObjectsAllowed` 与 `IsWebMessageEnabled`，并在
+//!   `NavigationStarting` 拦截非 `http`/`https` scheme（如 `app://`、`add://`）。
+//! - 按 `(tab_id, nav_generation)` 采纳 `NavigationCompleted` / `SourceChanged` /
+//!   `DocumentTitleChanged` / `HistoryChanged` / `WebResourceResponseReceived`。
+//! - 所有 COM/Win32 调用均在释放内部状态借用之后执行，避免 `GotFocus`/`LostFocus`/
+//!   `NavigationStarting` 同步回调重入。
+
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::time::Instant;
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment8,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2_2, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+};
+use webview2_com::{
+    take_pwstr, AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    SourceChangedEventHandler, WebResourceResponseReceivedEventHandler,
+};
+use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+};
+
+#[derive(Clone, Debug)]
+pub struct WebViewProbeOptions {
+    pub enabled: bool,
+    pub profile_dir: PathBuf,
+    pub runtime_dir: Option<PathBuf>,
+    pub spki_pin: Option<String>,
+}
+
+impl Default for WebViewProbeOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            profile_dir: PathBuf::new(),
+            runtime_dir: None,
+            spki_pin: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum WebViewCommand {
+    Navigate {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+    },
+    GoBack {
+        tab_id: usize,
+    },
+    GoForward {
+        tab_id: usize,
+    },
+    Reload {
+        tab_id: usize,
+        generation: u64,
+    },
+    Stop {
+        tab_id: usize,
+    },
+    CloseTab {
+        tab_id: usize,
+    },
+    Eval {
+        tab_id: usize,
+        key: String,
+        script: String,
+    },
+    FocusWebView {
+        tab_id: usize,
+    },
+    FocusAddressBar,
+    ResizeWindow {
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum WebViewOutcome {
+    Started {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+    },
+    Committed {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+        title: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    StateUpdated {
+        tab_id: usize,
+        url: Option<String>,
+        title: Option<String>,
+        can_go_back: Option<bool>,
+        can_go_forward: Option<bool>,
+    },
+    Failed {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+        message: String,
+        web_error_status: i32,
+    },
+    SchemeBlocked {
+        tab_id: usize,
+        generation: u64,
+        uri: String,
+        scheme: String,
+    },
+    FocusAddressBarRequested,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WebViewLayout {
+    pub active_tab_id: usize,
+    pub active_is_webview: bool,
+    pub narrow: bool,
+    pub show_favorites_bar: bool,
+    pub favorites_panel_open: bool,
+    pub open_menu: bool,
+    pub has_failure_banner: bool,
+    pub has_pending_banner: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TabNavState {
+    generation: u64,
+    pending_url: Option<String>,
+    current_url: String,
+    title: String,
+    can_go_back: bool,
+    can_go_forward: bool,
+    closed: bool,
+    controller_pending: bool,
+    blocked_schemes_count: usize,
+}
+
+impl TabNavState {
+    fn new(generation: u64, url: String) -> Self {
+        Self {
+            generation,
+            pending_url: Some(url),
+            current_url: String::new(),
+            title: String::new(),
+            can_go_back: false,
+            can_go_forward: false,
+            closed: false,
+            controller_pending: false,
+            blocked_schemes_count: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct TabComHandle {
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+}
+
+#[derive(Default)]
+struct ProbeReport {
+    webview_created: bool,
+    init_phase: String,
+    runtime_version: Option<String>,
+    runtime_error: Option<String>,
+    profile_dir: String,
+    init_ms: Option<u64>,
+    browser_process_id: Option<u32>,
+    process_snapshots: Vec<serde_json::Value>,
+    callbacks: Vec<serde_json::Value>,
+    dropped_late_callbacks: usize,
+    blocked_schemes: Vec<serde_json::Value>,
+    failures: Vec<serde_json::Value>,
+    response_metadata: Vec<serde_json::Value>,
+    bounds_history: Vec<serde_json::Value>,
+    menu_overlay_observation: Option<serde_json::Value>,
+    focus_transitions: Vec<serde_json::Value>,
+    script_results: BTreeMap<String, serde_json::Value>,
+    closed_cleanly: bool,
+    close_process_count: Option<usize>,
+    host_objects_allowed: Option<bool>,
+    web_message_enabled: Option<bool>,
+}
+
+struct ProbeState {
+    options: WebViewProbeOptions,
+    host_hwnd: Option<HWND>,
+    com_initialized: bool,
+    env: Option<ICoreWebView2Environment>,
+    env_creating: bool,
+    env_failed: Option<String>,
+    env_started_at: Option<Instant>,
+    tabs: BTreeMap<usize, TabNavState>,
+    com_tabs: BTreeMap<usize, TabComHandle>,
+    pending_evals: VecDeque<(usize, String, String)>,
+    outcomes: VecDeque<WebViewOutcome>,
+    last_layout: Option<WebViewLayout>,
+    last_bounds: Option<(i32, i32, i32, i32)>,
+    report: ProbeReport,
+}
+
+impl ProbeState {
+    fn new(options: WebViewProbeOptions) -> Self {
+        let profile_dir = options.profile_dir.to_string_lossy().into_owned();
+        Self {
+            options,
+            host_hwnd: None,
+            com_initialized: false,
+            env: None,
+            env_creating: false,
+            env_failed: None,
+            env_started_at: None,
+            tabs: BTreeMap::new(),
+            com_tabs: BTreeMap::new(),
+            pending_evals: VecDeque::new(),
+            outcomes: VecDeque::new(),
+            last_layout: None,
+            last_bounds: None,
+            report: ProbeReport {
+                init_phase: "idle_before_first_web_tab".to_string(),
+                profile_dir,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+thread_local! {
+    static PROBE: RefCell<Option<ProbeState>> = const { RefCell::new(None) };
+}
+
+fn with_probe<R>(f: impl FnOnce(&mut ProbeState) -> R) -> Option<R> {
+    PROBE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.as_mut().map(f)
+    })
+}
+
+fn ensure_probe(options: &WebViewProbeOptions) {
+    PROBE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(ProbeState::new(options.clone()));
+        }
+    });
+}
+
+fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
+    match status.0 {
+        0 => "UNKNOWN",
+        1 => "CERTIFICATE_COMMON_NAME_IS_INCORRECT",
+        2 => "CERTIFICATE_EXPIRED",
+        3 => "CLIENT_CERTIFICATE_CONTAINS_ERRORS",
+        4 => "CERTIFICATE_REVOKED",
+        5 => "CERTIFICATE_IS_INVALID",
+        6 => "SERVER_UNREACHABLE",
+        7 => "TIMEOUT",
+        8 => "ERROR_HTTP_INVALID_SERVER_RESPONSE",
+        9 => "CONNECTION_ABORTED",
+        10 => "CONNECTION_RESET",
+        11 => "DISCONNECTED",
+        12 => "CANNOT_CONNECT",
+        13 => "HOST_NAME_NOT_RESOLVED",
+        14 => "OPERATION_CANCELED",
+        15 => "REDIRECT_FAILED",
+        16 => "UNEXPECTED_ERROR",
+        _ => "OTHER",
+    }
+}
+
+fn find_autoscape_hwnd() -> Option<HWND> {
+    struct Search {
+        pid: u32,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut Search);
+        let mut win_pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+        if win_pid != state.pid || !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "AutoScape" {
+                state.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        pid: std::process::id(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.found
+}
+
+fn resolve_host_hwnd(state: &mut ProbeState) -> Option<HWND> {
+    if let Some(hwnd) = state.host_hwnd {
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return Some(hwnd);
+        }
+        state.host_hwnd = None;
+    }
+    let hwnd = find_autoscape_hwnd();
+    if hwnd.is_some() {
+        state.host_hwnd = hwnd;
+    }
+    hwnd
+}
+
+fn compute_bounds(hwnd: HWND, layout: &WebViewLayout) -> (RECT, f64, i32, i32) {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = dpi as f64 / 96.0;
+
+    let mut top_dip = 40.0 + 48.0; // tab strip + toolbar
+    if layout.show_favorites_bar && !layout.narrow {
+        top_dip += 29.0;
+    }
+    if layout.has_failure_banner {
+        top_dip += 36.0;
+    }
+    if layout.has_pending_banner {
+        top_dip += 32.0;
+    }
+    let bottom_dip = 26.0; // status bar
+    let right_dip = if layout.favorites_panel_open {
+        224.0
+    } else {
+        0.0
+    };
+
+    let top = (top_dip * scale).round() as i32;
+    let bottom = (client.bottom - (bottom_dip * scale).round() as i32).max(top + 1);
+    let right = (client.right - (right_dip * scale).round() as i32).max(1);
+    let rect = RECT {
+        left: 0,
+        top,
+        right,
+        bottom,
+    };
+    (rect, scale, client.right, client.bottom)
+}
+
+fn collect_process_snapshot(env: Option<&ICoreWebView2Environment>, webview_created: bool, phase: &str) -> serde_json::Value {
+    let mut count = 0usize;
+    let mut kinds = Vec::new();
+    if let Some(env) = env {
+        if let Ok(env8) = env.cast::<ICoreWebView2Environment8>() {
+            if let Ok(infos) = unsafe { env8.GetProcessInfos() } {
+                let mut len = 0u32;
+                if unsafe { infos.Count(&mut len) }.is_ok() {
+                    count = len as usize;
+                    for i in 0..len {
+                        if let Ok(info) = unsafe { infos.GetValueAtIndex(i) } {
+                            let mut pid = 0i32;
+                            let mut kind = Default::default();
+                            let _ = unsafe { info.ProcessId(&mut pid) };
+                            let _ = unsafe { info.Kind(&mut kind) };
+                            kinds.push(json!({"pid": pid, "kind": kind.0}));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    json!({
+        "phase": phase,
+        "webview_created": webview_created,
+        "process_count": count,
+        "processes": kinds,
+    })
+}
+
+fn check_runtime_available(runtime_dir: Option<&PathBuf>) -> Result<String, String> {
+    let folder = runtime_dir
+        .map(|p| HSTRING::from(p.to_string_lossy().as_ref()))
+        .unwrap_or_default();
+    let folder_pcwstr = if runtime_dir.is_some() {
+        PCWSTR::from_raw(folder.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+    let mut ver = PWSTR::null();
+    let res = unsafe { GetAvailableCoreWebView2BrowserVersionString(folder_pcwstr, &mut ver) };
+    match res {
+        Ok(()) => {
+            let s = take_pwstr(ver);
+            if s.is_empty() {
+                Err("WebView2 runtime version string is empty".to_string())
+            } else {
+                Ok(s)
+            }
+        }
+        Err(err) => Err(format!(
+            "WebView2 runtime unavailable ({}): {err}",
+            runtime_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Evergreen".to_string())
+        )),
+    }
+}
+
+fn fail_all_pending_tabs(state: &mut ProbeState, msg: &str, status_code: i32) {
+    let entries: Vec<(usize, u64, String)> = state
+        .tabs
+        .iter_mut()
+        .filter_map(|(&tab_id, tab)| {
+            if tab.closed {
+                return None;
+            }
+            let url = tab.pending_url.take()?;
+            Some((tab_id, tab.generation, url))
+        })
+        .collect();
+    for (tab_id, generation, url) in entries {
+        state.report.failures.push(json!({
+            "tab_id": tab_id,
+            "generation": generation,
+            "url": url,
+            "web_error_status": status_code,
+            "message": msg,
+        }));
+        state.outcomes.push_back(WebViewOutcome::Failed {
+            tab_id,
+            generation,
+            url,
+            message: msg.to_string(),
+            web_error_status: status_code,
+        });
+    }
+}
+
+fn maybe_start_environment() {
+    let prep = with_probe(|state| {
+        if state.env.is_some() || state.env_creating || state.env_failed.is_some() {
+            return None;
+        }
+        if !state.com_initialized {
+            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            if hr.is_ok() || hr.0 == windows::Win32::Foundation::RPC_E_CHANGED_MODE.0 {
+                state.com_initialized = true;
+            }
+        }
+        state.env_started_at = Some(Instant::now());
+        state.report.init_phase = "probing_runtime".to_string();
+
+        if let Some(dir) = &state.options.runtime_dir {
+            if !dir.exists() {
+                let msg = format!(
+                    "WebView2 runtime missing at configured path: {}",
+                    dir.display()
+                );
+                state.env_failed = Some(msg.clone());
+                state.report.runtime_error = Some(msg.clone());
+                state.report.init_phase = "runtime_missing".to_string();
+                fail_all_pending_tabs(state, &msg, 0);
+                return None;
+            }
+        }
+
+        match check_runtime_available(state.options.runtime_dir.as_ref()) {
+            Ok(ver) => {
+                state.report.runtime_version = Some(ver);
+            }
+            Err(msg) => {
+                state.env_failed = Some(msg.clone());
+                state.report.runtime_error = Some(msg.clone());
+                state.report.init_phase = "runtime_missing".to_string();
+                fail_all_pending_tabs(state, &msg, 0);
+                return None;
+            }
+        }
+
+        let _ = std::fs::create_dir_all(&state.options.profile_dir);
+        state.env_creating = true;
+        state.report.init_phase = "environment_creating".to_string();
+        Some(state.options.clone())
+    })
+    .flatten();
+
+    let Some(options) = prep else {
+        return;
+    };
+
+    let browser_folder = options
+        .runtime_dir
+        .as_ref()
+        .map(|p| HSTRING::from(p.to_string_lossy().as_ref()))
+        .unwrap_or_default();
+    let browser_pcwstr = if options.runtime_dir.is_some() {
+        PCWSTR::from_raw(browser_folder.as_ptr())
+    } else {
+        PCWSTR::null()
+    };
+    let user_data = HSTRING::from(options.profile_dir.to_string_lossy().as_ref());
+
+    let opts = CoreWebView2EnvironmentOptions::default();
+    let mut browser_args =
+        String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+    if let Some(pin) = &options.spki_pin {
+        if !pin.is_empty() {
+            browser_args.push_str(" --ignore-certificate-errors-spki-list=");
+            browser_args.push_str(pin);
+        }
+    }
+    unsafe {
+        opts.set_additional_browser_arguments(browser_args);
+    }
+    let com_opts: ICoreWebView2EnvironmentOptions = opts.into();
+
+    let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+        move |error_code, environment| {
+            on_environment_created(error_code, environment);
+            Ok(())
+        },
+    ));
+
+    let res = unsafe {
+        CreateCoreWebView2EnvironmentWithOptions(
+            browser_pcwstr,
+            PCWSTR::from_raw(user_data.as_ptr()),
+            &com_opts,
+            &handler,
+        )
+    };
+    if let Err(err) = res {
+        with_probe(|state| {
+            let msg = format!("CreateCoreWebView2EnvironmentWithOptions failed: {err}");
+            state.env_creating = false;
+            state.env_failed = Some(msg.clone());
+            state.report.runtime_error = Some(msg.clone());
+            state.report.init_phase = "environment_failed".to_string();
+            fail_all_pending_tabs(state, &msg, 0);
+        });
+    }
+}
+
+fn on_environment_created(
+    error_code: windows::core::Result<()>,
+    environment: Option<ICoreWebView2Environment>,
+) {
+    let env_opt = error_code
+        .and_then(|()| environment.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+        .ok();
+    let snap = env_opt
+        .as_ref()
+        .map(|env| collect_process_snapshot(Some(env), true, "after_env_ready"));
+
+    with_probe(|state| {
+        state.env_creating = false;
+        let Some(env) = env_opt else {
+            let msg = "WebView2 environment creation failed".to_string();
+            state.env_failed = Some(msg.clone());
+            state.report.runtime_error = Some(msg.clone());
+            state.report.init_phase = "environment_failed".to_string();
+            fail_all_pending_tabs(state, &msg, 0);
+            return;
+        };
+        state.report.webview_created = true;
+        state.report.init_phase = "environment_ready".to_string();
+        if let Some(started) = state.env_started_at {
+            state.report.init_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        state.env = Some(env);
+        if let Some(s) = snap {
+            state.report.process_snapshots.push(s);
+        }
+    });
+    drive_pending_controllers();
+}
+
+fn drive_pending_controllers() {
+    let work = with_probe(|state| {
+        let env = state.env.clone()?;
+        let hwnd = resolve_host_hwnd(state)?;
+        let waiting: Vec<usize> = state
+            .tabs
+            .iter()
+            .filter_map(|(&tab_id, tab)| {
+                if !tab.closed
+                    && tab.pending_url.is_some()
+                    && !state.com_tabs.contains_key(&tab_id)
+                    && !tab.controller_pending
+                {
+                    Some(tab_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for &tab_id in &waiting {
+            if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                tab.controller_pending = true;
+            }
+        }
+        Some((env, hwnd, waiting))
+    })
+    .flatten();
+
+    let Some((env, hwnd, waiting)) = work else {
+        return;
+    };
+
+    for tab_id in waiting {
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |error_code, controller| {
+                on_controller_created(tab_id, error_code, controller);
+                Ok(())
+            },
+        ));
+        if let Err(err) = unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) } {
+            with_probe(|state| {
+                if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                    tab.controller_pending = false;
+                    if let Some(url) = tab.pending_url.take() {
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation: tab.generation,
+                            url,
+                            message: format!("CreateCoreWebView2Controller failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn on_controller_created(
+    tab_id: usize,
+    error_code: windows::core::Result<()>,
+    controller: Option<ICoreWebView2Controller>,
+) {
+    let ctrl = match error_code
+        .and_then(|()| controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+    {
+        Ok(c) => c,
+        Err(err) => {
+            with_probe(|state| {
+                if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                    tab.controller_pending = false;
+                    if let Some(url) = tab.pending_url.take() {
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation: tab.generation,
+                            url,
+                            message: format!("CreateCoreWebView2Controller callback failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    }
+                }
+            });
+            return;
+        }
+    };
+
+    let still_alive = with_probe(|state| {
+        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+            tab.controller_pending = false;
+        }
+        state.tabs.get(&tab_id).is_some_and(|t| !t.closed)
+    })
+    .unwrap_or(false);
+
+    if !still_alive {
+        let _ = unsafe { ctrl.Close() };
+        with_probe(|state| {
+            state.report.dropped_late_callbacks += 1;
+            state.report.callbacks.push(json!({
+                "event": "controller_created_dropped",
+                "tab_id": tab_id,
+                "reason": "tab closed before controller finished initializing",
+            }));
+        });
+        return;
+    }
+
+    let webview = match unsafe { ctrl.CoreWebView2() } {
+        Ok(w) => w,
+        Err(err) => {
+            let _ = unsafe { ctrl.Close() };
+            with_probe(|state| {
+                if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                    if let Some(url) = tab.pending_url.take() {
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation: tab.generation,
+                            url,
+                            message: format!("CoreWebView2() failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    }
+                }
+            });
+            return;
+        }
+    };
+
+    let mut browser_pid = 0u32;
+    let got_pid = unsafe { webview.BrowserProcessId(&mut browser_pid) }.is_ok();
+
+    if let Err(err) = unsafe { configure_security_and_handlers(tab_id, &ctrl, &webview) } {
+        let _ = unsafe { ctrl.Close() };
+        with_probe(|state| {
+            if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                if let Some(url) = tab.pending_url.take() {
+                    state.outcomes.push_back(WebViewOutcome::Failed {
+                        tab_id,
+                        generation: tab.generation,
+                        url,
+                        message: format!("configure WebView2 failed: {err}"),
+                        web_error_status: 0,
+                    });
+                }
+            }
+        });
+        return;
+    }
+
+    let nav_info = with_probe(|state| {
+        if got_pid {
+            state.report.browser_process_id = Some(browser_pid);
+        }
+        let snap = collect_process_snapshot(state.env.as_ref(), true, "after_controller_ready");
+        state.report.process_snapshots.push(snap);
+        state.com_tabs.insert(
+            tab_id,
+            TabComHandle {
+                controller: ctrl,
+                webview: webview.clone(),
+            },
+        );
+        state.report.init_phase = "controller_ready".to_string();
+        let url = state.tabs.get(&tab_id).and_then(|t| t.pending_url.clone());
+        let layout = state.last_layout;
+        (url, layout)
+    });
+
+    if let Some((pending_url, layout_opt)) = nav_info {
+        if let Some(layout) = layout_opt {
+            apply_layout_outside_borrow(layout);
+        }
+        if let Some(url) = pending_url {
+            let hurl = HSTRING::from(url.as_str());
+            if let Err(err) = unsafe { webview.Navigate(PCWSTR::from_raw(hurl.as_ptr())) } {
+                with_probe(|state| {
+                    if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                        let generation = tab.generation;
+                        tab.pending_url = None;
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation,
+                            url,
+                            message: format!("Navigate failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+unsafe fn configure_security_and_handlers(
+    tab_id: usize,
+    controller: &ICoreWebView2Controller,
+    webview: &ICoreWebView2,
+) -> windows::core::Result<()> {
+    let settings = webview.Settings()?;
+    settings.SetAreHostObjectsAllowed(false)?;
+    settings.SetIsWebMessageEnabled(false)?;
+    settings.SetAreDefaultScriptDialogsEnabled(false)?;
+    settings.SetIsBuiltInErrorPageEnabled(false)?;
+    let mut host_allowed = BOOL(1);
+    let mut msg_enabled = BOOL(1);
+    let _ = settings.AreHostObjectsAllowed(&mut host_allowed);
+    let _ = settings.IsWebMessageEnabled(&mut msg_enabled);
+    with_probe(|state| {
+        state.report.host_objects_allowed = Some(host_allowed.as_bool());
+        state.report.web_message_enabled = Some(msg_enabled.as_bool());
+    });
+
+    let mut token = 0i64;
+    webview.add_NavigationStarting(
+        &NavigationStartingEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_pw = PWSTR::null();
+            args.Uri(&mut uri_pw)?;
+            let uri = take_pwstr(uri_pw);
+            let scheme = uri
+                .split_once(':')
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let allowed = matches!(scheme.as_str(), "http" | "https");
+            if !allowed {
+                args.SetCancel(true)?;
+                with_probe(|state| {
+                    let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                        tab.blocked_schemes_count += 1;
+                    }
+                    state.report.blocked_schemes.push(json!({
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "uri": uri,
+                        "scheme": scheme,
+                        "cancelled_in": "NavigationStarting",
+                        "host_objects_allowed": false,
+                        "web_message_enabled": false,
+                    }));
+                    state.outcomes.push_back(WebViewOutcome::SchemeBlocked {
+                        tab_id,
+                        generation,
+                        uri,
+                        scheme,
+                    });
+                });
+            } else {
+                with_probe(|state| {
+                    let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationStarting",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "uri": uri,
+                    }));
+                });
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    webview.add_SourceChanged(
+        &SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let mut uri_pw = PWSTR::null();
+            wv.Source(&mut uri_pw)?;
+            let url = take_pwstr(uri_pw);
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get_mut(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                };
+                if tab.closed || tab.pending_url.is_some() {
+                    if tab.closed {
+                        state.report.dropped_late_callbacks += 1;
+                    }
+                    return;
+                }
+                tab.current_url = url.clone();
+                state.report.callbacks.push(json!({
+                    "event": "SourceChanged",
+                    "tab_id": tab_id,
+                    "generation": tab.generation,
+                    "url": url,
+                }));
+                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                    tab_id,
+                    url: Some(url),
+                    title: None,
+                    can_go_back: None,
+                    can_go_forward: None,
+                });
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    webview.add_DocumentTitleChanged(
+        &DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let mut title_pw = PWSTR::null();
+            wv.DocumentTitle(&mut title_pw)?;
+            let title = take_pwstr(title_pw);
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get_mut(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                };
+                if tab.closed {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                }
+                tab.title = title.clone();
+                state.report.callbacks.push(json!({
+                    "event": "DocumentTitleChanged",
+                    "tab_id": tab_id,
+                    "generation": tab.generation,
+                    "title": title,
+                }));
+                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                    tab_id,
+                    url: None,
+                    title: Some(title),
+                    can_go_back: None,
+                    can_go_forward: None,
+                });
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    webview.add_HistoryChanged(
+        &HistoryChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let mut back = BOOL(0);
+            let mut forward = BOOL(0);
+            wv.CanGoBack(&mut back)?;
+            wv.CanGoForward(&mut forward)?;
+            let can_go_back = back.as_bool();
+            let can_go_forward = forward.as_bool();
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get_mut(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                };
+                if tab.closed {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                }
+                tab.can_go_back = can_go_back;
+                tab.can_go_forward = can_go_forward;
+                state.report.callbacks.push(json!({
+                    "event": "HistoryChanged",
+                    "tab_id": tab_id,
+                    "generation": tab.generation,
+                    "can_go_back": can_go_back,
+                    "can_go_forward": can_go_forward,
+                }));
+                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                    tab_id,
+                    url: None,
+                    title: None,
+                    can_go_back: Some(can_go_back),
+                    can_go_forward: Some(can_go_forward),
+                });
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
+        webview2.add_WebResourceResponseReceived(
+            &WebResourceResponseReceivedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let req = args.Request()?;
+                let mut uri_pw = PWSTR::null();
+                req.Uri(&mut uri_pw)?;
+                let url = take_pwstr(uri_pw);
+                if url.ends_with("/favicon.ico") {
+                    return Ok(());
+                }
+                let mut method_pw = PWSTR::null();
+                req.Method(&mut method_pw)?;
+                let method = take_pwstr(method_pw);
+
+                let resp = args.Response()?;
+                let mut status_code = 0i32;
+                resp.StatusCode(&mut status_code)?;
+                let headers = resp.Headers()?;
+                let ct_key = HSTRING::from("Content-Type");
+                let mut ct_pw = PWSTR::null();
+                let content_type = headers
+                    .GetHeader(PCWSTR::from_raw(ct_key.as_ptr()), &mut ct_pw)
+                    .ok()
+                    .map(|()| take_pwstr(ct_pw));
+                let vary_key = HSTRING::from("Vary");
+                let mut vary_pw = PWSTR::null();
+                let vary = headers
+                    .GetHeader(PCWSTR::from_raw(vary_key.as_ptr()), &mut vary_pw)
+                    .ok()
+                    .map(|()| take_pwstr(vary_pw));
+
+                with_probe(|state| {
+                    let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    state.report.response_metadata.push(json!({
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "method": method,
+                        "url": url,
+                        "status_code": status_code,
+                        "content_type": content_type,
+                        "vary": vary,
+                        "has_get_content_api": true,
+                    }));
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+
+    webview.add_NavigationCompleted(
+        &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut is_success = BOOL(0);
+            args.IsSuccess(&mut is_success)?;
+            let mut error_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+            args.WebErrorStatus(&mut error_status)?;
+            let mut nav_id = 0u64;
+            let _ = args.NavigationId(&mut nav_id);
+
+            let (url, title, can_go_back, can_go_forward) = if let Some(wv) = sender {
+                let mut uri_pw = PWSTR::null();
+                let _ = wv.Source(&mut uri_pw);
+                let u = take_pwstr(uri_pw);
+
+                let mut title_pw = PWSTR::null();
+                let _ = wv.DocumentTitle(&mut title_pw);
+                let t = take_pwstr(title_pw);
+
+                let mut back = BOOL(0);
+                let mut fwd = BOOL(0);
+                let _ = wv.CanGoBack(&mut back);
+                let _ = wv.CanGoForward(&mut fwd);
+                (u, t, back.as_bool(), fwd.as_bool())
+            } else {
+                (String::new(), String::new(), false, false)
+            };
+
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get_mut(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationCompleted_dropped",
+                        "tab_id": tab_id,
+                        "navigation_id": nav_id,
+                        "reason": "tab closed",
+                    }));
+                    return;
+                };
+                if tab.closed {
+                    state.report.dropped_late_callbacks += 1;
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationCompleted_dropped",
+                        "tab_id": tab_id,
+                        "navigation_id": nav_id,
+                        "reason": "tab closed",
+                    }));
+                    return;
+                }
+
+                let generation = tab.generation;
+                if is_success.as_bool() {
+                    tab.pending_url = None;
+                    tab.current_url = url.clone();
+                    tab.title = if title.is_empty() {
+                        url.clone()
+                    } else {
+                        title.clone()
+                    };
+                    tab.can_go_back = can_go_back;
+                    tab.can_go_forward = can_go_forward;
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationCompleted",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "navigation_id": nav_id,
+                        "is_success": true,
+                        "url": url,
+                        "title": tab.title,
+                        "can_go_back": can_go_back,
+                        "can_go_forward": can_go_forward,
+                    }));
+                    state.outcomes.push_back(WebViewOutcome::Committed {
+                        tab_id,
+                        generation,
+                        url,
+                        title: tab.title.clone(),
+                        can_go_back,
+                        can_go_forward,
+                    });
+                } else {
+                    let failed_url = tab.pending_url.take().unwrap_or_else(|| url.clone());
+                    let err_name = web_error_name(error_status);
+                    let is_scheme_cancel = error_status
+                        == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                        && tab.blocked_schemes_count > 0;
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationCompleted",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "navigation_id": nav_id,
+                        "is_success": false,
+                        "web_error_status": error_status.0,
+                        "web_error_name": err_name,
+                        "url": failed_url,
+                        "scheme_cancel": is_scheme_cancel,
+                    }));
+                    if !is_scheme_cancel {
+                        let msg = format!(
+                            "WebView2 navigation failed ({err_name}, status {}): {failed_url}",
+                            error_status.0
+                        );
+                        state.report.failures.push(json!({
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "url": failed_url,
+                            "web_error_status": error_status.0,
+                            "web_error_name": err_name,
+                            "message": msg,
+                        }));
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation,
+                            url: failed_url,
+                            message: msg,
+                            web_error_status: error_status.0,
+                        });
+                    }
+                }
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    controller.add_GotFocus(
+        &FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
+            with_probe(|state| {
+                state.report.focus_transitions.push(json!({
+                    "event": "webview_got_focus",
+                    "tab_id": tab_id,
+                }));
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    controller.add_LostFocus(
+        &FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
+            with_probe(|state| {
+                state.report.focus_transitions.push(json!({
+                    "event": "webview_lost_focus",
+                    "tab_id": tab_id,
+                }));
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    controller.add_AcceleratorKeyPressed(
+        &AcceleratorKeyPressedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut vk = 0u32;
+            args.VirtualKey(&mut vk)?;
+            let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if ctrl_down && vk == ('L' as u32) {
+                args.SetHandled(true)?;
+                with_probe(|state| {
+                    state.report.focus_transitions.push(json!({
+                        "event": "ctrl_l_accelerator_intercepted",
+                        "tab_id": tab_id,
+                    }));
+                    state
+                        .outcomes
+                        .push_back(WebViewOutcome::FocusAddressBarRequested);
+                });
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    Ok(())
+}
+
+fn apply_layout_outside_borrow(layout: WebViewLayout) {
+    let snapshot = with_probe(|state| {
+        state.last_layout = Some(layout);
+        let hwnd = resolve_host_hwnd(state)?;
+        let (rect, scale, client_w, client_h) = compute_bounds(hwnd, &layout);
+
+        if layout.open_menu && layout.active_is_webview {
+            let win_w_dip = (client_w as f64) / scale;
+            let menu_right_dip = (win_w_dip - 12.0).max(0.0);
+            let menu_left_dip = (menu_right_dip - 192.0).max(0.0);
+            let menu_top_dip = 89.0;
+            let menu_bottom_dip = menu_top_dip + 280.0;
+            let wv_top_dip = (rect.top as f64) / scale;
+            let wv_right_dip = (rect.right as f64) / scale;
+            let wv_bottom_dip = (rect.bottom as f64) / scale;
+            let overlaps = menu_bottom_dip > wv_top_dip
+                && menu_top_dip < wv_bottom_dip
+                && menu_right_dip > 0.0
+                && menu_left_dip < wv_right_dip;
+            state.report.menu_overlay_observation = Some(json!({
+                "menu_rect_dip": {
+                    "left": menu_left_dip,
+                    "top": menu_top_dip,
+                    "right": menu_right_dip,
+                    "bottom": menu_bottom_dip,
+                },
+                "webview_rect_dip": {
+                    "left": 0.0,
+                    "top": wv_top_dip,
+                    "right": wv_right_dip,
+                    "bottom": wv_bottom_dip,
+                },
+                "overlaps": overlaps,
+                "airspace_restriction": "WebView2 child HWND (Chrome_WidgetWin_0) always paints above parent wgpu/iced swapchain; iced z-50 dropdown menu overlaps WebView rect and is occluded unless rendered in an owned popup HWND or WebView bounds are trimmed/hidden",
+            }));
+        }
+
+        let bounds_tuple = (rect.left, rect.top, rect.right, rect.bottom);
+        let bounds_changed = state.last_bounds != Some(bounds_tuple);
+        if bounds_changed && !state.com_tabs.is_empty() {
+            state.last_bounds = Some(bounds_tuple);
+            state.report.bounds_history.push(json!({
+                "client_px": [client_w, client_h],
+                "dpi_scale": scale,
+                "webview_rect_px": [rect.left, rect.top, rect.right, rect.bottom],
+                "active_tab_id": layout.active_tab_id,
+                "active_is_webview": layout.active_is_webview,
+            }));
+        }
+
+        let handles: Vec<(usize, ICoreWebView2Controller)> = state
+            .com_tabs
+            .iter()
+            .map(|(&tab_id, com)| (tab_id, com.controller.clone()))
+            .collect();
+        Some((rect, handles))
+    })
+    .flatten();
+
+    let Some((rect, handles)) = snapshot else {
+        return;
+    };
+
+    // 在释放 PROBE 借用后再调用 SetBounds / SetIsVisible，避免 Win32 焦点或大小回调重入。
+    for (tab_id, controller) in handles {
+        let visible = layout.active_is_webview && tab_id == layout.active_tab_id;
+        unsafe {
+            let _ = controller.SetBounds(rect);
+            let _ = controller.SetIsVisible(visible);
+        }
+    }
+}
+
+fn drive_pending_evals() {
+    let jobs = with_probe(|state| {
+        let mut ready = Vec::new();
+        let mut deferred = VecDeque::new();
+        while let Some((tab_id, key, script)) = state.pending_evals.pop_front() {
+            if let Some(com) = state.com_tabs.get(&tab_id) {
+                ready.push((com.webview.clone(), key, script));
+            } else {
+                deferred.push_back((tab_id, key, script));
+            }
+        }
+        state.pending_evals = deferred;
+        ready
+    })
+    .unwrap_or_default();
+
+    for (wv, key, script) in jobs {
+        let hscript = HSTRING::from(script.as_str());
+        let key_clone = key.clone();
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |err, result_json| {
+            let res_val = match err {
+                Ok(()) => serde_json::from_str::<serde_json::Value>(&result_json)
+                    .unwrap_or(serde_json::Value::String(result_json)),
+                Err(e) => json!({ "error": format!("{e}") }),
+            };
+            with_probe(|st| {
+                st.report.script_results.insert(key_clone.clone(), res_val);
+            });
+            Ok(())
+        }));
+        if let Err(err) = unsafe { wv.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler) }
+        {
+            with_probe(|state| {
+                state
+                    .report
+                    .script_results
+                    .insert(key, json!({ "error": format!("{err}") }));
+            });
+        }
+    }
+}
+
+enum DeferredComAction {
+    NeedEnvStart,
+    Navigate {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+        webview: ICoreWebView2,
+    },
+    GoBack(ICoreWebView2),
+    GoForward(ICoreWebView2),
+    Reload(ICoreWebView2),
+    Stop(ICoreWebView2),
+    CloseTab(TabComHandle),
+    FocusWebView {
+        tab_id: usize,
+        controller: ICoreWebView2Controller,
+    },
+    FocusAddressBar(HWND),
+    ResizeWindow {
+        hwnd: HWND,
+        width: i32,
+        height: i32,
+    },
+}
+
+/// UI 线程 tick 驱动：执行宿主发出的 WebView2 命令、同步视口几何与菜单叠加观测，并
+/// 返回供 `AutoscapeHost` 消费的回调结果。
+pub fn sync_on_ui_thread(
+    options: &WebViewProbeOptions,
+    commands: Vec<WebViewCommand>,
+    layout: WebViewLayout,
+) -> Vec<WebViewOutcome> {
+    if !options.enabled {
+        return Vec::new();
+    }
+    ensure_probe(options);
+
+    let deferred = with_probe(|state| {
+        let mut actions = Vec::new();
+        for cmd in commands {
+            match cmd {
+                WebViewCommand::Navigate {
+                    tab_id,
+                    generation,
+                    url,
+                } => {
+                    let entry = state
+                        .tabs
+                        .entry(tab_id)
+                        .or_insert_with(|| TabNavState::new(generation, url.clone()));
+                    entry.generation = generation;
+                    entry.pending_url = Some(url.clone());
+                    entry.closed = false;
+
+                    if let Some(err) = &state.env_failed {
+                        let msg = err.clone();
+                        entry.pending_url = None;
+                        state.report.failures.push(json!({
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "url": url,
+                            "web_error_status": 0,
+                            "message": msg,
+                        }));
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation,
+                            url,
+                            message: msg,
+                            web_error_status: 0,
+                        });
+                        continue;
+                    }
+
+                    state.outcomes.push_back(WebViewOutcome::Started {
+                        tab_id,
+                        generation,
+                        url: url.clone(),
+                    });
+
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::Navigate {
+                            tab_id,
+                            generation,
+                            url,
+                            webview: com.webview.clone(),
+                        });
+                    } else {
+                        actions.push(DeferredComAction::NeedEnvStart);
+                    }
+                }
+                WebViewCommand::GoBack { tab_id } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::GoBack(com.webview.clone()));
+                    }
+                }
+                WebViewCommand::GoForward { tab_id } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::GoForward(com.webview.clone()));
+                    }
+                }
+                WebViewCommand::Reload { tab_id, generation } => {
+                    if let Some(t) = state.tabs.get_mut(&tab_id) {
+                        t.generation = generation;
+                        t.pending_url = Some(t.current_url.clone());
+                    }
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::Reload(com.webview.clone()));
+                    }
+                }
+                WebViewCommand::Stop { tab_id } => {
+                    if let Some(t) = state.tabs.get_mut(&tab_id) {
+                        t.generation += 1;
+                        t.pending_url = None;
+                    }
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::Stop(com.webview.clone()));
+                    }
+                }
+                WebViewCommand::CloseTab { tab_id } => {
+                    if let Some(t) = state.tabs.get_mut(&tab_id) {
+                        t.closed = true;
+                        t.pending_url = None;
+                    }
+                    if let Some(com) = state.com_tabs.remove(&tab_id) {
+                        actions.push(DeferredComAction::CloseTab(com));
+                    }
+                }
+                WebViewCommand::Eval {
+                    tab_id,
+                    key,
+                    script,
+                } => {
+                    state.pending_evals.push_back((tab_id, key, script));
+                }
+                WebViewCommand::FocusWebView { tab_id } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::FocusWebView {
+                            tab_id,
+                            controller: com.controller.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::FocusAddressBar => {
+                    if let Some(hwnd) = resolve_host_hwnd(state) {
+                        actions.push(DeferredComAction::FocusAddressBar(hwnd));
+                    }
+                }
+                WebViewCommand::ResizeWindow { width, height } => {
+                    if let Some(hwnd) = resolve_host_hwnd(state) {
+                        actions.push(DeferredComAction::ResizeWindow {
+                            hwnd,
+                            width,
+                            height,
+                        });
+                    }
+                }
+            }
+        }
+        actions
+    })
+    .unwrap_or_default();
+
+    for action in deferred {
+        match action {
+            DeferredComAction::NeedEnvStart => {
+                maybe_start_environment();
+                drive_pending_controllers();
+            }
+            DeferredComAction::Navigate {
+                tab_id,
+                generation,
+                url,
+                webview,
+            } => {
+                let hurl = HSTRING::from(url.as_str());
+                if let Err(err) = unsafe { webview.Navigate(PCWSTR::from_raw(hurl.as_ptr())) } {
+                    with_probe(|state| {
+                        if let Some(t) = state.tabs.get_mut(&tab_id) {
+                            t.pending_url = None;
+                        }
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation,
+                            url,
+                            message: format!("Navigate failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    });
+                }
+            }
+            DeferredComAction::GoBack(wv) => {
+                let _ = unsafe { wv.GoBack() };
+            }
+            DeferredComAction::GoForward(wv) => {
+                let _ = unsafe { wv.GoForward() };
+            }
+            DeferredComAction::Reload(wv) => {
+                let _ = unsafe { wv.Reload() };
+            }
+            DeferredComAction::Stop(wv) => {
+                let _ = unsafe { wv.Stop() };
+            }
+            DeferredComAction::CloseTab(com) => {
+                let _ = unsafe { com.webview.Stop() };
+                let _ = unsafe { com.controller.Close() };
+            }
+            DeferredComAction::FocusWebView { tab_id, controller } => {
+                let res = unsafe {
+                    controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                };
+                with_probe(|state| {
+                    state.report.focus_transitions.push(json!({
+                        "event": "focus_webview_requested",
+                        "tab_id": tab_id,
+                        "ok": res.is_ok(),
+                    }));
+                });
+            }
+            DeferredComAction::FocusAddressBar(hwnd) => {
+                let prev = unsafe { GetFocus() };
+                let _ = unsafe { SetFocus(Some(hwnd)) };
+                let after = unsafe { GetFocus() };
+                with_probe(|state| {
+                    state.report.focus_transitions.push(json!({
+                        "event": "focus_host_address_bar",
+                        "host_hwnd_focused": after == hwnd,
+                        "focus_changed_from_child": prev != hwnd && after == hwnd,
+                    }));
+                });
+            }
+            DeferredComAction::ResizeWindow {
+                hwnd,
+                width,
+                height,
+            } => {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let scale = dpi as f64 / 96.0;
+                let phys_w = ((width as f64) * scale).round() as i32;
+                let phys_h = ((height as f64) * scale).round() as i32;
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        phys_w,
+                        phys_h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+    }
+
+    drive_pending_controllers();
+    apply_layout_outside_borrow(layout);
+    drive_pending_evals();
+
+    with_probe(|state| {
+        let mut out = Vec::with_capacity(state.outcomes.len());
+        while let Some(ev) = state.outcomes.pop_front() {
+            out.push(ev);
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+pub fn close_all_on_ui_thread() {
+    let taken = with_probe(|state| {
+        let coms = std::mem::take(&mut state.com_tabs);
+        for tab in state.tabs.values_mut() {
+            tab.closed = true;
+            tab.pending_url = None;
+        }
+        let env = state.env.take();
+        let created = state.report.webview_created;
+        (coms, env, created)
+    });
+    let Some((coms, env, created)) = taken else {
+        return;
+    };
+    for (_, com) in coms {
+        let _ = unsafe { com.webview.Stop() };
+        let _ = unsafe { com.controller.Close() };
+    }
+    let snap = collect_process_snapshot(env.as_ref(), created, "after_close_all");
+    drop(env);
+    with_probe(|state| {
+        state.report.closed_cleanly = true;
+        state.report.process_snapshots.push(snap);
+        state.report.close_process_count = Some(state.com_tabs.len());
+    });
+}
+
+pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
+    with_probe(|state| {
+        let r = &state.report;
+        json!({
+            "enabled": state.options.enabled,
+            "binding": "direct-webview2-com-0.39.1",
+            "webview_created": r.webview_created,
+            "init_phase": r.init_phase,
+            "runtime_version": r.runtime_version,
+            "runtime_error": r.runtime_error,
+            "profile_dir": r.profile_dir,
+            "init_ms": r.init_ms,
+            "browser_process_id": r.browser_process_id,
+            "live_controllers": state.com_tabs.len(),
+            "process_snapshots": r.process_snapshots,
+            "callbacks": r.callbacks,
+            "dropped_late_callbacks": r.dropped_late_callbacks,
+            "blocked_schemes": r.blocked_schemes,
+            "failures": r.failures,
+            "response_metadata": r.response_metadata,
+            "bounds_history": r.bounds_history,
+            "menu_overlay_observation": r.menu_overlay_observation,
+            "focus_transitions": r.focus_transitions,
+            "script_results": r.script_results,
+            "closed_cleanly": r.closed_cleanly,
+            "security": {
+                "host_objects_allowed": r.host_objects_allowed,
+                "web_message_enabled": r.web_message_enabled,
+            },
+            "plan_005_interface_handoff": {
+                "surface_kind": "win32_child_hwnd_over_parent_hwnd",
+                "requires_sta_ui_thread": true,
+                "bounds_api": "ICoreWebView2Controller::SetBounds(RECT physical px)",
+                "visibility_api": "ICoreWebView2Controller::SetIsVisible(bool)",
+                "focus_api": "ICoreWebView2Controller::MoveFocus / SetFocus(host_hwnd) + AcceleratorKeyPressed",
+                "close_api": "ICoreWebView2Controller::Close()",
+                "menu_overlay_limitation": "Child HWND airspace occludes parent GPU-rendered z-50 overlays",
+            },
+            "plan_006_interface_handoff": {
+                "response_metadata_hook": "ICoreWebView2_2::add_WebResourceResponseReceived (Request.Uri, Response.StatusCode, Response.Headers Content-Type/Vary)",
+                "response_body_hook": "ICoreWebView2WebResourceResponseView::GetContent (async IStream)",
+                "cancel_and_redirect_hook": "ICoreWebView2::add_NavigationStarting (SetCancel) / WebView2 Stop()",
+                "scheme_split": "http/https stay in WebView2; add:// & confirmed text/vnd.autodown can hand off to native AutoDown outlet",
+            },
+        })
+    })
+}
+
+/// 生成测试脚本使用的安全 DOM 探针 JS（禁止在产品默认路径执行）。
+pub fn preset_probe_script(preset: &str) -> String {
+    match preset {
+        "scroll_and_cjk_form" => r#"(function(){
+            window.scrollTo(0, 420);
+            var y = Math.round(window.scrollY || document.documentElement.scrollTop || 0);
+            var inp = document.getElementById('cjk-input');
+            var out = document.getElementById('form-output');
+            if (inp) {
+                inp.focus();
+                inp.value = '中文测试';
+                inp.dispatchEvent(new Event('input', {bubbles:true}));
+                var btn = document.getElementById('submit-btn');
+                if (btn) btn.click();
+            }
+            var hostKeys = 0;
+            try {
+                if (window.chrome && window.chrome.webview && window.chrome.webview.hostObjects) {
+                    hostKeys = Object.keys(window.chrome.webview.hostObjects).length;
+                }
+            } catch (e) { hostKeys = 0; }
+            return {
+                scrollY: y,
+                inputValue: inp ? inp.value : null,
+                formOutput: out ? out.textContent : null,
+                hostObjectKeysCount: hostKeys
+            };
+        })()"#
+            .to_string(),
+        "click_next_link" => r#"(function(){
+            var a = document.getElementById('next-link');
+            if (a) a.click();
+            return { clicked: !!a, href: a ? a.getAttribute('href') : null };
+        })()"#
+            .to_string(),
+        "trigger_app_scheme" => r#"(function(){
+            try {
+                var a = document.createElement('a');
+                a.href = 'app://auto.demo.counter/';
+                document.body.appendChild(a);
+                a.click();
+            } catch (e) {}
+            return {
+                triggered: 'app://auto.demo.counter/'
+            };
+        })()"#
+            .to_string(),
+        "trigger_add_scheme" => r#"(function(){
+            try {
+                var a = document.createElement('a');
+                a.href = 'add://127.0.0.1/doc';
+                document.body.appendChild(a);
+                a.click();
+            } catch (e) {}
+            return {
+                triggered: 'add://127.0.0.1/doc'
+            };
+        })()"#
+            .to_string(),
+        "check_focus" => r#"(function(){
+            var hostKeys = 0;
+            try {
+                if (window.chrome && window.chrome.webview && window.chrome.webview.hostObjects) {
+                    hostKeys = Object.keys(window.chrome.webview.hostObjects).length;
+                }
+            } catch (e) { hostKeys = 0; }
+            return {
+                hasFocus: document.hasFocus(),
+                activeTag: document.activeElement ? document.activeElement.tagName : null,
+                url: location.href,
+                title: document.title,
+                hostObjectKeysCount: hostKeys
+            };
+        })()"#
+            .to_string(),
+        other => other.to_string(),
+    }
+}
