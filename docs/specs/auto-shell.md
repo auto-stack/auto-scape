@@ -1,30 +1,28 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。
+> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。
 
 ## 1. 权责与所有权边界
 
 | 层 | 权威来源 | 所有权 |
 |---|---|---|
 | `.at` 浏览器外壳 | [src/front/app.at](../../src/front/app.at)、[src/front/types.at](../../src/front/types.at) | 七区视图树、地址输入草稿（`address_text` / `address_dirty`）、菜单展开态、目录筛选输入、悬停提示展示、快捷键声明（`bind`）、聚焦意图（`ui.focus`）与类型化动作发射（`cmd_seq` / `cmd_kind` / `cmd_arg` / `cmd_index`）。 |
-| 运行时桥接 | [src/auto_shell.rs](../../src/auto_shell.rs)（`AutoShellRuntime`、`AutoscapeAutoWindow`、`project_auto_view`） | 编译与挂载 `.at` 包、指纹门控投影同步（`sync_from_host`）、帧代次校核与 ACE/AV 事件派发（`dispatch_ui_event`）、将 `PackageFrame::view()` 投影为 `View<ShellAutoMsg>` 并把真实内容视口接入 `<outlet>`。 |
+| 运行时桥接 | [src/auto_shell.rs](../../src/auto_shell.rs)（`AutoShellRuntime`、`AutoscapeAutoWindow`、`project_auto_view`） | 编译与挂载 `.at` 包、指纹门控投影同步（`sync_from_host`，含宿主历史游标派生的 `can_go_back` / `can_go_forward`）、帧代次校核与 ACE/AV 事件派发（`dispatch_ui_event`）、将 `PackageFrame::view()` 投影为 `View<ShellAutoMsg>` 并把真实内容视口接入 `<outlet>`。 |
 | ASE 浏览器宿主 | [src/browser_shell.rs](../../src/browser_shell.rs)（`AutoscapeHost`） | 地址归一化与 `ase-m0` 严格解析、每页签 `nav_generation` 与提交状态机、每页历史游标、收藏 JSON 原子持久化、guest `AseSessionHost` 会话上限（2 活）与释放、AutoWeb HTTPS 只读 worker。 |
 | 原生窗口与桌面宿主 | [src/main.rs](../../src/main.rs)、`auto_ui_runtime` | Windows 独立窗口（`run_app_with_title`）与 AutoOS 桌面协议（`run_native_client` / `ClientTarget::Desktop`）、`FocusRequest` 一次性聚焦（`address_input_id()` = `auto_input_地址_0_false`）。 |
 
 ## 2. 七区与交互合同
 
 `.at` 外壳在同一原生窗口内定义全部七区：
-1. **标题和主菜单**：常规宽度在页签行左侧显示 AutoScape。第二行右端 `⋮` 打开右对齐的纵向主菜单，覆盖内容区上方。菜单提供页签、导航与收藏动作，选择动作后收起。
-2. **地址栏**：第二行左侧为 `←`（`Back`）、`→`（`Forward`）、`↻`/`✕`（`RefreshOrStop`），中间为可伸缩地址输入。编辑草稿留在 `.at`，回车提交进入 `AutoscapeHost`。未登记或失败请求保留已提交地址与历史，内容区显示失败与重试。
-3. **右侧工具栏**：地址框右侧为 `☆`、收藏面板和 `⋮`。窄窗可从主菜单打开收藏面板。
-4. **页签行**：位于窗口内容的第一行。动态渲染 `List<TabItem>`，支持 `＋` 新建、切换、单独 `×` 关闭与 `…` 待提交提示。当前页使用主题主色和对应前景，未选中页使用中性主题色。窗口宽度 `< 720px` 时标题截断为 6 字符 + `…`。
-5. **收藏栏**：位于导航工具栏下方，`if .show_favorites_bar && !.narrow` 时显示收藏项与删除按钮。窄窗收起收藏栏，收藏相关动作仍可从 `⋮` 访问。
-6. **主内容区与 `<outlet>`**：
-   - 未打开外部内容时直接在 `.at` 渲染 Gallery 目录、筛选输入、`mouse-area` 悬停提示（`onmouseenter: .HoverIn` / `onmouseleave: .HoverOut`）以及教程/源码预览触发按钮。
-   - 打开本地应用（`Counter` / `Clock` / `Todo`）、教程/源码预览或 AutoWeb HTTPS 只读文档时，`.at` 激活 `<outlet>` 槽位，由 `render_outlet_content` 填入真实内容视口；guest 内容区事件（`ShellAutoMsg::FrameClick` / `ShellAutoMsg::Package`）直接进入对应应用会话，不与 `.at` 外壳状态混淆。
-7. **底部状态栏**：按 `悬停目标 > 错误 > 加载中 > 已提交来源` 优先级显示状态，并附带 `就绪` 标记。
+1. **标题和页签行**：保留原生窗口标题栏的产品名，内容第一行为连续冷蓝灰页签带（`bg-muted`，底部细线）。活动页签使用浅靛蓝底色、深靛蓝文字与左侧 3px 靛蓝选中条，圆角只保留右侧；未选中页签使用中性前景，悬停提亮。新建与关闭使用 Lucide 线性图标。窗口宽度 `< 720px` 时标题截断为 6 字符 + `…`。
+2. **导航工具栏**：第二行使用页面底色。左侧依次为后退、前进和刷新/停止，同一视觉重量的 Lucide 线性图标（`arrow-left` / `arrow-right` / `rotate-cw` / `x`）。历史边界按钮带 `disabled` 并以减弱前景显示，点击不改变已提交地址。中间为可伸缩的浅填充、细边线、轻圆角地址输入；编辑草稿留在 `.at`，回车提交进入 `AutoscapeHost`，失败保留已提交地址与历史。右侧依次为收藏当前页（`star`）、收藏面板（`bookmark`）与三点菜单（`more-vertical`）。
+3. **图标与提示协议**：图标按钮的标签内嵌 U+EE01 `<lucide-name>` U+EE02 `<visible-text>` U+EE03 `<tooltip>`，由原生渲染器解析为线性图标与悬停提示，操作名称可辨认。
+4. **三点菜单**：右边缘与 ⋮ 对齐，锚在导航行下沿（`top-[89px]`），绝对定位覆盖在内容之上，打开时内容区位置不变。菜单使用独立 `bg-popover` 表面、细描边与轻阴影，展开时 ⋮ 显示选中底色。项目统一左对齐，按页签（新建/关闭）、导航（后退/前进/刷新/停止）与收藏（收藏栏/添加收藏/收藏面板）三组排列，组间以细线分隔；执行动作后收起。
+5. **收藏栏**：导航工具栏下方以细线分隔的窄条，`if .show_favorites_bar && !.narrow` 时显示真实收藏标题与删除图标。窄窗收起收藏栏，收藏相关动作仍可从菜单访问。
+6. **主内容区与 `<outlet>`**：未打开外部内容时，`.at` 在冷调内容底上渲染 Gallery：标题、筛选输入与 `border` / `bg-card` / `shadow-sm` 轻轮廓卡片，保留目录筛选、打开、教程与源码预览入口，`mouse-area` 悬停驱动 `HoverIn` / `HoverOut`。常规宽度在卡片行下方列出带应用名的源码预览项；窄窗使用紧凑卡片并收起源码列表与卡片摘要。打开本地应用（`Counter` / `Clock` / `Todo`）、教程/源码预览或 AutoWeb HTTPS 只读文档时，`.at` 激活 `<outlet>`，由 `render_outlet_content` 填入真实内容视口；guest 内容区事件（`ShellAutoMsg::FrameClick` / `ShellAutoMsg::Package`）直接进入对应应用会话。
+7. **底部状态栏**：主内容行以 `flex-1` 占满剩余高度，状态栏随后贴住内容窗口底边，顶部细线分隔。按 `悬停目标 > 错误 > 加载中 > 已提交来源` 的宿主优先级显示 `status_line`，非悬停时右侧显示 `就绪`。
 
-窗口启动时，`AUTO_UI_THEME=light` 或 `dark` 选定主题模式。缺省与 `system` 在 Windows 读取系统应用主题。浏览器外壳的背景和前景使用同一主题模式的颜色。
+浅色主题使用冷蓝灰中性面与靛蓝提示；深色主题通过 `dark:` 变体维持同一语义层级，保证前景与选中态可读。两种模式沿用 `< 720px` 窄窗断点。
 
 快捷键由 `.at` `bind` 块声明，运行时通过 `compile_age_package_widget_runtime` 抽取并映射到 `Component::key_bindings` / `Component::key_message`：
 - `Ctrl+T` → `NewTab`

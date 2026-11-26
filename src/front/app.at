@@ -1,5 +1,8 @@
 use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem
 
+// 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
+// EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
+// text 占位，构建前由 scripts/plan003-icons.py 还原为实际码位。
 widget App {
     msg {
         MenuToggle(str),
@@ -37,7 +40,7 @@ widget App {
         PushCatalog(str, str, str, str, str, bool),
         ClearSources,
         PushSource(str, int, str),
-        SyncNav(int, str, bool, str, str, bool),
+        SyncNav(int, str, bool, str, str, bool, bool, bool),
         SyncChrome(bool, bool, bool, str, str, str),
         SyncViewport(bool, bool, str, str)
     }
@@ -65,6 +68,8 @@ widget App {
         var show_gallery bool = true
         var catalog_filter str = ""
         var preview_error str = ""
+        var can_go_back bool = false
+        var can_go_forward bool = false
         var tabs List<TabItem> = []
         var bookmarks List<BookmarkItem> = []
         var catalog List<CatalogItem> = []
@@ -77,169 +82,215 @@ widget App {
     }
 
     view {
-        col (style: "relative w-full h-full bg-background text-foreground") {
-            row (style: "w-full h-10 px-3 gap-1 items-center bg-muted") {
-                if !.narrow {
-                    text "AutoScape" { style: "mr-3 text-sm font-semibold text-foreground" }
-                }
+        col (style: "relative w-full h-full bg-muted text-foreground") {
+            // ── Region 1: Tab strip (native title bar stays above) ──
+            row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
                 for tab in .tabs {
                     if tab.active {
-                        row (style: "gap-0.5 items-center rounded-lg bg-primary") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90" }
-                            button "×" { onclick: .CloseTab(tab.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90" }
+                        row (style: "h-8 gap-0.5 items-center rounded-r-md border-l-3 border-primary bg-indigo-50 dark:bg-indigo-950") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-7 px-2 rounded-md bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-100 dark:hover:bg-indigo-900" }
+                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-7 w-6 p-0 rounded-md bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900" }
                         }
                     } else {
-                        row (style: "gap-0.5 items-center rounded-lg bg-muted") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "px-2 py-1 rounded-md bg-muted text-muted-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                            button "×" { onclick: .CloseTab(tab.index), style: "px-2 py-1 rounded-md bg-muted text-muted-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                        row (style: "h-8 gap-0.5 items-center rounded-md bg-transparent") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-7 px-2 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-background hover:text-foreground" }
+                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-7 w-6 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
                         }
                     }
                 }
-                button "＋" { onclick: .NewTab, style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground hover:bg-muted" }
+                button "plus新建页签" { onclick: .NewTab, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
             }
 
-            row (style: "w-full h-12 px-3 gap-1.5 items-center bg-background") {
-                button "←" { onclick: .Back, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
-                button "→" { onclick: .Forward, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
-                if .pending {
-                    button "✕" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+            // ── Region 2: Navigation toolbar ──
+            row (style: "w-full h-12 px-3 gap-1.5 items-center bg-background border-b") {
+                if .can_go_back {
+                    button "arrow-left后退" { onclick: .Back, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 } else {
-                    button "↻" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                    button "arrow-left后退（不可用）" { onclick: .Back, disabled: true, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground" }
+                }
+                if .can_go_forward {
+                    button "arrow-right前进" { onclick: .Forward, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
+                } else {
+                    button "arrow-right前进（不可用）" { onclick: .Forward, disabled: true, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground" }
+                }
+                if .pending {
+                    button "x停止" { onclick: .RefreshOrStop, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
+                } else {
+                    button "rotate-cw刷新" { onclick: .RefreshOrStop, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
                 input {
                     value: .address_text
                     placeholder: "地址"
                     oninput: .EditAddress
                     onenter: .SubmitAddress
-                    style: "w-full px-3 py-1.5 rounded-lg border bg-muted text-foreground"
+                    style: "w-full h-8 px-3 rounded-md border bg-muted text-foreground text-sm"
                 }
-                button "☆" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                button "star收藏当前页" { onclick: .FavoriteAdd, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 if !.narrow {
-                    button "收藏" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                    button "bookmark收藏面板" { onclick: .ToggleFavoritesPanel, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
                 if .open_menu == "window" {
-                    button "⋮" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground" }
+                    button "more-vertical菜单" { onclick: .MenuToggle("window"), style: "h-8 w-8 p-0 rounded-md bg-accent text-primary" }
                 } else {
-                    button "⋮" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                    button "more-vertical菜单" { onclick: .MenuToggle("window"), style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
             }
 
             if .open_menu == "window" {
-                col (style: "absolute top-[88px] right-3 w-48 p-1.5 gap-0.5 rounded-xl border bg-popover text-popover-foreground shadow-lg") {
-                    button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "后退" { onclick: .Back, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "前进" { onclick: .Forward, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "刷新" { onclick: .Refresh, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
-                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                col (style: "absolute top-[89px] right-3 w-48 p-1 gap-0.5 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50") {
+                    button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    row (style: "w-full my-1 border-t border-border") {}
+                    button "后退" { onclick: .Back, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "前进" { onclick: .Forward, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "刷新" { onclick: .Refresh, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    row (style: "w-full my-1 border-t border-border") {}
+                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
             }
 
-            // ── Region 5: Favorites Bar ──
+            // ── Region 3: Favorites bar ──
             if .show_favorites_bar && !.narrow {
-                row (style: "w-full px-3 py-1 gap-1 items-center bg-background") {
+                row (style: "w-full px-3 py-1 gap-1 items-center bg-background border-b") {
                     if .bookmarks.len() == 0 {
-                        text "收藏栏（空）" { style: "text-sm text-muted-foreground" }
+                        text "收藏栏（空）" { style: "text-xs text-muted-foreground" }
                     }
                     for bm in .bookmarks {
-                        button bm.title { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded bg-muted text-foreground" }
-                        button "×" { onclick: .FavoriteDelete(bm.index), style: "px-1 py-1 rounded bg-destructive text-destructive-foreground" }
+                        button bm.title { onclick: .FavoriteOpen(bm.index), style: "px-2 py-0.5 rounded bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
+                        button "x删除收藏" { onclick: .FavoriteDelete(bm.index), style: "h-6 w-6 p-0 rounded bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
                     }
                 }
             }
 
-            // ── Region 6: Main Content Area + Collapsible Favorites Panel ──
-            row (style: "gap-1.5") {
-                col (style: "gap-1.5") {
+            // ── Region 4/5: Main content + collapsible favorites panel ──
+            row (style: "flex-1 w-full gap-0") {
+                col (style: "flex-1 h-full gap-2 overflow-auto bg-muted") {
                     if .failure_text != "" {
-                        row (style: "gap-1.5") {
-                            text f"导航失败: ${.failure_text}" { style: "text-destructive" }
-                            button "重试" { onclick: .RetryFailed, style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
+                        row (style: "w-full px-3 py-2 gap-2 items-center bg-background border-b") {
+                            text f"导航失败: ${.failure_text}" { style: "text-sm text-destructive" }
+                            button "重试" { onclick: .RetryFailed, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
                         }
                     }
                     if .pending {
-                        text "加载中…" { style: "text-sm" }
+                        row (style: "w-full px-3 py-2 items-center bg-background border-b") {
+                            text "加载中…" { style: "text-sm text-muted-foreground" }
+                        }
                     }
                     if .preview_error != "" {
-                        row (style: "gap-1.5") {
-                            text f"预览不可用: ${.preview_error}" { style: "text-destructive" }
-                            button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                        row (style: "w-full px-3 py-2 gap-2 items-center bg-background border-b") {
+                            text f"预览不可用: ${.preview_error}" { style: "text-sm text-destructive" }
+                            button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                         }
                     }
                     if .show_outlet {
                         outlet
                     } else if .show_gallery {
-                        col (style: "p-3 gap-2") {
-                            text "Gallery" { style: "text-lg font-bold" }
-                            text "本地应用目录（筛选不装载；预览只读所选资料；打开才准备应用）" { style: "text-sm" }
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "Gallery" { style: "text-lg font-semibold text-foreground" }
+                                text "本地应用目录" { style: "text-xs text-muted-foreground" }
+                            }
+                            text "筛选不装载应用；预览只读所选资料；打开才准备应用。" { style: "text-sm text-muted-foreground" }
                             input {
                                 value: .catalog_filter
                                 placeholder: "筛选目录"
                                 oninput: .FilterCatalog
-                                style: "w-full"
+                                style: "w-64 h-8 px-3 rounded-md border bg-background text-sm text-foreground"
                             }
-                            row (style: "gap-2") {
-                                for card in .catalog {
-                                    mouse-area (
-                                        onmouseenter: .HoverIn(card.canonical),
-                                        onmouseleave: .HoverOut,
-                                        onclick: .OpenAddress(card.canonical),
-                                        style: "p-3 rounded-lg border bg-card"
-                                    ) {
-                                        col (style: "gap-0.5") {
-                                            text card.title { style: "font-bold" }
-                                            text card.meta { style: "text-sm" }
-                                            text card.canonical { style: "text-sm" }
-                                            text card.summary { style: "text-xs" }
-                                            row (style: "gap-1") {
-                                                button "打开" { onclick: .OpenAddress(card.canonical), style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
-                                                if card.has_tutorial {
-                                                    button "教程" { onclick: .PreviewTutorial(card.identity), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                            if .narrow {
+                                col (style: "gap-2") {
+                                    for card in .catalog {
+                                        mouse-area (
+                                            onmouseenter: .HoverIn(card.canonical),
+                                            onmouseleave: .HoverOut,
+                                            onclick: .OpenAddress(card.canonical),
+                                            style: "w-full p-3 rounded-lg border bg-card shadow-sm"
+                                        ) {
+                                            col (style: "gap-1") {
+                                                row (style: "w-full items-center justify-between") {
+                                                    text card.title { style: "text-base font-semibold text-foreground" }
+                                                    row (style: "gap-1") {
+                                                        button "打开" { onclick: .OpenAddress(card.canonical), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
+                                                        if card.has_tutorial {
+                                                            button "教程" { onclick: .PreviewTutorial(card.identity), style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
+                                                        }
+                                                    }
                                                 }
-                                                for doc in .catalog_sources {
-                                                    if doc.identity == card.identity {
-                                                        button doc.button_label { onclick: .PreviewSource(doc.identity, doc.index), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                                                text card.meta { style: "text-xs text-muted-foreground" }
+                                                text card.canonical { style: "text-sm text-foreground" }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                row (style: "gap-3 items-start") {
+                                    for card in .catalog {
+                                        mouse-area (
+                                            onmouseenter: .HoverIn(card.canonical),
+                                            onmouseleave: .HoverOut,
+                                            onclick: .OpenAddress(card.canonical),
+                                            style: "w-64 p-3 rounded-lg border bg-card shadow-sm"
+                                        ) {
+                                            col (style: "gap-1") {
+                                                text card.title { style: "text-base font-semibold text-foreground" }
+                                                text card.meta { style: "text-sm text-muted-foreground" }
+                                                text card.canonical { style: "text-sm text-foreground" }
+                                                text card.summary { style: "text-xs text-muted-foreground" }
+                                                row (style: "gap-1 mt-1") {
+                                                    button "打开" { onclick: .OpenAddress(card.canonical), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
+                                                    if card.has_tutorial {
+                                                        button "教程" { onclick: .PreviewTutorial(card.identity), style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                text "源码预览" { style: "text-xs font-semibold text-muted-foreground" }
+                                for card in .catalog {
+                                    for doc in .catalog_sources {
+                                        if doc.identity == card.identity {
+                                            button f"${card.title} · ${doc.button_label}" { onclick: .PreviewSource(doc.identity, doc.index), style: "w-full px-3 py-1.5 rounded-md border bg-card text-xs text-left text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
-                        text "新页签" {}
+                        col (style: "p-5") {
+                            text "新页签" { style: "text-sm text-muted-foreground" }
+                        }
                     }
                 }
 
                 if .favorites_panel_open {
-                    col (style: "p-2 gap-1") {
-                        text "收藏" { style: "font-bold" }
+                    col (style: "w-56 h-full shrink-0 p-3 gap-2 overflow-auto border-l bg-card") {
+                        text "收藏" { style: "text-sm font-semibold text-foreground" }
                         if .bookmarks.len() == 0 {
-                            text "（空）" { style: "text-sm" }
+                            text "（空）" { style: "text-xs text-muted-foreground" }
                         }
                         for bm in .bookmarks {
-                            text f"${bm.title} — ${bm.address}" { style: "text-sm" }
-                            row (style: "gap-1") {
-                                button "打开" { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
-                                button "删除" { onclick: .FavoriteDelete(bm.index), style: "px-2 py-1 rounded bg-destructive text-destructive-foreground" }
+                            col (style: "w-full gap-1 p-2 rounded-md border bg-background") {
+                                text bm.title { style: "text-sm text-foreground" }
+                                text bm.address { style: "text-xs text-muted-foreground" }
+                                row (style: "gap-1") {
+                                    button "打开" { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
+                                    button "删除" { onclick: .FavoriteDelete(bm.index), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // ── Region 7: Bottom Status Bar ──
-            row (style: "px-3 py-1 gap-2 items-center") {
-                if .hover_hint != "" {
-                    text f"目标: ${.hover_hint}" { style: "text-sm" }
-                    text "" { style: "text-sm" }
-                } else {
-                    text .status_line { style: "text-sm" }
-                    text "就绪" { style: "text-sm" }
+            // ── Region 6: Bottom status bar ──
+            row (style: "w-full px-3 py-1 gap-3 items-center border-t bg-background") {
+                text .status_line { style: "text-xs text-muted-foreground" }
+                if .hover_hint == "" {
+                    text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
                 }
             }
         }
@@ -430,11 +481,13 @@ widget App {
                 button_label: button_label
             })
         }
-        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool) -> {
+        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool, can_back bool, can_forward bool) -> {
             .active_tab = active
             .pending = pending
             .failure_text = failure_text
             .status_line = status_line
+            .can_go_back = can_back
+            .can_go_forward = can_forward
             if force_address || !.address_dirty {
                 .address_text = committed_addr
                 .address_dirty = false

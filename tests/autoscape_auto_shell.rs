@@ -141,6 +141,66 @@ fn view_contains_text<M: Clone + std::fmt::Debug>(view: &View<M>, needle: &str) 
     format!("{view:?}").contains(needle)
 }
 
+// `.at` button labels embed the AutoUI icon/tooltip protocol:
+// U+EE01 <lucide-name> U+EE02 <visible-text> U+EE03 <tooltip>.
+const ICON_BACK: &str = "\u{ee01}arrow-left\u{ee02}\u{ee03}后退";
+const ICON_BACK_OFF: &str = "\u{ee01}arrow-left\u{ee02}\u{ee03}后退（不可用）";
+const ICON_FORWARD_OFF: &str = "\u{ee01}arrow-right\u{ee02}\u{ee03}前进（不可用）";
+const ICON_RELOAD: &str = "\u{ee01}rotate-cw\u{ee02}\u{ee03}刷新";
+const ICON_STOP: &str = "\u{ee01}x\u{ee02}\u{ee03}停止";
+const ICON_STAR: &str = "\u{ee01}star\u{ee02}\u{ee03}收藏当前页";
+const ICON_BOOKMARK: &str = "\u{ee01}bookmark\u{ee02}\u{ee03}收藏面板";
+const ICON_MENU: &str = "\u{ee01}more-vertical\u{ee02}\u{ee03}菜单";
+const ICON_PLUS: &str = "\u{ee01}plus\u{ee02}\u{ee03}新建页签";
+const ICON_CLOSE: &str = "\u{ee01}x\u{ee02}\u{ee03}关闭页签";
+
+fn element_by_label<'a>(
+    items: &'a [WidgetViewItem],
+    label: &str,
+) -> Option<&'a WidgetElement> {
+    for item in items {
+        let WidgetViewItem::Element(el) = item else {
+            continue;
+        };
+        if el.label.as_deref() == Some(label) {
+            return Some(el);
+        }
+        if let Some(found) = element_by_label(&el.children, label) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn element_by_style_contains<'a>(
+    items: &'a [WidgetViewItem],
+    needle: &str,
+) -> Option<&'a WidgetElement> {
+    for item in items {
+        let WidgetViewItem::Element(el) = item else {
+            continue;
+        };
+        let style = el
+            .properties
+            .iter()
+            .find_map(|(k, v)| (k == "style" || k == "class").then_some(v.as_str()))
+            .unwrap_or_default();
+        if style.contains(needle) {
+            return Some(el);
+        }
+        if let Some(found) = element_by_style_contains(&el.children, needle) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn prop_value<'a>(el: &'a WidgetElement, key: &str) -> Option<&'a str> {
+    el.properties
+        .iter()
+        .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+}
+
 /// V-01: Real `.at` address input -> ACE/AV -> AutoscapeHost Counter + `+` ->
 /// New tab via `.at` `＋` -> Clock -> Tab switch back to Counter retains count=1
 /// and stops Clock dispatching until resumed.
@@ -152,7 +212,10 @@ fn p001_v01_auto_shell_address_tabs_and_real_outlet() {
     let mut rt = AutoShellRuntime::from_host(&host, false).expect("init auto shell");
 
     let texts0 = frame_texts(&rt);
-    assert!(texts0.iter().any(|t| t == "AutoScape"), "{texts0:?}");
+    assert!(
+        !texts0.iter().any(|t| t == "AutoScape"),
+        "product name stays in the native title bar only: {texts0:?}"
+    );
     assert!(texts0.iter().any(|t| t == "Gallery"), "{texts0:?}");
 
     submit_via_at_address_bar(&mut rt, &mut host, false, "Counter").expect("submit Counter");
@@ -181,7 +244,7 @@ fn p001_v01_auto_shell_address_tabs_and_real_outlet() {
     assert!(view_contains_text(&projected, "+"));
 
     // New tab via `.at` ＋ button -> open Clock
-    fire_button(&mut rt, &mut host, false, "＋", "NewTab");
+    fire_button(&mut rt, &mut host, false, ICON_PLUS, "NewTab");
     assert_eq!(host.tabs().len(), 2);
     assert_eq!(host.active_index(), 1);
     submit_via_at_address_bar(&mut rt, &mut host, false, "app://auto.demo.clock/")
@@ -245,6 +308,17 @@ fn p001_v02_auto_shell_refusal_stop_and_close_tab() {
     rt.sync_from_host(&host, false).unwrap();
     let counter_sid = active_session(&host).unwrap();
 
+    // Navigation history passed to `.at`: back is available, forward is at its edge.
+    let frame = rt.frame().unwrap();
+    assert!(
+        element_by_label(frame.view(), ICON_BACK).is_some(),
+        "history data enables the back control"
+    );
+    assert!(
+        element_by_label(frame.view(), ICON_FORWARD_OFF).is_some(),
+        "forward stays dimmed at the history edge"
+    );
+
     // Typing a draft in `.at` does not alter committed page
     let frame = rt.frame().unwrap();
     rt.dispatch_ui_event(
@@ -276,7 +350,7 @@ fn p001_v02_auto_shell_refusal_stop_and_close_tab() {
     // Pending Clock -> stop via `.at` ✕ button -> Clock never mounts
     submit_via_at_address_bar(&mut rt, &mut host, false, "Clock").unwrap();
     assert!(host.active_tab().pending.is_some());
-    fire_button(&mut rt, &mut host, false, "✕", "RefreshOrStop");
+    fire_button(&mut rt, &mut host, false, ICON_STOP, "RefreshOrStop");
     assert!(host.active_tab().pending.is_none());
     step_ok(&mut host);
     assert_eq!(
@@ -286,7 +360,7 @@ fn p001_v02_auto_shell_refusal_stop_and_close_tab() {
     assert_eq!(active_session(&host), Some(counter_sid));
 
     // Pending Clock in new tab -> close its `.at` tab -> zero leak + focus requested.
-    fire_button(&mut rt, &mut host, false, "＋", "NewTab");
+    fire_button(&mut rt, &mut host, false, ICON_PLUS, "NewTab");
     submit_via_at_address_bar(&mut rt, &mut host, false, "Clock").unwrap();
     assert!(host.active_tab().pending.is_some());
     let frame = rt.frame().unwrap();
@@ -300,7 +374,7 @@ fn p001_v02_auto_shell_refusal_stop_and_close_tab() {
         })
         .nth(1)
         .expect("Clock tab group");
-    let close = find_frame_event(&clock_tab.children, "onclick", "CloseTab", Some("×"))
+    let close = find_frame_event(&clock_tab.children, "onclick", "CloseTab", Some(ICON_CLOSE))
         .expect("Clock tab close action");
     let args: Vec<AceStateValue> = close.args.iter().map(AceStateValue::from).collect();
     assert_eq!(args, vec![AceStateValue::Int(1)]);
@@ -333,17 +407,17 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
     let mut host = AutoscapeHost::with_roots(fixture_root(), guard.path().to_path_buf());
     let mut rt = AutoShellRuntime::from_host(&host, false).expect("init auto shell");
 
-    // Normal width: all 7 regions visible
+    // Normal width: all 7 regions visible with the visual contract labels
     let normal_texts = frame_texts(&rt);
     for expected in [
-        "AutoScape",
-        "收藏",
-        "☆",
-        "⋮",
-        "←",
-        "→",
-        "↻",
-        "＋",
+        ICON_BACK_OFF,
+        ICON_FORWARD_OFF,
+        ICON_RELOAD,
+        ICON_STAR,
+        ICON_BOOKMARK,
+        ICON_MENU,
+        ICON_PLUS,
+        ICON_CLOSE,
         "收藏栏（空）",
         "Gallery",
         "就绪",
@@ -355,7 +429,7 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
     }
     let frame = rt.frame().unwrap();
     let (tabs, toolbar) = browser_rows(frame.view());
-    assert!(find_frame_event(&tabs.children, "onclick", "NewTab", Some("＋")).is_some());
+    assert!(find_frame_event(&tabs.children, "onclick", "NewTab", Some(ICON_PLUS)).is_some());
     let controls: Vec<_> = toolbar
         .children
         .iter()
@@ -368,7 +442,26 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
         controls[3].tag, "input",
         "three nav controls precede the address"
     );
-    assert_eq!(controls.last().unwrap().label.as_deref(), Some("⋮"));
+    assert_eq!(controls.last().unwrap().label.as_deref(), Some(ICON_MENU));
+
+    // History boundaries are visibly disabled and a click cannot move the committed address.
+    let back_el = element_by_label(frame.view(), ICON_BACK_OFF).expect("disabled back control");
+    assert_eq!(prop_value(back_el, "disabled"), Some("true"), "{back_el:?}");
+    let forward_el =
+        element_by_label(frame.view(), ICON_FORWARD_OFF).expect("disabled forward control");
+    assert_eq!(
+        prop_value(forward_el, "disabled"),
+        Some("true"),
+        "{forward_el:?}"
+    );
+    let committed_before = host.active_tab().committed_address().map(str::to_string);
+    rt.dispatch_ui_event(&mut host, false, None, "Back", &[])
+        .unwrap();
+    assert_eq!(
+        host.active_tab().committed_address(),
+        committed_before.as_deref(),
+        "back at the history edge keeps the committed page"
+    );
 
     // Hover enter/exit via `.at` mouse-area
     let f = rt.frame().unwrap();
@@ -390,13 +483,13 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
     step_ok(&mut host);
     rt.sync_from_host(&host, false).unwrap();
 
-    fire_button(&mut rt, &mut host, false, "☆", "FavoriteAdd");
+    fire_button(&mut rt, &mut host, false, ICON_STAR, "FavoriteAdd");
     assert_eq!(host.bookmarks().len(), 1);
-    fire_button(&mut rt, &mut host, false, "收藏", "ToggleFavoritesPanel");
+    fire_button(&mut rt, &mut host, false, ICON_BOOKMARK, "ToggleFavoritesPanel");
     assert!(host.favorites_panel_open());
-    assert!(frame_texts(&rt)
-        .iter()
-        .any(|t| t.contains("Counter — app://auto.demo.counter/")));
+    let panel_texts = frame_texts(&rt);
+    assert!(panel_texts.iter().any(|t| t == "收藏"), "{panel_texts:?}");
+    assert!(panel_texts.iter().any(|t| t == "删除"), "{panel_texts:?}");
 
     // Narrow width: favorites bar folds, tab title truncates and `⋮` keeps tools reachable.
     rt.sync_from_host(&host, true).unwrap();
@@ -409,7 +502,7 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
         narrow_texts.iter().any(|t| t == "Counte…"),
         "tab title truncates in narrow width: {narrow_texts:?}"
     );
-    fire_button(&mut rt, &mut host, true, "⋮", "MenuToggle");
+    fire_button(&mut rt, &mut host, true, ICON_MENU, "MenuToggle");
     let menu_texts = frame_texts(&rt);
     for tool in ["新建页签", "关闭页签", "收藏栏", "添加收藏", "收藏面板"] {
         assert!(
@@ -417,6 +510,21 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
             "narrow window menu missing `{tool}`: {menu_texts:?}"
         );
     }
+    let frame = rt.frame().unwrap();
+    let menu = element_by_style_contains(frame.view(), "absolute top-[89px]")
+        .expect("floating menu anchored under the navigation row");
+    let buttons = menu
+        .children
+        .iter()
+        .filter(|item| matches!(item, WidgetViewItem::Element(el) if el.tag == "button"))
+        .count();
+    let dividers = menu
+        .children
+        .iter()
+        .filter(|item| matches!(item, WidgetViewItem::Element(el) if el.tag == "row"))
+        .count();
+    assert_eq!(buttons, 9, "three grouped action sections: {menu:?}");
+    assert_eq!(dividers, 2, "two thin group dividers: {menu:?}");
     fire_button(&mut rt, &mut host, true, "收藏栏", "ToggleFavoritesBar");
     assert!(!host.favorites_bar_visible());
     assert!(
@@ -470,6 +578,20 @@ fn p001_v04_auto_shell_gallery_filter_and_previews() {
         .expect("register todo");
     let mut rt = AutoShellRuntime::from_host(&host, false).expect("init auto shell");
 
+    // Every registered Todo source has a preview entry in the shell frame.
+    let catalog_texts = frame_texts(&rt);
+    for label in [
+        "Todo · 源码·前端 app.at",
+        "Todo · 源码·共享 Store todo_store.at",
+        "Todo · 源码·后端 db.at",
+        "Todo · 源码·后端 api.at",
+    ] {
+        assert!(
+            catalog_texts.iter().any(|t| t == label),
+            "Todo source entry `{label}` missing: {catalog_texts:?}"
+        );
+    }
+
     // Filter catalog via `.at` input -> zero loads, zero reads
     let f = rt.frame().unwrap();
     let filter_ev = find_frame_event(f.view(), "oninput", "FilterCatalog", Some("筛选目录"))
@@ -505,7 +627,7 @@ fn p001_v04_auto_shell_gallery_filter_and_previews() {
         &mut rt,
         &mut host,
         false,
-        "源码·共享 Store todo_store.at",
+        "Todo · 源码·共享 Store todo_store.at",
         "PreviewSource",
     );
     assert_eq!(
@@ -575,7 +697,7 @@ fn p001_v04_auto_shell_todo_input_bookmark_and_close() {
     });
 
     // Bookmark via `.at` ☆
-    fire_button(&mut rt, &mut host, false, "☆", "FavoriteAdd");
+    fire_button(&mut rt, &mut host, false, ICON_STAR, "FavoriteAdd");
     assert_eq!(host.bookmarks().len(), 1);
     assert_eq!(host.bookmarks()[0].address, "app://auto.demo.todo/");
     assert!(config.join("bookmarks.json").is_file());
@@ -807,7 +929,7 @@ fn p001_v05_auto_shell_autoweb_https_and_cancel() {
     assert!(frame_texts(&rt).iter().any(|t| t.contains("网络文档")));
 
     // Second navigation via `.at` Refresh -> sends If-None-Match 304
-    fire_button(&mut rt, &mut host, false, "↻", "RefreshOrStop");
+    fire_button(&mut rt, &mut host, false, ICON_RELOAD, "RefreshOrStop");
     wait_until(&mut host, &mut rt, false, "304 revalidation", |h| {
         h.active_tab().pending.is_none()
     });
@@ -839,7 +961,7 @@ fn p001_v05_auto_shell_autoweb_https_and_cancel() {
         &format!("https://localhost:{slow_port}/guide/"),
     )
     .unwrap();
-    fire_button(&mut rt2, &mut host2, false, "✕", "RefreshOrStop");
+    fire_button(&mut rt2, &mut host2, false, ICON_STOP, "RefreshOrStop");
     assert!(host2.active_tab().pending.is_none());
     assert_eq!(
         host2.active_tab().committed_address(),
@@ -978,7 +1100,9 @@ fn p001_v06_auto_os_desktop_protocol_launch() {
         assert!(alive, "desktop client stayed alive before close");
         if let Some(dl) = composed_v2(&client) {
             let has_autoscape = dl.ops.iter().any(|op| match op {
-                DisplayOp::TextStyled { text, .. } => text.contains("AutoScape"),
+                DisplayOp::TextStyled { text, .. } => {
+                    text.contains("Gallery") || text.contains("app://auto.gallery/")
+                }
                 other => format!("{other:?}").contains("GlyphRun"),
             });
             if has_autoscape && !dl.ops.is_empty() {

@@ -103,6 +103,8 @@ struct NavSyncRow {
     pending: bool,
     failure_text: String,
     status_line: String,
+    can_go_back: bool,
+    can_go_forward: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +337,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             .map(|f| f.message.clone())
             .unwrap_or_default(),
         status_line: host.status_line(),
+        can_go_back: tab.cursor > 0,
+        can_go_forward: tab.cursor + 1 < tab.history.len(),
     };
 
     let chrome = ChromeSyncRow {
@@ -526,6 +530,8 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.nav.failure_text.clone()),
                     AceStateValue::Str(snap.nav.status_line.clone()),
                     AceStateValue::Bool(tab_switched),
+                    AceStateValue::Bool(snap.nav.can_go_back),
+                    AceStateValue::Bool(snap.nav.can_go_forward),
                 ],
             )?;
         }
