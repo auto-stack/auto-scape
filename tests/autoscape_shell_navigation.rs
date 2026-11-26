@@ -626,6 +626,7 @@ fn p1118_v05_favorites_roundtrip_across_restart() {
             title: "Counter".into(),
             address: "app://auto.demo.counter/".into(),
             open_as: "tab".into(),
+            route: None,
         }
     );
     host.remove_favorite(0).expect("remove counter favorite");
@@ -711,7 +712,8 @@ fn p1118_v05_write_failure_observable() {
             .save(&[Bookmark {
                 title: "X".into(),
                 address: "app://auto.gallery/".into(),
-                open_as: "tab".into()
+                open_as: "tab".into(),
+                route: None,
             }])
             .is_err(),
         "save against a blocked root must fail"

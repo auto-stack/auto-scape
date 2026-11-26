@@ -29,10 +29,11 @@ use webview2_com::{
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     SourceChangedEventHandler, WebResourceResponseReceivedEventHandler,
+    WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT};
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -134,6 +135,18 @@ pub enum WebViewOutcome {
         uri: String,
         scheme: String,
     },
+    AutoDownHandoff {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+        title: String,
+        body: String,
+        sha256_hex: String,
+        redirect_urls: Vec<String>,
+        status_code: i32,
+        content_type: String,
+        vary: Option<String>,
+    },
     FocusAddressBarRequested,
 }
 
@@ -160,13 +173,15 @@ struct TabNavState {
     closed: bool,
     controller_pending: bool,
     blocked_schemes_count: usize,
+    top_nav_urls: Vec<String>,
+    handoff_pending_gen: Option<u64>,
 }
 
 impl TabNavState {
     fn new(generation: u64, url: String) -> Self {
         Self {
             generation,
-            pending_url: Some(url),
+            pending_url: Some(url.clone()),
             current_url: String::new(),
             title: String::new(),
             can_go_back: false,
@@ -174,6 +189,8 @@ impl TabNavState {
             closed: false,
             controller_pending: false,
             blocked_schemes_count: 0,
+            top_nav_urls: vec![url],
+            handoff_pending_gen: None,
         }
     }
 }
@@ -201,6 +218,7 @@ struct ProbeReport {
     blocked_schemes: Vec<serde_json::Value>,
     failures: Vec<serde_json::Value>,
     response_metadata: Vec<serde_json::Value>,
+    handoff_events: Vec<serde_json::Value>,
     bounds_history: Vec<serde_json::Value>,
     menu_overlay_observation: Option<serde_json::Value>,
     focus_transitions: Vec<serde_json::Value>,
@@ -274,6 +292,35 @@ fn ensure_probe(options: &WebViewProbeOptions) {
             *guard = Some(ProbeState::new(options.clone()));
         }
     });
+}
+
+fn read_istream_bounded(stream: &IStream, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let mut read = 0u32;
+        let hr = unsafe {
+            stream.Read(
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if hr.is_err() {
+            return Err(format!("IStream::Read failed: {hr:?}"));
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read as usize]);
+        if out.len() > max_bytes {
+            return Err(format!(
+                "document-media: representation exceeds limit: {} > {max_bytes} bytes",
+                out.len()
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
@@ -865,6 +912,11 @@ unsafe fn configure_security_and_handlers(
             } else {
                 with_probe(|state| {
                     let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                        if tab.top_nav_urls.last() != Some(&uri) {
+                            tab.top_nav_urls.push(uri.clone());
+                        }
+                    }
                     state.report.callbacks.push(json!({
                         "event": "NavigationStarting",
                         "tab_id": tab_id,
@@ -998,7 +1050,7 @@ unsafe fn configure_security_and_handlers(
 
     if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
         webview2.add_WebResourceResponseReceived(
-            &WebResourceResponseReceivedEventHandler::create(Box::new(move |_sender, args| {
+            &WebResourceResponseReceivedEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else {
                     return Ok(());
                 };
@@ -1030,7 +1082,7 @@ unsafe fn configure_security_and_handlers(
                     .ok()
                     .map(|()| take_pwstr(vary_pw));
 
-                with_probe(|state| {
+                let handoff_ctx = with_probe(|state| {
                     let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
                     state.report.response_metadata.push(json!({
                         "tab_id": tab_id,
@@ -1042,7 +1094,150 @@ unsafe fn configure_security_and_handlers(
                         "vary": vary,
                         "has_get_content_api": true,
                     }));
-                });
+                    let is_autodown = url.starts_with("https://")
+                        && status_code == 200
+                        && content_type.as_deref().is_some_and(|ct| {
+                            ase_m0::autoweb::admit_media(ct, ase_m0::autoweb::DOCUMENT_MEDIA, true)
+                                .is_ok()
+                        });
+                    if !is_autodown {
+                        return None;
+                    }
+                    let tab = state.tabs.get_mut(&tab_id)?;
+                    let matches_top = tab.top_nav_urls.last() == Some(&url)
+                        || tab.pending_url.as_deref() == Some(url.as_str());
+                    if tab.closed || !matches_top {
+                        return None;
+                    }
+                    tab.handoff_pending_gen = Some(generation);
+                    Some((
+                        generation,
+                        tab.top_nav_urls.clone(),
+                        content_type.clone().unwrap_or_default(),
+                        vary.clone(),
+                    ))
+                })
+                .flatten();
+
+                if let Some((generation, redirect_urls, ct_str, vary_opt)) = handoff_ctx {
+                    let url_clone = url.clone();
+                    let wv_opt = sender.clone();
+                    let handler = WebResourceResponseViewGetContentCompletedHandler::create(
+                        Box::new(move |err, stream| {
+                            let mut stop_wv = None;
+                            let bytes_res = match err.and_then(|()| {
+                                stream.ok_or_else(|| windows::core::Error::from(E_POINTER))
+                            }) {
+                                Ok(s) => read_istream_bounded(
+                                    &s,
+                                    ase_m0::autoweb::MAX_DOCUMENT_BYTES,
+                                ),
+                                Err(e) => Err(format!("GetContent failed: {e}")),
+                            };
+                            let outcome_to_push = match bytes_res {
+                                Ok(bytes) => match String::from_utf8(bytes) {
+                                    Ok(body) => match ase_m0::autoweb::admit_readonly_document(&body)
+                                    {
+                                        Ok(()) => {
+                                            let sha256_hex =
+                                                ase_m0::autoweb::sha256_hex(body.as_bytes());
+                                            let title = crate::add_doc::derive_autodown_title(
+                                                &body,
+                                                &url_clone,
+                                            );
+                                            Ok((body, sha256_hex, title))
+                                        }
+                                        Err(r) => Err(r.message()),
+                                    },
+                                    Err(e) => Err(format!(
+                                        "document-admission: document is not valid UTF-8: {e}"
+                                    )),
+                                },
+                                Err(e) => Err(e),
+                            };
+                            with_probe(|state| {
+                                let Some(tab) = state.tabs.get_mut(&tab_id) else {
+                                    state.report.dropped_late_callbacks += 1;
+                                    return;
+                                };
+                                if tab.closed || tab.handoff_pending_gen != Some(generation) {
+                                    state.report.dropped_late_callbacks += 1;
+                                    return;
+                                }
+                                tab.handoff_pending_gen = None;
+                                tab.pending_url = None;
+                                match outcome_to_push {
+                                    Ok((body, sha256_hex, title)) => {
+                                        let bytes_len = body.len();
+                                        state.report.handoff_events.push(json!({
+                                            "tab_id": tab_id,
+                                            "generation": generation,
+                                            "url": url_clone,
+                                            "status_code": status_code,
+                                            "content_type": ct_str,
+                                            "vary": vary_opt,
+                                            "redirect_urls": redirect_urls,
+                                            "bytes": bytes_len,
+                                            "single_response_consumed": true,
+                                            "cookie_ownership": "webview2_profile_isolated_from_add_client",
+                                            "admitted": true,
+                                            "error": serde_json::Value::Null,
+                                        }));
+                                        stop_wv = wv_opt.clone();
+                                        state.outcomes.push_back(
+                                            WebViewOutcome::AutoDownHandoff {
+                                                tab_id,
+                                                generation,
+                                                url: url_clone,
+                                                title,
+                                                body,
+                                                sha256_hex,
+                                                redirect_urls,
+                                                status_code,
+                                                content_type: ct_str,
+                                                vary: vary_opt,
+                                            },
+                                        );
+                                    }
+                                    Err(err_msg) => {
+                                        state.report.handoff_events.push(json!({
+                                            "tab_id": tab_id,
+                                            "generation": generation,
+                                            "url": url_clone,
+                                            "status_code": status_code,
+                                            "content_type": ct_str,
+                                            "vary": vary_opt,
+                                            "redirect_urls": redirect_urls,
+                                            "single_response_consumed": true,
+                                            "cookie_ownership": "webview2_profile_isolated_from_add_client",
+                                            "admitted": false,
+                                            "error": err_msg,
+                                        }));
+                                        state.report.failures.push(json!({
+                                            "tab_id": tab_id,
+                                            "generation": generation,
+                                            "url": url_clone,
+                                            "web_error_status": 0,
+                                            "message": err_msg,
+                                        }));
+                                        state.outcomes.push_back(WebViewOutcome::Failed {
+                                            tab_id,
+                                            generation,
+                                            url: url_clone,
+                                            message: err_msg,
+                                            web_error_status: 0,
+                                        });
+                                    }
+                                }
+                            });
+                            if let Some(wv) = stop_wv {
+                                let _ = wv.Stop();
+                            }
+                            Ok(())
+                        }),
+                    );
+                    let _ = resp.GetContent(&handler);
+                }
                 Ok(())
             })),
             &mut token,
@@ -1102,6 +1297,18 @@ unsafe fn configure_security_and_handlers(
                 }
 
                 let generation = tab.generation;
+                if tab.handoff_pending_gen == Some(generation) {
+                    state.report.callbacks.push(json!({
+                        "event": "NavigationCompleted",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "navigation_id": nav_id,
+                        "is_success": is_success.as_bool(),
+                        "suppressed_for_autodown_handoff": true,
+                        "url": url,
+                    }));
+                    return;
+                }
                 if is_success.as_bool() {
                     tab.pending_url = None;
                     tab.current_url = url.clone();
@@ -1398,6 +1605,8 @@ pub fn sync_on_ui_thread(
                     entry.generation = generation;
                     entry.pending_url = Some(url.clone());
                     entry.closed = false;
+                    entry.top_nav_urls = vec![url.clone()];
+                    entry.handoff_pending_gen = None;
 
                     if state.options.desktop_mode {
                         let hwnd = resolve_host_hwnd(state);
@@ -1494,6 +1703,8 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.generation = generation;
                         t.pending_url = Some(t.current_url.clone());
+                        t.top_nav_urls = vec![t.current_url.clone()];
+                        t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
                         actions.push(DeferredComAction::Reload(com.webview.clone()));
@@ -1503,6 +1714,7 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.generation += 1;
                         t.pending_url = None;
+                        t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
                         actions.push(DeferredComAction::Stop(com.webview.clone()));
@@ -1512,6 +1724,7 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.closed = true;
                         t.pending_url = None;
+                        t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
                         actions.push(DeferredComAction::CloseTab(com));
@@ -1707,6 +1920,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "blocked_schemes": r.blocked_schemes,
             "failures": r.failures,
             "response_metadata": r.response_metadata,
+            "handoff_events": r.handoff_events,
             "bounds_history": r.bounds_history,
             "menu_overlay_observation": r.menu_overlay_observation,
             "focus_transitions": r.focus_transitions,

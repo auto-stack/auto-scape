@@ -108,8 +108,10 @@ pub struct ResolvedTarget {
     pub display: String,
     pub canonical: String,
     pub kind: ShellAppKind,
-    /// 网络目标的已解析地址（`WebDoc` 恒有；本地目标为 None）。
+    /// 网络目标的已解析地址（`WebDoc` 恒有；本地/ADD 目标为 None）。
     pub web: Option<WebAddress>,
+    /// PLAN-006：`add://` 直读 AutoDown 目标。
+    pub add: Option<crate::add_doc::AddAddress>,
 }
 
 /// 解析失败（具名；不改变已提交状态）。
@@ -143,6 +145,19 @@ pub fn resolve_address_with_webview(
     if input.is_empty() {
         return Err(ResolveRefusal("empty address".to_string()));
     }
+    if let Some((scheme, _)) = input.split_once("://") {
+        if scheme.eq_ignore_ascii_case("add") {
+            let addr = crate::add_doc::parse_add_address(input).map_err(ResolveRefusal)?;
+            return Ok(ResolvedTarget {
+                identity: format!("add:{}", addr.web.host),
+                display: addr.web.host.clone(),
+                canonical: addr.display_address(),
+                kind: ShellAppKind::WebDoc,
+                web: None,
+                add: Some(addr),
+            });
+        }
+    }
     if webview_enabled {
         if let Some((scheme, rest)) = input.split_once("://") {
             let scheme_lower = scheme.to_ascii_lowercase();
@@ -167,6 +182,7 @@ pub fn resolve_address_with_webview(
                     canonical,
                     kind: ShellAppKind::WebView,
                     web: None,
+                    add: None,
                 });
             }
         }
@@ -185,6 +201,7 @@ pub fn resolve_address_with_webview(
                 canonical: address.display_address(),
                 kind: ShellAppKind::WebDoc,
                 web: Some(address),
+                add: None,
             });
         }
     }
@@ -220,6 +237,7 @@ pub fn resolve_address_with_webview(
         canonical: app.canonical(),
         kind: app.kind.clone(),
         web: None,
+        add: None,
     })
 }
 
@@ -260,12 +278,30 @@ pub fn shell_app_table(fixture_root: &Path) -> Vec<ShellApp> {
 // 收藏与配置（宿主用户配置目录；独立于 app 数据根）
 // ---------------------------------------------------------------------------
 
+/// 收藏路由提示（PLAN-006：旧配置缺省 `route` 时保留历史 AutoWeb 语义，
+/// 不按 URL 扩展名猜测，也不将旧 HTTPS 收藏静默变为普通 WebView 网站）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkRoute {
+    AutowebLegacy,
+    AddDoc,
+    WebView,
+    App,
+}
+
+fn default_open_as() -> String {
+    "tab".to_string()
+}
+
 /// 一条收藏（标题 + 规范地址 + 打开方式；M0 冻结 open_as="tab"）。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Bookmark {
     pub title: String,
     pub address: String,
+    #[serde(default = "default_open_as")]
     pub open_as: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<BookmarkRoute>,
 }
 
 /// 收藏存储 owner：`<root>/bookmarks.json`，原子写。
@@ -594,6 +630,8 @@ pub struct AutoscapeHost {
     web_options: AutowebNavOptions,
     /// PLAN-1119：网络导航 worker（首次网络导航时惰性启动）。
     web_worker: Option<WebNavWorker>,
+    /// PLAN-006：`add://` 直读 AutoDown worker（首次 `add://` 导航时惰性启动）。
+    add_worker: Option<crate::add_doc::AddDocWorker>,
     /// PLAN-004：Windows 系统 WebView2 探针（仅 `--webview-probe` 启用）。
     #[cfg(windows)]
     webview_options: Option<crate::webview_probe::WebViewProbeOptions>,
@@ -684,6 +722,7 @@ impl AutoscapeHost {
             hover_hint: None,
             web_options: AutowebNavOptions::default(),
             web_worker: None,
+            add_worker: None,
             #[cfg(windows)]
             webview_options: None,
             #[cfg(windows)]
@@ -861,14 +900,34 @@ impl AutoscapeHost {
     }
 
     /// 从收藏打开（索引序；与收藏栏按钮同一消息面）。
+    ///
+    /// PLAN-006：保留旧 HTTPS 收藏（缺省 `route`）的原始 AutoWeb 只读意图，
+    /// 禁止按 URL 扩展名猜类型，也不将旧收藏静默变为普通 WebView 网站。
     pub fn open_favorite(&mut self, index: usize) -> Result<(), String> {
-        let Some(address) = self.bookmarks.get(index).map(|b| b.address.clone()) else {
+        let Some((address, route)) = self
+            .bookmarks
+            .get(index)
+            .map(|b| (b.address.clone(), b.route))
+        else {
             return Err(format!(
                 "favorite open refused: index {index} out of range ({} bookmarks)",
                 self.bookmarks.len()
             ));
         };
-        self.navigate(&address)
+        let lower = address.trim().to_ascii_lowercase();
+        let webview_override = match route {
+            Some(BookmarkRoute::WebView) => Some(self.webview_probe_enabled()),
+            Some(BookmarkRoute::AutowebLegacy) => Some(false),
+            Some(BookmarkRoute::AddDoc) | Some(BookmarkRoute::App) => None,
+            None => {
+                if lower.starts_with("https://") || lower.starts_with("autoweb://") {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        };
+        self.navigate_with_mode_and_webview(&address, NavMode::New, webview_override)
     }
 
     /// 关闭预览（回到目录索引；已提交地址/历史不动）。
@@ -892,9 +951,10 @@ impl AutoscapeHost {
         self.sessions.package_message(message);
     }
 
-    /// PLAN-1119：网络导航 worker 观察口（在途计数/事件 drain 由 step 承担）。
+    /// PLAN-1119 / PLAN-006：网络导航 worker 观察口（在途计数/事件 drain 由 step 承担）。
     pub fn web_in_flight(&self) -> usize {
         self.web_worker.as_ref().map_or(0, |w| w.in_flight())
+            + self.add_worker.as_ref().map_or(0, |w| w.in_flight())
     }
 
     // ----- 观察面 -----
@@ -1016,6 +1076,7 @@ impl AutoscapeHost {
                     canonical: app.canonical(),
                     kind: app.kind.clone(),
                     web: None,
+                    add: None,
                 },
                 session: None,
                 web: None,
@@ -1131,10 +1192,19 @@ impl AutoscapeHost {
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
+        self.navigate_with_mode_and_webview(input, mode, None)
+    }
+
+    fn navigate_with_mode_and_webview(
+        &mut self,
+        input: &str,
+        mode: NavMode,
+        webview_override: Option<bool>,
+    ) -> Result<(), String> {
         let target = match resolve_address_with_webview(
             input,
             &self.apps,
-            self.webview_probe_enabled(),
+            webview_override.unwrap_or_else(|| self.webview_probe_enabled()),
         ) {
             Ok(target) => target,
             Err(refusal) => {
@@ -1243,15 +1313,23 @@ impl AutoscapeHost {
             },
             ShellAppKind::Gallery => (None, None, false),
             ShellAppKind::WebDoc => {
-                let address = target
-                    .web
-                    .clone()
-                    .expect("web target carries a parsed address");
-                let worker = self
-                    .web_worker
-                    .get_or_insert_with(|| WebNavWorker::spawn(self.web_options.clone()));
-                let cancel = worker.start(self.tabs[self.active].id, generation, address);
-                (None, Some(cancel), false)
+                if let Some(add_addr) = target.add.clone() {
+                    let worker = self
+                        .add_worker
+                        .get_or_insert_with(|| crate::add_doc::AddDocWorker::spawn(self.web_options.clone()));
+                    let cancel = worker.start(self.tabs[self.active].id, generation, add_addr);
+                    (None, Some(cancel), false)
+                } else {
+                    let address = target
+                        .web
+                        .clone()
+                        .expect("web target carries a parsed address");
+                    let worker = self
+                        .web_worker
+                        .get_or_insert_with(|| WebNavWorker::spawn(self.web_options.clone()));
+                    let cancel = worker.start(self.tabs[self.active].id, generation, address);
+                    (None, Some(cancel), false)
+                }
             }
             ShellAppKind::WebView => {
                 #[cfg(windows)]
@@ -1605,10 +1683,17 @@ impl AutoscapeHost {
             self.log("favorite", "", message.clone());
             return Err(message);
         };
+        let route = match page.target.kind {
+            ShellAppKind::WebView => Some(BookmarkRoute::WebView),
+            ShellAppKind::WebDoc if page.target.add.is_some() => Some(BookmarkRoute::AddDoc),
+            ShellAppKind::WebDoc => Some(BookmarkRoute::AutowebLegacy),
+            ShellAppKind::Node { .. } | ShellAppKind::Gallery => None,
+        };
         let bookmark = Bookmark {
             title: page.target.display.clone(),
             address: page.target.canonical.clone(),
             open_as: "tab".to_string(),
+            route,
         };
         match self
             .bookmarks
@@ -1953,6 +2038,129 @@ impl AutoscapeHost {
         }
     }
 
+    /// PLAN-006：`add://` 直读 AutoDown 完成事件裁决。
+    fn drain_add_events(&mut self) {
+        while let Some(crate::add_doc::AddDocEvent::Outcome {
+            tab_id,
+            generation,
+            address,
+            result,
+        }) = self.add_worker.as_mut().and_then(|w| w.try_recv_event())
+        {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+                self.nav_log.push(NavEvent {
+                    tick: self.tick_no,
+                    tab: tab_id,
+                    generation,
+                    action: "add-commit",
+                    address,
+                    outcome: "late completion dropped (tab already closed)".to_string(),
+                });
+                continue;
+            };
+            let (current_generation, has_web) = {
+                let tab = &self.tabs[index];
+                (
+                    tab.nav_generation,
+                    tab.pending.as_ref().is_some_and(|p| p.web.is_some()),
+                )
+            };
+            let fresh = has_web
+                && self.tabs[index]
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.generation == generation);
+            if !fresh {
+                self.nav_log.push(NavEvent {
+                    tick: self.tick_no,
+                    tab: tab_id,
+                    generation,
+                    action: "add-commit",
+                    address: address.clone(),
+                    outcome: format!(
+                        "stale completion dropped (generation {generation} vs current \
+                         {current_generation}); committed page unchanged"
+                    ),
+                });
+                continue;
+            }
+            let pending = self.tabs[index]
+                .pending
+                .take()
+                .expect("fresh implies pending");
+            let mode = pending.mode;
+            let mut target = pending.target.clone();
+            match result {
+                Ok(outcome) => {
+                    let old_session = self.tabs[index]
+                        .committed
+                        .take()
+                        .and_then(|page| page.session);
+                    if let Some(old) = old_session {
+                        if let Err(error) = self.sessions.close_session(old) {
+                            self.errors.push(format!("add-commit rotate: {error}"));
+                        }
+                    }
+                    let title = outcome.title.clone();
+                    target.display = title.clone();
+                    let page = WebDocPage {
+                        address: target.canonical.clone(),
+                        canonical: outcome.canonical_url.clone(),
+                        title: outcome.title,
+                        release: "direct-add".to_string(),
+                        app_id: "autodown.document".to_string(),
+                        body: outcome.document,
+                        sha256_hex: outcome.document_sha256_hex,
+                    };
+                    self.tabs[index].committed = Some(CommittedPage {
+                        target: target.clone(),
+                        session: None,
+                        web: Some(page),
+                    });
+                    let tab = &mut self.tabs[index];
+                    if mode == NavMode::New {
+                        let current = tab.history.get(tab.cursor);
+                        if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
+                            tab.history.truncate(tab.cursor + 1);
+                            tab.history.push(HistoryEntry {
+                                address: target.canonical.clone(),
+                                title,
+                            });
+                            tab.cursor = tab.history.len() - 1;
+                        }
+                    }
+                    tab.failure = None;
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "add-commit",
+                        address: address.clone(),
+                        outcome: format!(
+                            "committed (add autodown, {} request(s), cache_reused={}, vary_accept={})",
+                            outcome.request_count, outcome.cache_reused, outcome.vary_accept
+                        ),
+                    });
+                }
+                Err(message) => {
+                    self.tabs[index].failure = Some(NavFailure {
+                        address: address.clone(),
+                        message: message.clone(),
+                        generation,
+                    });
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "add-commit",
+                        address: address.clone(),
+                        outcome: format!("refused: {message}"),
+                    });
+                }
+            }
+        }
+    }
+
     /// 受控步进：到期脚本 → 网络完成事件裁决 → 活动页签进行中本地导航的
     /// 挂载提交 → 会话层步进（AV poll → 真实 handler → 差量 apply；
     /// Clock 到期校时）。
@@ -1984,6 +2192,7 @@ impl AutoscapeHost {
             }
         }
         self.drain_web_events();
+        self.drain_add_events();
         #[cfg(windows)]
         {
             let narrow =
@@ -2251,6 +2460,106 @@ impl AutoscapeHost {
                         action: "webview-scheme-blocked",
                         address: uri,
                         outcome: format!("refused custom scheme `{scheme}` in WebView2"),
+                    });
+                }
+                crate::webview_probe::WebViewOutcome::AutoDownHandoff {
+                    tab_id,
+                    generation,
+                    url,
+                    title,
+                    body,
+                    sha256_hex,
+                    redirect_urls,
+                    status_code,
+                    content_type,
+                    vary,
+                } => {
+                    let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-handoff-autodown",
+                            address: url,
+                            outcome: "late handoff dropped (tab already closed)".to_string(),
+                        });
+                        continue;
+                    };
+                    let pending_matches = self.tabs[index]
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.is_webview && p.generation == generation);
+                    if !pending_matches {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: tab_id,
+                            generation,
+                            action: "webview-handoff-autodown",
+                            address: url,
+                            outcome: "stale handoff dropped".to_string(),
+                        });
+                        continue;
+                    }
+                    let pending = self.tabs[index].pending.take().unwrap();
+                    let old_session = self.tabs[index]
+                        .committed
+                        .take()
+                        .and_then(|page| page.session);
+                    if let Some(old) = old_session {
+                        if let Err(error) = self.sessions.close_session(old) {
+                            self.errors.push(format!("webview-handoff rotate: {error}"));
+                        }
+                    }
+                    let mut target = pending.target;
+                    target.kind = ShellAppKind::WebDoc;
+                    target.canonical = url.clone();
+                    target.display = title.clone();
+                    target.web = None;
+                    target.add = None;
+                    let page = WebDocPage {
+                        address: url.clone(),
+                        canonical: url.clone(),
+                        title: title.clone(),
+                        release: "https-handoff".to_string(),
+                        app_id: "autodown.document".to_string(),
+                        body,
+                        sha256_hex,
+                    };
+                    self.tabs[index].committed = Some(CommittedPage {
+                        target,
+                        session: None,
+                        web: Some(page),
+                    });
+                    let tab = &mut self.tabs[index];
+                    if pending.mode == NavMode::New {
+                        let current = tab.history.get(tab.cursor);
+                        if current.map(|e| e.address.as_str()) != Some(url.as_str()) {
+                            tab.history.truncate(tab.cursor + 1);
+                            tab.history.push(HistoryEntry {
+                                address: url.clone(),
+                                title,
+                            });
+                            tab.cursor = tab.history.len() - 1;
+                        }
+                    } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                        entry.address = url.clone();
+                        entry.title = title;
+                    }
+                    tab.failure = None;
+                    tab.webview_can_go_back = false;
+                    tab.webview_can_go_forward = false;
+                    tab.webview_title = None;
+                    tab.webview_url = None;
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "webview-handoff-autodown",
+                        address: url,
+                        outcome: format!(
+                            "committed native autodown (status={status_code}, ct={content_type}, vary={vary:?}, hops={})",
+                            redirect_urls.len()
+                        ),
                     });
                 }
                 crate::webview_probe::WebViewOutcome::FocusAddressBarRequested => {
