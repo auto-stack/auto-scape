@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-25 · r12 · 路线正文迁至 AutoScape 仓。[AutoScape 001](../../plans/001-autoscape-auto-shell.md) 起草，先验证 `.at` 地址栏、动态页签和真实应用视图，再迁齐七区。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
+> 2026-11-26 · r13 · 路线正文迁至 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -144,4 +144,6 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 
 2026-11-12 r1 建路线，11-17 r2 刷新 M2-A 接口，11-19 的 1022/1023 形成可视交互原型；r3 增加 1106 修复计划，保留 1023 归档及验收更正。2026-11-20 r4–r7 依次记录 1106 落地、1109 交付，并登记 1111/1112、1118/1119。2026-11-23 r8 同步 1118/1119 归档，r9 同步 1111/1112 归档并登记 1128。2026-11-25 r10 记录 1128 首批整合过档（work 6/8、复审 pass、归档 8/8）与首批达成规范。
 
-2026-11-25 r11 登记 1138 的独立应用源码迁移。r12 将正文迁入 AutoScape 仓，核对 AutoOS 077 与 AGE 1099 的状态，登记 [AutoScape 001](../../plans/001-autoscape-auto-shell.md)。001 的第一道验收是独立原生窗口从 `.at` 地址栏打开 Counter，再开 Clock 并切回 Counter。混合 Gallery 接线按独立验证范围安排。
+2026-11-25 r11 登记 1138 的独立应用源码迁移。r12 将正文迁入 AutoScape 仓，核对 AutoOS 077 与 AGE 1099 的状态，登记 [AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md)。001 的第一道验收是独立原生窗口从 `.at` 地址栏打开 Counter，再开 Clock 并切回 Counter。混合 Gallery 接线按独立验证范围安排。
+
+2026-11-26 r13 [AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 交付并归档：七区 `.at` 外壳（`src/front/app.at` + `src/front/types.at`）经 ACE/AV 运行并与 `AutoscapeHost`、`<outlet>` 及独立/AutoOS 双入口接通，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。

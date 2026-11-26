@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-001
-status: reviewed
+status: archived
+completion_kind: delivered
 feature_name: AutoScape 外壳 Auto 化
 author: [Codex]
 created_at: 2026-11-25
 updated_at: 2026-11-26
 plan_revision: 1
-current_step: 5
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: [docs/specs/auto-shell.md]
@@ -42,9 +43,9 @@ affects: [autoscape, ase, ace, age]
 
 - 用户确认下一步规划 Auto 化外壳，并要求在 AutoScape 仓从 001 建立计划和迁入设计路线。本轮授权是计划与文档迁移，实现和验证均待执行。
 - 2026-11-26：用户通过 `/goal 实现计划001` 授予 `/auto-plan-goal` 全链授权（worktree 创建、实现与修复、独立复审、规范合并、计划归档与清理；不授权改变目标、验收标准、依赖锁或跳过复审）。
-- 应用基线 `dbb5a964fe621392a7040f42a808bb134b812cc1`。现有 [启动入口](../../src/main.rs) 支持独立窗口及 `desktop` 模式。[Rust 外壳](../../src/browser_shell.rs) 中 `AutoscapeHost`、`ShellAction`、`ShellMsg` 和 `AutoscapeWindow` 提供行为基线。现有 [AutoOS 注册入口](../../src/front/app.at) 只登记应用根，实际外壳由 Rust 渲染。
-- 产品合同来自 [七区设计](../design/autoscape/browser-shell.md)、[ASE 路线](../design/strategy/ase-m0-delivery-roadmap.md)、[本地外壳规范](../../../auto-lang/docs/specs/ase/local-browser-shell.md)、[Gallery 规范](../../../auto-lang/docs/specs/ase/native-gallery-integration.md)、[HTTPS 只读规范](../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md) 与 [AutoOS 077](../../../auto-os/docs/plans/077-autoscape-native-app.md)。编译和 UI 能力按 [ACE/AutoUI 已交付规范](../../../auto-lang/docs/specs/ace-migration/m2-autoui.md) 与消费版本的实际表现确认。
-- [AutoLang 1138](../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 的公开冷构建仍有上游固定版本的交付条件，本机冻结镜像可用于接口探针。[AGE 1099](../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档于其限定验收范围。混合示例仍需单独核实实际组合接口和 SDK 版本，001 首验使用 Counter 与 Clock。
+- 应用基线 `dbb5a964fe621392a7040f42a808bb134b812cc1`。现有 [启动入口](../../../src/main.rs) 支持独立窗口及 `desktop` 模式。[Rust 外壳](../../../src/browser_shell.rs) 中 `AutoscapeHost`、`ShellAction`、`ShellMsg` 和 `AutoscapeWindow` 提供行为基线。现有 [AutoOS 注册入口](../../../src/front/app.at) 已迁为七区 `.at` 浏览器外壳。
+- 产品合同来自 [七区设计](../../design/autoscape/browser-shell.md)、[ASE 路线](../../design/strategy/ase-m0-delivery-roadmap.md)、[本地外壳规范](../../../../auto-lang/docs/specs/ase/local-browser-shell.md)、[Gallery 规范](../../../../auto-lang/docs/specs/ase/native-gallery-integration.md)、[HTTPS 只读规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md) 与 [AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md)。编译和 UI 能力按 [ACE/AutoUI 已交付规范](../../../../auto-lang/docs/specs/ace-migration/m2-autoui.md) 与消费版本的实际表现确认。
+- [AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 的公开冷构建仍有上游固定版本的交付条件，本机冻结镜像可用于接口探针。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档于其限定验收范围。混合示例仍需单独核实实际组合接口和 SDK 版本，001 首验使用 Counter 与 Clock。
 
 ## 5. 详细设计
 
@@ -99,8 +100,9 @@ affects: [autoscape, ase, ace, age]
 - [x] T-05 独立复审冻结提交
   - owner_stage 为 review，依赖 T-04。对照真实入口和验证记录闭合 AC-01～04。具名记录由哪份依赖交付阻挡的用例。
   - [✅ 已完成 2026-11-26] 独立只读子代理（`a9d0040a-4ea6-46d2-af8f-21f8dbd81222`）及复核重放（`p001_v01` 2.545s、`p001_v02` 2.284s，总 9.526s）在冻结提交 `f212e2d42bf2c5ff0ea50a356e92f6ed5ff06ff4` 上返回 `pass`：AC-01～04 与 SD-01 全部闭合，无依赖阻塞项，新用例全部 `<= 10.000s`。
-- [ ] T-06 落地产品入口和规范
+- [x] T-06 落地产品入口和规范
   - owner_stage 为 merge，依赖 T-05 通过。完成 AC-05，更新路线和计划归档收据。
+  - [✅ 已完成 2026-11-26] `main` 先提交前置设计迁移（`0a9c95b`），开发分支变基 `f212e2d -> 850f150`（`git range-diff` 1/1 等价）并更新文档/规范链接（`5f9345e`），验证 `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` 通过（474.774s）与 `p001_v01` 复跑通过（3.96s 测 / 84.741s 总），`git merge --ff-only` 线性合入 `main`（`5f9345ed6e160d7df8bf2a6524c4a3321a553476`）；规范 `docs/specs/auto-shell.md` SHA-256 `73305bc1688868bf0bacd8a37c6640cc2062d69e8cc179e59081957250e0a21a`；已更新路线与浏览器外壳设计文档，并归档至 `docs/plans/archived/001-autoscape-auto-shell.md`。注：AC-05 公开远端无镜像冷构建待上游固定提交（`auto-lang`/`auto-ui`/`auto-web`）推送 GitHub（1138）；AutoOS 组合仓库 `apps/auto-scape` gitlink 更新待 `auto-scape` 推送远端及 AutoOS 组合流（PLAN-077）。
 
 ## 9. 复审记录
 
@@ -136,6 +138,10 @@ affects: [autoscape, ase, ace, age]
 2026-11-26 · stage: review | review_scope: final | reviewer_identity: read-only research subagent a9d0040a-4ea6-46d2-af8f-21f8dbd81222 + review replay in coordinator | plan_id: PLAN-001 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-001/auto-scape | branch: codex/plan-001-dev | reviewed_commit: f212e2d42bf2c5ff0ea50a356e92f6ed5ff06ff4 | base_commit: dbb5a964fe621392a7040f42a808bb134b812cc1 | dependency_revisions: auto-lang=c2dc31a5ee831be6b1793a9d2178849ee559a479, auto-ui=050d70bdf55f7da8f3620b769949f586ff9f3866, auto-web=0cfc7c78446650631d244a9ea442d28635072958, auto-down=456c86ac886f9781e56f6153ce9aa41cd59e5c8e | spec_inputs: docs/specs/auto-shell.md sha256=46e802ae53cf428271b36b251c3760c796d8852de34bd7a37f25e0bbb4766ef4 | acceptance_results: AC-01=pass, AC-02=pass, AC-03=pass, AC-04=pass | pending_closeout_gates: T-06 merge/canonical_verified/archive/cleanup + AC-05 外部远端发布与 AutoOS pin 更新 | findings: none (非阻塞注记: T-06 归档时同步更新 docs/specs/auto-shell.md 内 PLAN-001 归档链接) | evidence: 复审重放 `p001_v01` (2.545s) + `p001_v02` (2.284s) pass，其余复用工作阶段 `f212e2d` 冻结全绿记录（`autoscape_auto_shell` 10/10 均 <=8.974s、`autoscape_shell_navigation` 21/21、`autoscape_native_gallery` 4/4、`autoscape_autoweb_readonly` 13/13）| next: merge (T-06)
 
 2026-11-26 · stage: goal | plan_id: PLAN-001 | plan_revision: r1 | round: 3 | from: review | to: merge | status: reviewed | outcome: pass | worktree: D:/autostack/.wt/scape-001/auto-scape (codex/plan-001-dev) | commit: f212e2d42bf2c5ff0ea50a356e92f6ed5ff06ff4 | next: merge (T-06)
+
+2026-11-26 · stage: merge | plan_id: PLAN-001:r1 | outcome: pass (delivered/archived/cleaned) | checkpoints: prepared(reviewed=f212e2d42bf2c5ff0ea50a356e92f6ed5ff06ff4, rebased=850f1503ac80c7bf2d2ed3b89324cee462ea83e1, range-diff=1/1 equal, delivery_commit=5f9345ed6e160d7df8bf2a6524c4a3321a553476, build_auto_os=pass 474.774s, smoke=pass 3.96s/84.741s) | landed(main=5f9345ed6e160d7df8bf2a6524c4a3321a553476 ff-only) | canonical_verified(docs/specs/auto-shell.md sha256=73305bc1688868bf0bacd8a37c6640cc2062d69e8cc179e59081957250e0a21a) | archived(docs/plans/archived/001-autoscape-auto-shell.md, completion_kind=delivered) | cleaned(wt-guard=clean, worktree D:/autostack/.wt/scape-001/auto-scape removed, branch codex/plan-001-dev deleted, group dir D:/autostack/.wt/scape-001 removed, scratch D:/autostack/plan-artifacts/plan-001 deleted, policy.json updated, holds=[]) | deployment_observation: main 未推送远端，AutoOS `apps/auto-scape` gitlink 仍指向 `dbb5a96`（待推送与 PLAN-077/1138 远端组合刷新） | external_prerequisites: 公开无镜像冷构建待上游固定提交上 GitHub（1138）。
+
+2026-11-26 · stage: goal | plan_id: PLAN-001 | plan_revision: r1 | round: 4 | from: merge | to: done | status: archived | outcome: pass | worktree: removed (cleaned) | commit: 5f9345ed6e160d7df8bf2a6524c4a3321a553476 | next: done
 
 ## 10. 待澄清事项
 
