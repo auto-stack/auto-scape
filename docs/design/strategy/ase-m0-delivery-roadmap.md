@@ -50,7 +50,7 @@ M0 不切换现有 Gallery 默认入口，不启动专用 HTTP 服务，不修�
 | [1138：AutoScape 独立应用迁移](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) | 独立仓承接启动入口与七区产品界面，锁定现有 ACE/AGE 依赖并复验 Gallery 与 HTTPS | 已推送远端 `main`，7/8（2026-11-25） | AutoLang、AutoUI、AutoWeb 固定版本上 GitHub 后复验全新检出构建并归档。旧入口保留作过渡参照 |
 | [AutoScape 001：外壳 Auto 化](../../plans/archived/001-autoscape-auto-shell.md) | `.at` 七区浏览器外壳、ACE/AV 派发、`<outlet>` 视口挂载与独立/AutoOS 双入口 | 已交付归档 6/6（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md)记录 `.at`/ASE/宿主所有权、输入/聚焦/快捷键接缝与双模式入口；公开冷构建与 AutoOS pin 刷新待上游发布 |
 | [AutoScape 002：浏览器顶部布局](../../plans/archived/002-browser-toolbar-layout.md) | 窗口内容首行页签，第二行导航与三点菜单 | 已归档 4/4（2026-11-26） | Windows 浅深主题、窄窗和 AutoOS 桌面协议已验 |
-| [AutoScape 003：原生界面视觉适配](../../plans/003-native-shell-visual-design.md) | 按生成参考图调整主题页签、工具栏、菜单、收藏/状态带及 Gallery 外观 | 草案 | 依据 002 已交付的 Auto 外壳，先用锁定依赖核原生主题、图标与菜单命中 |
+| [AutoScape 003：原生界面视觉适配](../../plans/archived/003-native-shell-visual-design.md) | 按生成参考图调整主题页签、工具栏、菜单、收藏/状态带及 Gallery 外观 | 已归档 5/5（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)记录页签/图标/菜单/收藏/状态带的视觉合同；浅深主题与窄窗真窗已验 |
 
 既有 ASE 原型计划、规范和实验样例由 AutoLang 持有，UI 宿主实现归 AutoUI。AutoScape 仓维护 ASE/AutoScape 的设计、路线与新的浏览器产品计划，从 001 起独立编号。AutoOS 桌面、安装及组合侧的计划在 AutoOS 登记。
 
@@ -106,7 +106,7 @@ flowchart TD
     Q --> R[1138 独立应用已推送]
     R --> A[AutoScape 001 外壳 Auto 化 已归档]
     A --> S2[AutoScape 002 顶部布局 已归档]
-    S2 --> S3[AutoScape 003 原生界面视觉适配 草案]
+    S2 --> S3[AutoScape 003 原生界面视觉适配 已归档]
     G[AGE 1099 混合场景 已归档] --> M[按消费版本验收混合样例]
     Q --> M
 ```
@@ -153,4 +153,6 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 
 2026-11-26 r13 [AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 交付并归档：七区 `.at` 外壳（`src/front/app.at` + `src/front/types.at`）经 ACE/AV 运行并与 `AutoscapeHost`、`<outlet>` 及独立/AutoOS 双入口接通，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。
 
-2026-11-26 r14 记录 [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 归档，以及 [AutoScape 003](../../plans/003-native-shell-visual-design.md) 的界面参考和视觉适配草案。
+2026-11-26 r14 记录 [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 归档，以及 [AutoScape 003](../../plans/archived/003-native-shell-visual-design.md) 的界面参考和视觉适配草案。
+
+2026-11-26 r15 [AutoScape 003](../../plans/archived/003-native-shell-visual-design.md) 交付并归档：冷蓝灰页签带、靛蓝活动标记、Lucide 线性工具栏、分组浮层、卡片内源码入口与贴底状态栏落地；浅深主题、常规/窄窗独立窗口和 AutoOS 桌面协议已验。规范见 [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)。

@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-003
-status: reviewed
+status: archived
 feature_name: AutoScape 原生界面视觉适配
 author: [Codex]
 created_at: 2026-11-26
 updated_at: 2026-11-26
 plan_revision: 2
-current_step: 4
+current_step: 5
 total_steps: 5
 supersedes_spec_components: [docs/specs/auto-shell.md]
 new_spec_components: []
@@ -18,7 +18,7 @@ affects: [autoscape]
 
 ## 0. 变更摘要
 
-以 [AutoScape 界面参考图](../design/autoscape/images/autoscape-native-shell-reference.png) 为视觉目标，在 [PLAN-002](archived/002-browser-toolbar-layout.md) 已交付的七区外壳上调整原生控件样式。
+以 [AutoScape 界面参考图](../design/autoscape/images/autoscape-native-shell-reference.png) 为视觉目标，在 [PLAN-002](002-browser-toolbar-layout.md) 已交付的七区外壳上调整原生控件样式。
 
 ## 1. 目标
 
@@ -100,8 +100,9 @@ T-01 在锁定版本上实际核对主题令牌、左侧标记、原生图标或
 - [x] T-04 复审视觉、交互和规范增量
   - owner_stage: review。依赖 T-03。复核冻结实现、原生渲染证据、动作与 SD-01。AC-04。
   - 证据：审查 `526925e`（工作初稿 `79bc743`）与 `docs/specs/auto-shell.md`（SHA-256 `969110ea...`）。AC-01–AC-03 的证据逐项复核通过；F-01（窄窗源码入口被折叠）修复后重跑 `autoscape_auto_shell` 10/10，40.12s。无开放 finding；T-05 合并与归档待执行。
-- [ ] T-05 落地并归档
+- [x] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。落地经审实现和规范，折叠证据并清理专属工作树。AC-05。
+  - 证据：`526925e` 已 fast-forward 到本地 `main`；主检出经 `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` 锁定构建（1m51s，exit 0），`target/debug/auto-scape.exe` SHA-256 `8bdb0911d440f08594e264e7523257f6b9b6a51df877e8f8a06133c2013c2a7b`；真窗 smoke `--script 2:newtab --min-frames 12 --exit-on-script` exit 0，2 页签、14 帧、`shell_kind: auto`、源指纹 `f8f4fe2d...`、`shutdown.done: true`、`errors: []`。规范 `docs/specs/auto-shell.md` 已在主检出，SHA-256 `969110ea...`；计划归档于本路径，专属工作树与依赖工作树已清理。
 
 ## 9. 复审记录
 
@@ -124,6 +125,8 @@ T-01 在锁定版本上实际核对主题令牌、左侧标记、原生图标或
 - 回归：`cargo build --offline --locked -j 4` exit 0；`ACE_NODE_DESKTOP_PREPARED_RUSTC="rustc 1.98.0 (88d9e12ae 2026-08-18)" AUTO_UI_ASE_M0_E2E=1 AUTO_DESKTOP_E2E=1 cargo test --offline --locked -j 4 --test autoscape_auto_shell -- --test-threads=1` 10/10，40.87s（初稿）/40.12s（最终）。测试模块仅 `autoscape_auto_shell`；未新增用例，无 >10s 新例；`autoscape_autoweb_readonly`/`autoscape_shell_navigation` 面向宿主与 Rust 外壳，未受本次 `app.at` 变更影响。
 - 证据：`D:/autostack/plan-artifacts/plan-003/final/MANIFEST.md` 列出 11 张浅/深 × 1180/520 DIP × 菜单/页签/收藏面板截图及 SHA-256；四次会话 `errors: []`、`source_sha256: f8f4fe2dd6644adec55f083fd33a5ebe0b6ea46d80edb3ae768607445555630c`。冻结 Spec 增量文本与实现一致。
 - 复审限制：同会话自审，未使用独立 reviewer；已按产物重建 AC 映射。合并/归档与仓库级最终闸门仍由 T-05 承担。
+
+2026-11-26 · stage: merge · PLAN-003 r2 · outcome: delivered · prepared `reviewed 526925e` / spec `969110ea...` / delivery `526925e` · landed `main` ff-only tip `526925e`（bookkeeping `94d6b12`）· canonical_verified `docs/specs/auto-shell.md` `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`、`src/front/app.at` `f8f4fe2dd6644adec55f083fd33a5ebe0b6ea46d80edb3ae768607445555630c` · build `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` exit 0（1m51s，`target/auto-os/94d6b126d6b3`），exe SHA-256 `8bdb0911...` · smoke exit 0：`shell_kind: auto`、2 页签、14 帧、`shutdown.done: true`、`errors: []` · tests 沿用冻结 `autoscape_auto_shell` 10/10、40.12s · archive `docs/plans/archived/003-native-shell-visual-design.md` · cleanup：专属工作树/分支与固定依赖工作树移除，`plan-artifacts/plan-003/` 折叠后删除（11 张标注截图，`final/MANIFEST.md` SHA-256 `9687982404d9001fa10ea9a9df3ea44dbbd1c46caeedacdec61f77342af77b14`；原始 PNG 属临时证据） · next: none。
 
 ## 10. 待澄清事项
 
