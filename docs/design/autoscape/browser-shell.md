@@ -1,6 +1,6 @@
 # AutoScape 浏览器外壳
 
-> 2026-11-25 · 产品设计归 AutoScape 仓。[AutoScape 001](../../plans/001-autoscape-auto-shell.md) 规划用 `.at` 实现七区，沿用本页的界面和导航验收。窗口创建与合成继续使用现有宿主。
+> 2026-11-26 · 产品设计归 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。窗口创建与合成继续使用现有宿主。
 
 > 2026-11-20 · 设计草案。基于 [Design 31 §8](../31-autoscape-autoweb.md) 和 ASE 已交付的原生会话。网络地址和服务见 [AutoWeb 访问协议](autoweb-service-protocol.md)。
 > [PLAN-1118](../../../../auto-lang/docs/plans/archive/1118-autoscape-native-browser-shell.md) 已归档 8/8，交付 Windows 真窗七区、地址导航、页签历史和收藏持久化。[PLAN-1119](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) 已复用外壳接通 HTTPS 只读文档。当前入口与已验范围见 [本地外壳规范](../../../../auto-lang/docs/specs/ase/local-browser-shell.md) 和 [HTTPS 只读规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)。

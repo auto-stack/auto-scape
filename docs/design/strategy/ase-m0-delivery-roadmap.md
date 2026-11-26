@@ -48,7 +48,7 @@ M0 不切换现有 Gallery 默认入口，不启动专用 HTTP 服务，不修�
 | [1119：HTTPS 只读访问](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) | 真实 HTTPS 与 `autoweb://`、部署描述、原生 AutoDown 文档、条件缓存及取消 | 已归档 8/8（2026-11-23） | [HTTPS 只读导航规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)记录 Windows TLS、只读准入、`304` 复验和取消边界。远程制品与业务服务按后继合同 |
 | [1128：AutoScape 原生 Gallery 首批整合](../../../../auto-lang/docs/plans/archive/1128-autoscape-native-gallery-first-integration.md) | 七区同窗打开原 013 Todo、按需装载、持久化和真实教程/源码版本核验 | 已归档 8/8（2026-11-25） | [原生 Gallery 整合规范](../../../../auto-lang/docs/specs/ase/native-gallery-integration.md)记录三项冻结登记、懒准备计量、包视图输入、显式根跨进程重启与修订核验负控。全目录与混合样例按后继合同 |
 | [1138：AutoScape 独立应用迁移](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) | 独立仓承接启动入口与七区产品界面，锁定现有 ACE/AGE 依赖并复验 Gallery 与 HTTPS | 已推送远端 `main`，7/8（2026-11-25） | AutoLang、AutoUI、AutoWeb 固定版本上 GitHub 后复验全新检出构建并归档。旧入口保留作过渡参照 |
-| [AutoScape 001：外壳 Auto 化](../../plans/001-autoscape-auto-shell.md) | `.at` 地址栏、动态页签与真实应用视图，随后迁齐七区并走两种产品入口 | 草案 0/6（2026-11-25） | 先核冻结版本的宿主接缝，按探针结果安排上游接口与后续七区实现 |
+| [AutoScape 001：外壳 Auto 化](../../plans/archived/001-autoscape-auto-shell.md) | `.at` 七区浏览器外壳、ACE/AV 派发、`<outlet>` 视口挂载与独立/AutoOS 双入口 | 已交付归档 6/6（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md)记录 `.at`/ASE/宿主所有权、输入/聚焦/快捷键接缝与双模式入口；公开冷构建与 AutoOS pin 刷新待上游发布 |
 
 既有 ASE 原型计划、规范和实验样例由 AutoLang 持有，UI 宿主实现归 AutoUI。AutoScape 仓维护 ASE/AutoScape 的设计、路线与新的浏览器产品计划，从 001 起独立编号。AutoOS 桌面、安装及组合侧的计划在 AutoOS 登记。
 

@@ -46,7 +46,8 @@ Cross-repository links use the sibling checkout layout of the source build.
 - [ASE roadmap](docs/design/strategy/ase-m0-delivery-roadmap.md)
 - [AutoScape and AutoWeb design](docs/design/31-autoscape-autoweb.md)
 - [Browser shell](docs/design/autoscape/browser-shell.md), [native Gallery](docs/design/strategy/autoscape-native-gallery.md), and [AutoWeb access protocol](docs/design/autoscape/autoweb-service-protocol.md)
-- [AutoScape PLAN-001 — Browser shell in Auto](docs/plans/001-autoscape-auto-shell.md)
+- [Auto shell specification](docs/specs/auto-shell.md)
+- [AutoScape PLAN-001 — Browser shell in Auto](docs/plans/archived/001-autoscape-auto-shell.md)
 
 ## Source ownership
 

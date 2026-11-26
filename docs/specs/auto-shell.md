@@ -1,6 +1,6 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> Status: 已交付（AutoScape [PLAN-001](../plans/001-autoscape-auto-shell.md)，2026-11-26）
+> Status: 已交付（AutoScape [PLAN-001](../plans/archived/001-autoscape-auto-shell.md)，2026-11-26）
 
 ## 1. 权责与所有权边界
 
