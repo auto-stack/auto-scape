@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-005
-status: drafting
+status: reviewed
 feature_name: AutoOS 虚拟桌面 WebView 合成可行性
 author: [Codex]
 created_at: 2026-11-26
-updated_at: 2026-11-26
+updated_at: 2026-11-27
 plan_revision: 1
-current_step: 0
+current_step: 3
 total_steps: 4
 supersedes_spec_components: []
 new_spec_components: []
@@ -34,7 +34,7 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 
 ## 4. 需求分析与背景调查
 
-用户已确定 [地址与内容分工](../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。
+用户已确定 [地址与内容分工](../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。2026-11-27 `/goal 完成计划005` 授予端到端交付授权（工作树实施、复审、边界修复、规范确认、合并与归档）。
 
 依据 [AutoOS 077](../../../auto-os/docs/plans/077-autoscape-native-app.md) 的桌面启动实证、[桌面规范](../../../auto-os/docs/specs/shell/desktop-app-launch.md) 和 [AutoOS 075](../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md)。004 依赖只约束真实网页联合探针。005 T-01 可与 004 并行，检查已交裁剪、层级、坐标和关闭接口，并以受控代理表面试探；其结果只能证明宿主机制。
 
@@ -72,18 +72,59 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 
 开始实施时，如当前工具提供任务列表，先登记以下 ID。
 
-- [ ] T-01 盘点桌面合成与输入接缝
+- [x] T-01 盘点桌面合成与输入接缝
   - owner_stage: work。T-01 可并行。核 077、075 与当前 AutoOS/AutoUI 接口，可用代理表面隔离验证。AC-01。
-- [ ] T-02 验证真实 WebView 合成和关窗
+  - 证据（冻结基线）：主仓 `auto-scape 7ef9088` -> 实施树 `D:/autostack/.wt/scape-005/auto-scape`（分支 `codex/plan-005-dev`，提交 `6e9d6aa5259c5237d3284a74975ae2686ca831c9`）；固定依赖（`upstreams.json`）：`auto-lang c2dc31a5ee831be6b1793a9d2178849ee559a479`、`auto-ui 050d70bdf55f7da8f3620b769949f586ff9f3866`、`auto-web 0cfc7c78446650631d244a9ea442d28635072958`、`auto-down 456c86ac886f9781e56f6153ce9aa41cd59e5c8e`。交叉核对同工作区前沿：`auto-os f665ce69c19b388c5987b1667eddd9bd9a803bd4`（PLAN-077 `2beec449` 已本地纳入 `auto-scape`；`docs/plans/075-ace-age-single-window-desktop-composition.md` 仍处于 `status: drafting`、0/6、`outcome: blocked`，等待 ACE/AGE R1 OS 交付），`auto-ui HEAD 353b099f` 相对固定版本 `050d70bd` 在 `desktop_protocol/` 与 `host.rs` 仅 4 文件 13 行测试/日志差异，无新增外部表面协议。
+  - 075 可消费能力 vs 实际差额（AC-01）：① **AutoOS 077 + AutoUI 桌面协议已交可消费能力**：`--render-mode=desktop --desktop-endpoint <pipe>` 经 `run_native_client` (`client_entry.rs:587`) + `HeadlessFrameSource` (`headless.rs:1381`) + `run_client_session_v2` (`client_runtime.rs:1076`) 运行纯 CPU `iced_tiny_skia` 会话，通过 `adopt` 接入 `DesktopSession::enable_broker`（`session.rs:4674`），获得进程外 `AppId`/`Wid`/`SurfaceStore` 双缓冲、`DisplayList v2/v3` 合成、`WmState::hit_test` 遮挡裁剪与指针坐标换算（含 `TITLEBAR_H=36` 扣除）、`ControlMsg::Focus`、`FrameMsg::Resize`、`InputMsg::ImePreedit/ImeCommit/ImeCancelled` 下行，以及 `ControlMsg::Close` / EOF (`HostLost`) 退出回收；② **与 075 对比的实际差额**：075 尚在草案（未交付任何外部/第三方合成表面接口、无共享 wgpu 外部纹理导入、无可见性/最小化通知下发、无 DPI 同步）；`native_dock` (`AUTO_DESKTOP_HOLE=1`) 仅面向独立顶层 HWND 靠 `SetWindowRgn` 挖洞，假洞模式把原生窗压在虚拟窗后，真洞挖孔不支持虚拟窗内叠层菜单的透明混合；`BitmapReady`（`bitmap://`）受 `ResourceCache` 8 MiB/s 上传预算与无阻塞解码约束，且 WebView2 无零拷贝原始 RGBA 帧流（仅有异步 PNG/JPEG `CapturePreview`）。
+  - V-01 受控代理表面实测（仅证明宿主机制，不计作网页验收）：`p005_v01_broker_session_identity_and_proxy_surface`（4.777s）在 `RqServe` 线级握手验证 `Adopted`（`app_name="auto-scape"`, `title="AutoScape"`）、`FrameMode::Commands`、`wid`、`app_id`、`DisplayList v2` 首帧 `ops > 10` 及干净退出；并在真实 `DesktopSession` 中附着 `--script "2:open:Counter"`，读回 `Wid`/`AppId`/`rect`，注入代理坐标 `broker_pointer_move/down/up` 命中内容区，验证 `broker_close_window` 后 `committed_address == "app://auto.demo.counter/"` 且 `session_host.live == []`。
+- [x] T-02 验证真实 WebView 合成和关窗
   - owner_stage: work。依赖 T-01 与 004 的真实表面要求。有公开接缝就跑 V-02/03，无接缝则交最小缺口与分工。AC-02。
-- [ ] T-03 复审证据和能力边界
+  - **可行性结论**：**当前不可行（无真实网页同窗合成公共接缝）**。V-02/V-03 无法在现有 AutoOS / AutoUI 公开接口上接入 PLAN-004 的真实 WebView2 表面；**独立窗口退路**（`auto-scape --render-mode=independent`，PLAN-004 已验 5/5 通过）继续作为当前 Windows 网页浏览唯一可用入口（单列为退路，不充当虚拟桌面验收）。
+  - V-02/V-03 代理机制与负控实测：`p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy`（5.052s）用真实 `DesktopSession` + 覆盖右半区的第二虚拟窗 `TopHalf` 验证：`hit_test` 与 `broker_pointer_down` 在被遮挡右半区严格拦截（返回 `false`）而左半区正常放行，`wm_focus` 切换与 `broker_ime_preedit`/`commit`/`cancelled` 下行、`rect` 缩放至 `960x640` 后 `sync_broker_client_viewport` 触发重绘，以及三点菜单（`open_menu: "Window"`）在同一 `DisplayList v2` 帧内绘制（无 Win32 子 HWND airspace 遮挡）；`p005_v03_workspace_minimize_close_lifecycle_and_gaps`（3.811s）验证 `wm_set_workspace(1)` 与 `wm_minimize` 后 `hit_test == None` 且拒绝指针输入（同时证伪无生命周期通知下发），以及 `broker_close_window` 和宿主 EOF (`HostLost`) 均令子进程 exit 0 且 `session_host.live == []`；`p005_v02_v03_webview_desktop_seam_missing_negative_proof`（4.196s）在 `--render-mode=desktop --webview-probe` 下打开回环 `http://127.0.0.1:<port>/page1` 后切换 `Counter`，实测零 COM/WebView2 创建（`webview_created: false`、`host_hwnd_available: false`）、状态定格 `init_phase: "desktop_composition_seam_missing"`、`composition_gap` 全项为 `false`、具名失败落入 `failures[0]` 且 `Counter`（`app://auto.demo.counter/`）在同一桌面会话内仍可正常打开与干净退出。
+  - 具名最小缺口与分工（AC-02）：
+    1. **G-01 · 无外部原生合成表面接缝**（owner：`auto-ui` + `auto-os`；前置：075 共享合成基座）：`--render-mode=desktop` 子进程是无 HWND 的纯 CPU `HeadlessFrameSource`；`desktop_protocol/message.rs` 缺少共享纹理/视觉表面原语（如 DXGI shared handle / DirectComposition visual target 导入 op），`iced/renderer/host.rs` 无外部纹理合成节点。
+    2. **G-02 · 缺可见性/切工作区/最小化下行控制消息**（owner：`auto-ui` `session.rs` + `desktop_protocol/message.rs`）：`wm_minimize`（`session.rs:3923`）、`wm_set_workspace`（`3961`）、`wm_move_win_to_workspace`（`3991`）仅在宿主跳绘和拒命中，未向 `broker_clients` 发送隐藏/恢复或强制失焦控制帧，外部网页表面无法在切工作区或最小化时停止提交帧与释放/冻结媒体焦点。
+    3. **G-03 · 缺 OS DPI/缩放比下发协议**（owner：`auto-ui` `desktop_protocol/message.rs` + `headless.rs` + `session.rs`）：`Welcome`/`Resize` 仅传逻辑尺寸（`f32`），`device_scale` 仅宿主可见（`broker_surface.rs:1443`），子进程 `HeadlessSurface.viewport_scale` 恒 `1.0`，高 DPI 外部 Web 表面无法按物理像素精准对齐。
+    4. **G-04 · 桌面 broker 丢弃 `ImeRequest`/`SetCursor` 且 WebView2 强依赖 HWND 焦点**（owner：`auto-ui` `session.rs:6341` + Windows 平台边界）：`broker_apply_actions` 直接丢弃 `HostAction::ImeRequest` 与 `SetCursor`（仅独立 `rqhost` 实现了 IMM 转发）；且 WebView2 `ICoreWebView2CompositionController` 虽可合成鼠标输入，键盘/IME 仍需 Win32 HWND 焦点，与纯管道无窗子进程不兼容。
+    5. **G-05 · 后继两条演进路线与 CEF 离屏方向（本单不引入 CEF、不实现正式外部表面协议）**：① **路线 A（WebView2 合成扩展）**：由 `auto-os`/`auto-ui` 定义外部表面导入与生命周期/DPI/IME 协议，配合宿主侧或有 HWND 代理的 DirectComposition/WGC 桥接；② **路线 B（CEF Off-Screen Rendering, OSR）**：使用 `CefRenderHandler::OnPaint` / `OnAcceleratedPaint`（DXGI 共享纹理句柄）与无 HWND 合成鼠标/滚轮/键盘/IME/焦点/`WasHidden`/`GetScreenInfo` 接口，可彻底消除 Win32 子 HWND airspace 与 HWND 焦点绑定，但须由显式浏览器运行时发行 owner 承担 ~120–180 MiB Chromium 二进制分发、CVE 安全更新节奏与音视频编解码许可责任。
+    6. **后续跨仓计划进入条件**：另立跨仓协议 Plan 须先完成 AutoOS 075（至少共享单窗合成与生命周期基线），并在协议层冻结外部表面导入（DXGI handle 或 OSR 纹理）、`VisibilityChanged`/`DpiChanged`、`ImeRequest` 桌面桥接与进程崩溃回收契约后，方可再次启动 AutoScape 桌面内网页接入。
+- [x] T-03 复审证据和能力边界
   - owner_stage: review。依赖 T-02。按实际实现与观测逐项核对，区分探针成功、部分通过和具体阻断。AC-03。
+  - 证据：按冻结提交 `6e9d6aa5259c5237d3284a74975ae2686ca831c9`（分支 `codex/plan-005-dev`）复核：① `git diff 7ef9088..6e9d6aa` 仅含 `src/main.rs`（+1）、`src/webview_probe.rs`（+52）与 `tests/autoscape_desktop_composition.rs`（+657），未修改默认启动路径、未引入 CEF 或正式外部表面协议、无 `.autoos/specs.json` 或 `docs/plans/attachments/` 写入；② `autoscape_desktop_composition` 4/4 通过（编译 `6.40s`、执行 `17.84s`、总墙钟 `24.401s`；4 例单耗 `4.777s`/`5.052s`/`4.196s`/`3.811s`，均 `<= 10.000s`，零测试内构建且使用 dev/debug profile）；③ 既有回归 `autoscape_webview_probe` 5/5（`16.53s` 执行 / `17.997s` 总墙钟，3.068s–3.597s）与 `p001_v06_auto_os_desktop_protocol_launch` 1/1（`1.644s` 执行 / `7.073s` 总墙钟）通过；④ 规范增量核对：`docs/specs/auto-shell.md`（SHA-256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`）未改动，符合“无产品规范增量”批准结论；⑤ 边界说明：代理表面机制验证（V-01 及 V-02/V-03 代理几何/生命周期）通过，而真实网页在 AutoOS 虚拟桌面内的视觉截图与真实合成属于 G-01～G-04 具名阻断下的未达范围（独立窗口退路另按 PLAN-004 保持可用）；本复审在同会话内按冻结提交与实测输出完成，非独立会话人工实机走查。
 - [ ] T-04 归档结论与交接
   - owner_stage: merge。依赖 T-03。将证据摘要和后继依赖折入归档计划，收尾处理专属工作树和材料。AC-04。
 
 ## 9. 复审记录
 
 2026-11-26 · stage: new · PLAN-005 r1 · outcome: pass · next: work（待用户启动）。本轮仅起草，探针和实现均未运行。
+
+2026-11-27 · stage: work · PLAN-005 r1 · outcome: pass · worktree `D:/autostack/.wt/scape-005/auto-scape` · branch `codex/plan-005-dev` · base_commit `7ef9088` · code_commit `6e9d6aa5259c5237d3284a74975ae2686ca831c9` · dependencies `auto-lang c2dc31a5` / `auto-ui 050d70bd` / `auto-web 0cfc7c78` / `auto-down 456c86a` · tasks T-01..T-02 · next: review。
+
+- AC-01/AC-02 work 结果：完成 AutoOS 075/077 与 AutoUI 桌面协议盘点，实测确认当前无外部网页表面合成接缝（结论：**当前不可行**，独立窗口退路单列），并在 `src/webview_probe.rs`/`src/main.rs`/`tests/autoscape_desktop_composition.rs` 完成代理机制实证与可复现桌面缺口负控（4/4 通过且均 `<= 10.000s`），PLAN-004 独立窗 5/5 与 PLAN-001 桌面协议 `p001_v06` 回归均通过；`auto-scape` 新增代码零编译警告。
+- 机器占用与等待记录：首次预构建前检测到其他仓并发构建/测试（`015-notes` PID `690260`、`plan-1142` PID `636400`、`lang-1146` PID `609020`、`zz_review1134_scratch` PID `874992`），按测试纪律累计让行等待约 4 分钟后于无 `auto-scape` 冲突时执行 `-j 4` dev/debug 增量构建与测试。
+- 测试执行计时表（本会话实测，dev/debug profile，Windows x64）：
+
+| 测试模块 / 实际范围 | 结果（通过/失败/跳过） | 准备/构建 | 发现 | 执行 | 清理 | 总墙钟耗时 |
+|---|---|---|---|---|---|---|
+| `cargo build --offline --locked -j 4` | exit 0（0 errors，new warnings 0） | 1.226s（增量；首次全依赖编译在修复借用前完成） | — | — | — | 1.226s |
+| `cargo test --offline --locked -j 4 --test autoscape_desktop_composition -- --test-threads=1 --nocapture` | 4 passed, 0 failed, 0 ignored | 6.40s（test 编译） | — | 17.84s | 含在各例退出内 | 24.401s |
+| `cargo test --offline --locked -j 4 --test autoscape_webview_probe -- --test-threads=1 --nocapture` | 5 passed, 0 failed, 0 ignored | 1.32s（test 检查/链接） | — | 16.53s | 含在各例退出内 | 17.997s |
+| `cargo test --offline --locked -j 4 --test autoscape_auto_shell p001_v06_auto_os_desktop_protocol_launch -- --exact --nocapture` | 1 passed, 0 failed, 9 filtered out | 5.10s（test 检查/链接） | — | 1.65s | 含在各例退出内 | 7.073s |
+
+- 新增测试用例计时表（均满足 `<= 10.000s`）：
+
+| 新用例 ID | 验证行为与判定准则 | Profile | 实测耗时 | 结果 / `<=10s` 门禁 |
+|---|---|---|---|---|
+| `p005_v01_broker_session_identity_and_proxy_surface` | `RqServe` 线级握手（`app_name`/`wid`/`app_id`/`FrameMode::Commands`/v2 帧）+ 真实 `DesktopSession` 附着 `--script "2:open:Counter"`、代理坐标点击及 `close_all` 零泄漏 | dev/debug | 4.777s | Pass (`<=10s`) |
+| `p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy` | 半窗遮挡 `TopHalf` 拦截指针穿透、暴露区命中与焦点切换、`broker_ime_*` 路由、`960x640` 视口重同步、三点菜单 `open_menu="Window"` 同帧 `DisplayList v2` 绘制 | dev/debug | 5.052s | Pass (`<=10s`) |
+| `p005_v03_workspace_minimize_close_lifecycle_and_gaps` | 切工作区/最小化后 `hit_test == None` 且拒绝指针输入（并证伪无下发隐藏通知）、`broker_close_window` 与宿主 EOF (`HostLost`) 干净退出且 `live=[]` | dev/debug | 3.811s | Pass (`<=10s`) |
+| `p005_v02_v03_webview_desktop_seam_missing_negative_proof` | `--render-mode=desktop --webview-probe` 打开回环 HTTP 时零 WebView2 创建、`init_phase="desktop_composition_seam_missing"`、`composition_gap` 全 `false` 具名失败，且 `Counter` 仍可用 | dev/debug | 4.196s | Pass (`<=10s`) |
+
+2026-11-27 · stage: goal | plan_id: PLAN-005 | plan_revision: r1 | round: 1 | from: work | to: review | status: execution_done | outcome: pass | worktree: D:/autostack/.wt/scape-005/auto-scape | commit: 6e9d6aa5259c5237d3284a74975ae2686ca831c9 | next: review
+
+2026-11-27 · stage: review | review_scope: final | reviewer_identity/limitations: 同会话规划/执行复审（非独立会话；按冻结提交 6e9d6aa5259c5237d3284a74975ae2686ca831c9 与实测输出核对；真机视觉截图因 G-01..G-04 接缝缺失未产生） | plan_id: PLAN-005 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-005/auto-scape | branch: codex/plan-005-dev | reviewed_commit: 6e9d6aa5259c5237d3284a74975ae2686ca831c9 | base_commit: 7ef9088 | dependency_revisions: auto-lang c2dc31a5, auto-ui 050d70bd, auto-web 0cfc7c78, auto-down 456c86a | spec_inputs: docs/specs/auto-shell.md (SHA-256 969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b, 无产品规范增量) | acceptance_results: AC-01 pass, AC-02 pass（得出当前不可行结论并具名 G-01..G-05 缺口与独立窗退路）, AC-03 pass | pending_closeout_gates: T-04 merge/archive/cleanup | findings: none | evidence: autoscape_desktop_composition 4/4 (17.84s run / 24.401s total; each <=10s) + autoscape_webview_probe 5/5 (16.53s run / 17.997s total) + p001_v06 1/1 (1.65s run / 7.073s total) | next: merge
+
+2026-11-27 · stage: goal | plan_id: PLAN-005 | plan_revision: r1 | round: 2 | from: review | to: merge | status: reviewed | outcome: pass | commit: 6e9d6aa5259c5237d3284a74975ae2686ca831c9 | next: merge
 
 ## 10. 待澄清事项
 
