@@ -156,6 +156,10 @@ AutoScape `28a4d49`，固定依赖见 `upstreams.json`。`src/main.rs` 有独立
 | `.\target\debug\auto-scape.exe --script "2:newtab" --min-frames 8 --exit-on-script` | exit 0（`shell_kind: auto`, `tabs: 2`, `webview_probe: null`, `shutdown.done: true`, `errors: []`） | 复用上步二进制 | — | 4.014s | 临时 config/json 删除 | 4.014s |
 | `cargo test --offline --locked --target-dir d:\autostack\auto-scape\target -j 4 --test autoscape_webview_probe p004_v01a_pure_gallery_no_webview -- --exact --nocapture` | 1 passed, 0 failed, 4 filtered out | 2.24s（test 编译） | — | 3.823s | 含在退出内 | 6.352s |
 
+2026-11-27 · stage: merge | PLAN-004 r1 | checkpoint: cleaned | outcome: pass | delivery_commit `f03d34c359bbbe2f4f69e36c513bd857ddfa838a` | archive_commit `fa6100def5c20ea5fe8d6911046daa6832c7092e`（archive SHA-256 `2f36ffc3cd58c1a31491621889a77ad08a89963633ab4d58c8b172e3c8d4e14f`） | spec_sha256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` | cleanup: `D:/autostack/.wt/scape-004/`（1 个实现工作树 + 4 个固定依赖检出）已过 `wt-guard.ps1` 并移除，`codex/plan-004-dev` 分支已删除，`D:/autostack/plan-artifacts/plan-004/`（空暂存目录，无新增保留产物）已清理，无未解决问题保留 | next: none
+
+2026-11-27 · stage: goal | plan_id: PLAN-004 | plan_revision: r1 | round: 3 | from: merge | to: done | status: archived | outcome: pass | commit: f03d34c359bbbe2f4f69e36c513bd857ddfa838a | archive_commit: fa6100def5c20ea5fe8d6911046daa6832c7092e | next: done
+
 ## 10. 待澄清事项
 
 - T-01 已决选型：采用直连 `webview2-com 0.39.1` + `windows 0.62`（替代 `wry`），并冻结隔离测试 profile（`--webview-profile`）与本地回环测试 SPKI pin（`--webview-spki-pin`）。
