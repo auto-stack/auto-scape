@@ -30,7 +30,7 @@ widget App {
         PreviewSource(str, int),
         ClosePreview,
         ClearTabs,
-        PushTab(int, int, str, str, str, bool, bool),
+        PushTab(int, int, str, str, bool, bool),
         ClearBookmarks,
         PushBookmark(int, str, str),
         ClearCatalog,
@@ -77,110 +77,72 @@ widget App {
     }
 
     view {
-        col (style: "p-2 gap-1.5") {
-            // ── Region 1 + Region 3: Title / Menu Bar & Right Toolbar ──
-            row (style: "gap-1") {
-                text "AutoScape" { style: "font-bold" }
-                if .open_menu == "file" {
-                    button "文件" { onclick: .MenuToggle("file"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
-                } else {
-                    button "文件" { onclick: .MenuToggle("file"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+        col (style: "relative w-full h-full bg-background text-foreground") {
+            row (style: "w-full h-10 px-3 gap-1 items-center bg-muted") {
+                if !.narrow {
+                    text "AutoScape" { style: "mr-3 text-sm font-semibold text-foreground" }
                 }
-                if .open_menu == "view" {
-                    button "查看" { onclick: .MenuToggle("view"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
-                } else {
-                    button "查看" { onclick: .MenuToggle("view"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                for tab in .tabs {
+                    if tab.active {
+                        row (style: "gap-0.5 items-center rounded-lg bg-primary") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90" }
+                            button "×" { onclick: .CloseTab(tab.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground hover:bg-primary/90" }
+                        }
+                    } else {
+                        row (style: "gap-0.5 items-center rounded-lg bg-muted") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "px-2 py-1 rounded-md bg-muted text-muted-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                            button "×" { onclick: .CloseTab(tab.index), style: "px-2 py-1 rounded-md bg-muted text-muted-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                        }
+                    }
                 }
-                if .open_menu == "nav" {
-                    button "导航" { onclick: .MenuToggle("nav"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
-                } else {
-                    button "导航" { onclick: .MenuToggle("nav"), style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-                if .open_menu == "favorites" {
-                    button "收藏" { onclick: .MenuToggle("favorites"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
-                } else {
-                    button "收藏" { onclick: .MenuToggle("favorites"), style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-                button "☆" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
-                button "收藏" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
-                button "⋯" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                button "＋" { onclick: .NewTab, style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground hover:bg-muted" }
             }
 
-            if .open_menu == "file" {
-                row (style: "gap-1") {
-                    button "新建页签" { onclick: .NewTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "关闭页签" { onclick: .CloseActiveTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-            }
-            if .open_menu == "view" {
-                row (style: "gap-1") {
-                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-            }
-            if .open_menu == "nav" {
-                row (style: "gap-1") {
-                    button "后退" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "前进" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "刷新" { onclick: .Refresh, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "停止" { onclick: .Stop, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-            }
-            if .open_menu == "favorites" {
-                row (style: "gap-1") {
-                    button "添加收藏" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-            }
-            if .open_menu == "window" {
-                row (style: "gap-1") {
-                    button "新建页签" { onclick: .NewTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "关闭页签" { onclick: .CloseActiveTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "后退" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "前进" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "刷新" { onclick: .Refresh, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "停止" { onclick: .Stop, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "添加收藏" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                }
-            }
-
-            // ── Region 2: Address Bar ──
-            row (style: "gap-1") {
-                button "‹" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
-                button "›" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
+            row (style: "w-full h-12 px-3 gap-1.5 items-center bg-background") {
+                button "←" { onclick: .Back, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                button "→" { onclick: .Forward, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
                 if .pending {
-                    button "✕" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "✕" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
                 } else {
-                    button "↻" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "↻" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
                 }
                 input {
                     value: .address_text
                     placeholder: "地址"
                     oninput: .EditAddress
                     onenter: .SubmitAddress
-                    style: "w-full"
+                    style: "w-full px-3 py-1.5 rounded-lg border bg-muted text-foreground"
+                }
+                button "☆" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                if !.narrow {
+                    button "收藏" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
+                }
+                if .open_menu == "window" {
+                    button "⋮" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground" }
+                } else {
+                    button "⋮" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded-md bg-background text-foreground hover:bg-muted" }
                 }
             }
 
-            // ── Region 4: Tab Strip ──
-            row (style: "gap-1") {
-                for tab in .tabs {
-                    if tab.active {
-                        button tab.display_title { onclick: .SelectTab(tab.index), style: "px-3 py-1 rounded-t-lg bg-accent text-accent-foreground" }
-                    } else {
-                        button tab.display_title { onclick: .SelectTab(tab.index), style: "px-3 py-1 rounded-t-lg bg-muted text-foreground" }
-                    }
-                    button tab.close_label { onclick: .CloseTab(tab.index), style: "px-1 py-1 rounded bg-destructive text-destructive-foreground" }
+            if .open_menu == "window" {
+                col (style: "absolute top-[88px] right-3 w-48 p-1.5 gap-0.5 rounded-xl border bg-popover text-popover-foreground shadow-lg") {
+                    button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "后退" { onclick: .Back, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "前进" { onclick: .Forward, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "刷新" { onclick: .Refresh, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
+                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-popover text-popover-foreground hover:bg-secondary hover:text-secondary-foreground" }
                 }
-                button "＋" { onclick: .NewTab, style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
             }
 
             // ── Region 5: Favorites Bar ──
             if .show_favorites_bar && !.narrow {
-                row (style: "gap-1") {
+                row (style: "w-full px-3 py-1 gap-1 items-center bg-background") {
                     if .bookmarks.len() == 0 {
-                        text "收藏栏（空）" { style: "text-sm" }
+                        text "收藏栏（空）" { style: "text-sm text-muted-foreground" }
                     }
                     for bm in .bookmarks {
                         button bm.title { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded bg-muted text-foreground" }
@@ -271,7 +233,7 @@ widget App {
             }
 
             // ── Region 7: Bottom Status Bar ──
-            row (style: "gap-2") {
+            row (style: "px-3 py-1 gap-2 items-center") {
                 if .hover_hint != "" {
                     text f"目标: ${.hover_hint}" { style: "text-sm" }
                     text "" { style: "text-sm" }
@@ -425,13 +387,12 @@ widget App {
         .ClearTabs -> {
             .tabs = []
         }
-        .PushTab(index int, id int, title str, display_title str, close_label str, active bool, pending bool) -> {
+        .PushTab(index int, id int, title str, display_title str, active bool, pending bool) -> {
             .tabs.push(TabItem {
                 index: index,
                 id: id,
                 title: title,
                 display_title: display_title,
-                close_label: close_label,
                 active: active,
                 pending: pending
             })

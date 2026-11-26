@@ -3,7 +3,6 @@ pub type TabItem {
     id int
     title str
     display_title str
-    close_label str
     active bool
     pending bool
 }

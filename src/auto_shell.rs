@@ -68,7 +68,6 @@ struct TabSyncRow {
     id: i32,
     title: String,
     display_title: String,
-    close_label: String,
     active: bool,
     pending: bool,
 }
@@ -278,7 +277,6 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 id: tab.id as i32,
                 display_title: truncate_tab_title(&title, pending, narrow),
                 title,
-                close_label: format!("×{}", tab.id),
                 active: index == active,
                 pending,
             }
@@ -458,7 +456,6 @@ impl AutoShellRuntime {
                         AceStateValue::Int(t.id),
                         AceStateValue::Str(t.title.clone()),
                         AceStateValue::Str(t.display_title.clone()),
-                        AceStateValue::Str(t.close_label.clone()),
                         AceStateValue::Bool(t.active),
                         AceStateValue::Bool(t.pending),
                     ],
@@ -747,6 +744,14 @@ impl AutoShellRuntime {
         arg: &str,
         index: usize,
     ) -> Result<(), String> {
+        if host.open_menu() == Some(ShellMenu::Window)
+            && !matches!(
+                kind,
+                "menu_toggle" | "menu_close" | "hover_in" | "hover_out"
+            )
+        {
+            host.close_menu();
+        }
         match kind {
             "menu_toggle" => {
                 if let Some(menu) = key_to_menu(arg) {

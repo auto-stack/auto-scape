@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use ace_av::age_package::{WidgetElement, WidgetViewItem};
 use ase_m0::autoweb::sha256_hex;
 use auto_scape::auto_shell::{
     collect_frame_texts, find_frame_event, install_auto_shell, project_auto_view,
@@ -80,6 +81,20 @@ fn frame_texts(rt: &AutoShellRuntime) -> Vec<String> {
     let mut out = Vec::new();
     collect_frame_texts(frame.view(), &mut out);
     out
+}
+
+fn browser_rows(items: &[WidgetViewItem]) -> (&WidgetElement, &WidgetElement) {
+    let [WidgetViewItem::Element(root)] = items else {
+        panic!("expected one browser layout root");
+    };
+    let [WidgetViewItem::Element(tabs), WidgetViewItem::Element(toolbar), ..] =
+        root.children.as_slice()
+    else {
+        panic!("expected tab and toolbar rows at the top");
+    };
+    assert_eq!(tabs.tag, "row");
+    assert_eq!(toolbar.tag, "row");
+    (tabs, toolbar)
 }
 
 fn fire_button(
@@ -270,11 +285,33 @@ fn p001_v02_auto_shell_refusal_stop_and_close_tab() {
     );
     assert_eq!(active_session(&host), Some(counter_sid));
 
-    // Pending Clock in new tab -> close tab via `.at` ×2 -> zero leak + focus requested
+    // Pending Clock in new tab -> close its `.at` tab -> zero leak + focus requested.
     fire_button(&mut rt, &mut host, false, "＋", "NewTab");
     submit_via_at_address_bar(&mut rt, &mut host, false, "Clock").unwrap();
     assert!(host.active_tab().pending.is_some());
-    fire_button(&mut rt, &mut host, false, "×2", "CloseTab");
+    let frame = rt.frame().unwrap();
+    let (strip, _) = browser_rows(frame.view());
+    let clock_tab = strip
+        .children
+        .iter()
+        .filter_map(|item| match item {
+            WidgetViewItem::Element(el) if el.tag == "row" => Some(el),
+            _ => None,
+        })
+        .nth(1)
+        .expect("Clock tab group");
+    let close = find_frame_event(&clock_tab.children, "onclick", "CloseTab", Some("×"))
+        .expect("Clock tab close action");
+    let args: Vec<AceStateValue> = close.args.iter().map(AceStateValue::from).collect();
+    assert_eq!(args, vec![AceStateValue::Int(1)]);
+    rt.dispatch_ui_event(
+        &mut host,
+        false,
+        Some(frame.revision),
+        &close.message,
+        &args,
+    )
+    .unwrap();
     step_ok(&mut host);
     assert_eq!(host.tabs().len(), 1);
     assert_eq!(host.session_host().live_ids().len(), 1);
@@ -300,14 +337,11 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
     let normal_texts = frame_texts(&rt);
     for expected in [
         "AutoScape",
-        "文件",
-        "查看",
-        "导航",
         "收藏",
         "☆",
-        "⋯",
-        "‹",
-        "›",
+        "⋮",
+        "←",
+        "→",
         "↻",
         "＋",
         "收藏栏（空）",
@@ -319,6 +353,22 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
             "missing `{expected}` in normal .at view: {normal_texts:?}"
         );
     }
+    let frame = rt.frame().unwrap();
+    let (tabs, toolbar) = browser_rows(frame.view());
+    assert!(find_frame_event(&tabs.children, "onclick", "NewTab", Some("＋")).is_some());
+    let controls: Vec<_> = toolbar
+        .children
+        .iter()
+        .filter_map(|item| match item {
+            WidgetViewItem::Element(el) => Some(el),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        controls[3].tag, "input",
+        "three nav controls precede the address"
+    );
+    assert_eq!(controls.last().unwrap().label.as_deref(), Some("⋮"));
 
     // Hover enter/exit via `.at` mouse-area
     let f = rt.frame().unwrap();
@@ -344,9 +394,11 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
     assert_eq!(host.bookmarks().len(), 1);
     fire_button(&mut rt, &mut host, false, "收藏", "ToggleFavoritesPanel");
     assert!(host.favorites_panel_open());
-    assert!(frame_texts(&rt).iter().any(|t| t.contains("Counter — app://auto.demo.counter/")));
+    assert!(frame_texts(&rt)
+        .iter()
+        .any(|t| t.contains("Counter — app://auto.demo.counter/")));
 
-    // Narrow width: favorites bar folds, tab title truncates, `⋯` window menu keeps tools reachable
+    // Narrow width: favorites bar folds, tab title truncates and `⋮` keeps tools reachable.
     rt.sync_from_host(&host, true).unwrap();
     let narrow_texts = frame_texts(&rt);
     assert!(
@@ -357,7 +409,7 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
         narrow_texts.iter().any(|t| t == "Counte…"),
         "tab title truncates in narrow width: {narrow_texts:?}"
     );
-    fire_button(&mut rt, &mut host, true, "⋯", "MenuToggle");
+    fire_button(&mut rt, &mut host, true, "⋮", "MenuToggle");
     let menu_texts = frame_texts(&rt);
     for tool in ["新建页签", "关闭页签", "收藏栏", "添加收藏", "收藏面板"] {
         assert!(
@@ -365,6 +417,12 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
             "narrow window menu missing `{tool}`: {menu_texts:?}"
         );
     }
+    fire_button(&mut rt, &mut host, true, "收藏栏", "ToggleFavoritesBar");
+    assert!(!host.favorites_bar_visible());
+    assert!(
+        host.open_menu().is_none(),
+        "selecting a menu item closes the menu"
+    );
 
     // `bind` shortcuts & Ctrl+L focus via AutoscapeAutoWindow
     install_auto_shell(rt);

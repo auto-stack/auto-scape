@@ -36,6 +36,7 @@ use auto_ui_runtime::ui::desktop_protocol::{
     message::FrameMode,
     rqhost::vm_window_size,
 };
+use auto_ui_runtime::ui::{style::theme, system_theme};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -43,7 +44,6 @@ use std::time::{Duration, Instant};
 fn main() {
     auto_lang_core::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
     auto_ui_runtime::install_ui_host_capabilities();
-
     let mut evidence_path: Option<PathBuf> = None;
     let mut config_home: Option<PathBuf> = None;
     let mut fixture_root: Option<PathBuf> = None;
@@ -151,6 +151,13 @@ fn main() {
         std::process::exit(2);
     }
 
+    let dark = match std::env::var("AUTO_UI_THEME").as_deref() {
+        Ok("dark") => true,
+        Ok("light") => false,
+        _ => system_theme::system_prefers_dark().unwrap_or_else(theme::dark_mode),
+    };
+    theme::set_dark_mode(dark);
+
     let config_root = config_home
         .or_else(autoscape_config_root)
         .unwrap_or_else(|| {
@@ -183,8 +190,7 @@ fn main() {
         host.install_script(parse_script(spec));
     }
     if shell_kind == ShellKind::Auto {
-        let narrow =
-            auto_ui_runtime::ui::style::theme::window_width() < auto_scape::browser_shell::NARROW_WINDOW_PX;
+        let narrow = theme::window_width() < auto_scape::browser_shell::NARROW_WINDOW_PX;
         let runtime = AutoShellRuntime::from_host(&host, narrow).unwrap_or_else(|error| {
             eprintln!("auto-scape: failed to initialize .at shell: {error}");
             std::process::exit(3);

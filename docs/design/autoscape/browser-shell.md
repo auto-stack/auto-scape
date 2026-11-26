@@ -1,5 +1,7 @@
 # AutoScape 浏览器外壳
 
+> [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 调整了产品顶部布局。页签在第一行，第二行从左到右为导航图标、地址框和工具栏，右端三点按钮展开纵向菜单。实际布局与主题合同见 [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)。下方保留 1118 的设计和验证背景。
+
 > 2026-11-26 · 产品设计归 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。窗口创建与合成继续使用现有宿主。
 
 > 2026-11-20 · 设计草案。基于 [Design 31 §8](../31-autoscape-autoweb.md) 和 ASE 已交付的原生会话。网络地址和服务见 [AutoWeb 访问协议](autoweb-service-protocol.md)。
