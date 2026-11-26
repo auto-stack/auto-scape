@@ -1076,6 +1076,8 @@ dependencies = [
 name = "auto-scape"
 version = "0.1.0"
 dependencies = [
+ "ace-av",
+ "ace-core",
  "ase-m0",
  "auto-lang-core",
  "auto-ui-runtime",

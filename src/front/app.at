@@ -1,6 +1,499 @@
-// The AutoOS app registry uses this source entry to locate the native app root.
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem
+
 widget App {
+    msg {
+        MenuToggle(str),
+        MenuClose,
+        NewTab,
+        SelectTab(int),
+        CloseTab(int),
+        CloseActiveTab,
+        ToggleFavoritesBar,
+        ToggleFavoritesPanel,
+        Back,
+        Forward,
+        Refresh,
+        Stop,
+        RefreshOrStop,
+        RetryFailed,
+        FocusAddress,
+        EditAddress(str),
+        SubmitAddress,
+        OpenAddress(str),
+        HoverIn(str),
+        HoverOut,
+        FavoriteAdd,
+        FavoriteOpen(int),
+        FavoriteDelete(int),
+        FilterCatalog(str),
+        PreviewTutorial(str),
+        PreviewSource(str, int),
+        ClosePreview,
+        ClearTabs,
+        PushTab(int, int, str, str, str, bool, bool),
+        ClearBookmarks,
+        PushBookmark(int, str, str),
+        ClearCatalog,
+        PushCatalog(str, str, str, str, str, bool),
+        ClearSources,
+        PushSource(str, int, str),
+        SyncNav(int, str, bool, str, str, bool),
+        SyncChrome(bool, bool, bool, str, str, str),
+        SyncViewport(bool, bool, str, str)
+    }
+
+    bind {
+        "Ctrl+T" -> .NewTab
+        "Ctrl+W" -> .CloseActiveTab
+        "Ctrl+D" -> .FavoriteAdd
+        "Ctrl+L" -> .FocusAddress
+    }
+
+    model {
+        var narrow bool = false
+        var show_favorites_bar bool = true
+        var favorites_panel_open bool = false
+        var open_menu str = ""
+        var active_tab int = 0
+        var address_text str = "app://auto.gallery/"
+        var address_dirty bool = false
+        var pending bool = false
+        var failure_text str = ""
+        var status_line str = "本地目录 app://auto.gallery/"
+        var hover_hint str = ""
+        var show_outlet bool = false
+        var show_gallery bool = true
+        var catalog_filter str = ""
+        var preview_error str = ""
+        var tabs List<TabItem> = []
+        var bookmarks List<BookmarkItem> = []
+        var catalog List<CatalogItem> = []
+        var catalog_sources List<SourceDocItem> = []
+        var cmd_seq int = 0
+        var cmd_kind str = ""
+        var cmd_arg str = ""
+        var cmd_index int = 0
+        var focus_seq int = 0
+    }
+
     view {
-        text("AutoScape · launch from the AutoOS application menu")
+        col (style: "p-2 gap-1.5") {
+            // ── Region 1 + Region 3: Title / Menu Bar & Right Toolbar ──
+            row (style: "gap-1") {
+                text "AutoScape" { style: "font-bold" }
+                if .open_menu == "file" {
+                    button "文件" { onclick: .MenuToggle("file"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
+                } else {
+                    button "文件" { onclick: .MenuToggle("file"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+                if .open_menu == "view" {
+                    button "查看" { onclick: .MenuToggle("view"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
+                } else {
+                    button "查看" { onclick: .MenuToggle("view"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+                if .open_menu == "nav" {
+                    button "导航" { onclick: .MenuToggle("nav"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
+                } else {
+                    button "导航" { onclick: .MenuToggle("nav"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+                if .open_menu == "favorites" {
+                    button "收藏" { onclick: .MenuToggle("favorites"), style: "px-2 py-1 rounded bg-accent text-accent-foreground" }
+                } else {
+                    button "收藏" { onclick: .MenuToggle("favorites"), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+                button "☆" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                button "收藏" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                button "⋯" { onclick: .MenuToggle("window"), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+            }
+
+            if .open_menu == "file" {
+                row (style: "gap-1") {
+                    button "新建页签" { onclick: .NewTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "关闭页签" { onclick: .CloseActiveTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+            }
+            if .open_menu == "view" {
+                row (style: "gap-1") {
+                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+            }
+            if .open_menu == "nav" {
+                row (style: "gap-1") {
+                    button "后退" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "前进" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "刷新" { onclick: .Refresh, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "停止" { onclick: .Stop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+            }
+            if .open_menu == "favorites" {
+                row (style: "gap-1") {
+                    button "添加收藏" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+            }
+            if .open_menu == "window" {
+                row (style: "gap-1") {
+                    button "新建页签" { onclick: .NewTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "关闭页签" { onclick: .CloseActiveTab, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "后退" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "前进" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "刷新" { onclick: .Refresh, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "停止" { onclick: .Stop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "收藏栏" { onclick: .ToggleFavoritesBar, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "添加收藏" { onclick: .FavoriteAdd, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                    button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+            }
+
+            // ── Region 2: Address Bar ──
+            row (style: "gap-1") {
+                button "‹" { onclick: .Back, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                button "›" { onclick: .Forward, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                if .pending {
+                    button "✕" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                } else {
+                    button "↻" { onclick: .RefreshOrStop, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                }
+                input {
+                    value: .address_text
+                    placeholder: "地址"
+                    oninput: .EditAddress
+                    onenter: .SubmitAddress
+                    style: "w-full"
+                }
+            }
+
+            // ── Region 4: Tab Strip ──
+            row (style: "gap-1") {
+                for tab in .tabs {
+                    if tab.active {
+                        button tab.display_title { onclick: .SelectTab(tab.index), style: "px-3 py-1 rounded-t-lg bg-accent text-accent-foreground" }
+                    } else {
+                        button tab.display_title { onclick: .SelectTab(tab.index), style: "px-3 py-1 rounded-t-lg bg-muted text-foreground" }
+                    }
+                    button tab.close_label { onclick: .CloseTab(tab.index), style: "px-1 py-1 rounded bg-destructive text-destructive-foreground" }
+                }
+                button "＋" { onclick: .NewTab, style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
+            }
+
+            // ── Region 5: Favorites Bar ──
+            if .show_favorites_bar && !.narrow {
+                row (style: "gap-1") {
+                    if .bookmarks.len() == 0 {
+                        text "收藏栏（空）" { style: "text-sm" }
+                    }
+                    for bm in .bookmarks {
+                        button bm.title { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded bg-muted text-foreground" }
+                        button "×" { onclick: .FavoriteDelete(bm.index), style: "px-1 py-1 rounded bg-destructive text-destructive-foreground" }
+                    }
+                }
+            }
+
+            // ── Region 6: Main Content Area + Collapsible Favorites Panel ──
+            row (style: "gap-1.5") {
+                col (style: "gap-1.5") {
+                    if .failure_text != "" {
+                        row (style: "gap-1.5") {
+                            text f"导航失败: ${.failure_text}" { style: "text-destructive" }
+                            button "重试" { onclick: .RetryFailed, style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
+                        }
+                    }
+                    if .pending {
+                        text "加载中…" { style: "text-sm" }
+                    }
+                    if .preview_error != "" {
+                        row (style: "gap-1.5") {
+                            text f"预览不可用: ${.preview_error}" { style: "text-destructive" }
+                            button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded bg-muted text-foreground" }
+                        }
+                    }
+                    if .show_outlet {
+                        outlet
+                    } else if .show_gallery {
+                        col (style: "p-3 gap-2") {
+                            text "Gallery" { style: "text-lg font-bold" }
+                            text "本地应用目录（筛选不装载；预览只读所选资料；打开才准备应用）" { style: "text-sm" }
+                            input {
+                                value: .catalog_filter
+                                placeholder: "筛选目录"
+                                oninput: .FilterCatalog
+                                style: "w-full"
+                            }
+                            row (style: "gap-2") {
+                                for card in .catalog {
+                                    mouse-area (
+                                        onmouseenter: .HoverIn(card.canonical),
+                                        onmouseleave: .HoverOut,
+                                        onclick: .OpenAddress(card.canonical),
+                                        style: "p-3 rounded-lg border bg-card"
+                                    ) {
+                                        col (style: "gap-0.5") {
+                                            text card.title { style: "font-bold" }
+                                            text card.meta { style: "text-sm" }
+                                            text card.canonical { style: "text-sm" }
+                                            text card.summary { style: "text-xs" }
+                                            row (style: "gap-1") {
+                                                button "打开" { onclick: .OpenAddress(card.canonical), style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
+                                                if card.has_tutorial {
+                                                    button "教程" { onclick: .PreviewTutorial(card.identity), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                                                }
+                                                for doc in .catalog_sources {
+                                                    if doc.identity == card.identity {
+                                                        button doc.button_label { onclick: .PreviewSource(doc.identity, doc.index), style: "px-2 py-1 rounded bg-secondary text-secondary-foreground" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        text "新页签" {}
+                    }
+                }
+
+                if .favorites_panel_open {
+                    col (style: "p-2 gap-1") {
+                        text "收藏" { style: "font-bold" }
+                        if .bookmarks.len() == 0 {
+                            text "（空）" { style: "text-sm" }
+                        }
+                        for bm in .bookmarks {
+                            text f"${bm.title} — ${bm.address}" { style: "text-sm" }
+                            row (style: "gap-1") {
+                                button "打开" { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded bg-primary text-primary-foreground" }
+                                button "删除" { onclick: .FavoriteDelete(bm.index), style: "px-2 py-1 rounded bg-destructive text-destructive-foreground" }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── Region 7: Bottom Status Bar ──
+            row (style: "gap-2") {
+                if .hover_hint != "" {
+                    text f"目标: ${.hover_hint}" { style: "text-sm" }
+                    text "" { style: "text-sm" }
+                } else {
+                    text .status_line { style: "text-sm" }
+                    text "就绪" { style: "text-sm" }
+                }
+            }
+        }
+    }
+
+    on {
+        .MenuToggle(menu str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "menu_toggle"
+            .cmd_arg = menu
+        }
+        .MenuClose -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "menu_close"
+        }
+        .NewTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "new_tab"
+            .address_dirty = false
+        }
+        .SelectTab(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab"
+            .cmd_index = index
+            .address_dirty = false
+        }
+        .CloseTab(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_tab"
+            .cmd_index = index
+            .address_dirty = false
+            .focus_seq = .focus_seq + 1
+            ui.focus("#address-input")
+        }
+        .CloseActiveTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_active_tab"
+            .address_dirty = false
+            .focus_seq = .focus_seq + 1
+            ui.focus("#address-input")
+        }
+        .ToggleFavoritesBar -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_bar"
+        }
+        .ToggleFavoritesPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_panel"
+        }
+        .Back -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "back"
+            .address_dirty = false
+        }
+        .Forward -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "forward"
+            .address_dirty = false
+        }
+        .Refresh -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "refresh"
+        }
+        .Stop -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "stop"
+        }
+        .RefreshOrStop -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "refresh_or_stop"
+        }
+        .RetryFailed -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "retry_failed"
+        }
+        .FocusAddress -> {
+            .focus_seq = .focus_seq + 1
+            ui.focus("#address-input")
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "focus_address"
+        }
+        .EditAddress(text str) -> {
+            .address_text = text
+            .address_dirty = true
+        }
+        .SubmitAddress -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "submit_address"
+            .cmd_arg = .address_text
+            .address_dirty = false
+        }
+        .OpenAddress(address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_address"
+            .cmd_arg = address
+            .address_dirty = false
+        }
+        .HoverIn(address str) -> {
+            .hover_hint = address
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "hover_in"
+            .cmd_arg = address
+        }
+        .HoverOut -> {
+            .hover_hint = ""
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "hover_out"
+        }
+        .FavoriteAdd -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "fav_add"
+        }
+        .FavoriteOpen(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "fav_open"
+            .cmd_index = index
+            .address_dirty = false
+        }
+        .FavoriteDelete(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "fav_del"
+            .cmd_index = index
+        }
+        .FilterCatalog(text str) -> {
+            .catalog_filter = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "catalog_filter"
+            .cmd_arg = text
+        }
+        .PreviewTutorial(identity str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "preview_tutorial"
+            .cmd_arg = identity
+        }
+        .PreviewSource(identity str, index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "preview_source"
+            .cmd_arg = identity
+            .cmd_index = index
+        }
+        .ClosePreview -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_preview"
+        }
+        .ClearTabs -> {
+            .tabs = []
+        }
+        .PushTab(index int, id int, title str, display_title str, close_label str, active bool, pending bool) -> {
+            .tabs.push(TabItem {
+                index: index,
+                id: id,
+                title: title,
+                display_title: display_title,
+                close_label: close_label,
+                active: active,
+                pending: pending
+            })
+        }
+        .ClearBookmarks -> {
+            .bookmarks = []
+        }
+        .PushBookmark(index int, title str, address str) -> {
+            .bookmarks.push(BookmarkItem {
+                index: index,
+                title: title,
+                address: address
+            })
+        }
+        .ClearCatalog -> {
+            .catalog = []
+        }
+        .PushCatalog(identity str, title str, meta str, canonical str, summary str, has_tutorial bool) -> {
+            .catalog.push(CatalogItem {
+                identity: identity,
+                title: title,
+                meta: meta,
+                canonical: canonical,
+                summary: summary,
+                has_tutorial: has_tutorial
+            })
+        }
+        .ClearSources -> {
+            .catalog_sources = []
+        }
+        .PushSource(identity str, index int, button_label str) -> {
+            .catalog_sources.push(SourceDocItem {
+                identity: identity,
+                index: index,
+                button_label: button_label
+            })
+        }
+        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool) -> {
+            .active_tab = active
+            .pending = pending
+            .failure_text = failure_text
+            .status_line = status_line
+            if force_address || !.address_dirty {
+                .address_text = committed_addr
+                .address_dirty = false
+            }
+        }
+        .SyncChrome(narrow bool, show_bar bool, panel_open bool, open_menu str, hover_hint str, preview_error str) -> {
+            .narrow = narrow
+            .show_favorites_bar = show_bar
+            .favorites_panel_open = panel_open
+            .open_menu = open_menu
+            .hover_hint = hover_hint
+            .preview_error = preview_error
+        }
+        .SyncViewport(show_outlet bool, show_gallery bool, catalog_filter str, address_fallback str) -> {
+            .show_outlet = show_outlet
+            .show_gallery = show_gallery
+            .catalog_filter = catalog_filter
+            if !.address_dirty && .address_text == "" {
+                .address_text = address_fallback
+            }
+        }
     }
 }

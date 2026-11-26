@@ -24,6 +24,9 @@
 //!   --exit-on-script：脚本收口后经窗口主线程执行 close_all（真实资源终态），
 //!   写终态证据再退出（真窗档用；不依赖外部关窗）。
 
+use auto_scape::auto_shell::{
+    auto_shell_evidence, install_auto_shell, AutoShellRuntime, AutoscapeAutoWindow, ShellKind,
+};
 use auto_scape::browser_shell::{
     autoscape_config_root, install_shell_host, resolve_fixture_root, with_shell_host,
     AutoscapeHost, AutoscapeWindow, ShellAction, AUTOSCAPE_FRAMES,
@@ -55,6 +58,7 @@ fn main() {
     let mut exit_on_script = false;
     let mut desktop = false;
     let mut desktop_endpoint = None;
+    let mut shell_kind = ShellKind::Auto;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, attached) = a
@@ -107,6 +111,17 @@ fn main() {
             }
             "--desktop-endpoint" => {
                 desktop_endpoint = attached.map(str::to_owned).or_else(|| args.next());
+            }
+            "--shell" => {
+                match attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .as_deref()
+                {
+                    Some("auto") => shell_kind = ShellKind::Auto,
+                    Some("rust") => shell_kind = ShellKind::Rust,
+                    _ => invalid_launch("--shell expects auto or rust"),
+                }
             }
             // The AutoOS launcher sends both its current and compatibility flags.
             "--autodesk-incubate" => {}
@@ -167,6 +182,15 @@ fn main() {
     if let Some(spec) = &script_spec {
         host.install_script(parse_script(spec));
     }
+    if shell_kind == ShellKind::Auto {
+        let narrow =
+            auto_ui_runtime::ui::style::theme::window_width() < auto_scape::browser_shell::NARROW_WINDOW_PX;
+        let runtime = AutoShellRuntime::from_host(&host, narrow).unwrap_or_else(|error| {
+            eprintln!("auto-scape: failed to initialize .at shell: {error}");
+            std::process::exit(3);
+        });
+        install_auto_shell(runtime);
+    }
     install_shell_host(host);
 
     if exit_on_script {
@@ -188,6 +212,7 @@ fn main() {
             };
             let before = with_shell_host(|h| h.evidence())
                 .unwrap_or_else(|| serde_json::json!({"error": "autoscape host gone"}));
+            let auto_shell_ev = (shell_kind == ShellKind::Auto).then(auto_shell_evidence);
             // The event loop owns shutdown and the observer only requests it.
             with_shell_host(|host| host.request_shutdown());
             let cleanup_deadline = Instant::now() + Duration::from_secs(15);
@@ -200,6 +225,13 @@ fn main() {
                 with_shell_host(|host| (host.evidence(), host.shutdown_result().cloned()))
                     .unwrap_or_else(|| (serde_json::json!({}), None));
             json["before_window_close"] = before;
+            json["shell_kind"] = serde_json::json!(match shell_kind {
+                ShellKind::Auto => "auto",
+                ShellKind::Rust => "rust",
+            });
+            if let Some(ev) = auto_shell_ev {
+                json["auto_shell"] = ev;
+            }
             json["script_completed"] = serde_json::json!(script_completed);
             json["shutdown"] = serde_json::json!({
                 "done": cleanup.is_some(),
@@ -217,27 +249,53 @@ fn main() {
         });
     }
 
-    let window_result = if let Some(endpoint) = desktop_endpoint {
-        let (width, height) = vm_window_size();
-        run_native_client(
-            AutoscapeWindow::default(),
-            ClientOpts {
-                app_name: "auto-scape".into(),
-                title: "AutoScape".into(),
-                width,
-                height,
-                frame_mode: FrameMode::Commands,
-                auto_downgraded: false,
-                remote: true,
-            },
-            ClientTarget::Desktop {
-                endpoint,
-                app_name: "auto-scape".into(),
-            },
-        )
-    } else {
-        auto_ui_runtime::ui::iced::run_app_with_title::<AutoscapeWindow>(Some("AutoScape"))
-            .map_err(|error| format!("{error:?}"))
+    let window_result = match (shell_kind, desktop_endpoint) {
+        (ShellKind::Auto, Some(endpoint)) => {
+            let (width, height) = vm_window_size();
+            run_native_client(
+                AutoscapeAutoWindow::default(),
+                ClientOpts {
+                    app_name: "auto-scape".into(),
+                    title: "AutoScape".into(),
+                    width,
+                    height,
+                    frame_mode: FrameMode::Commands,
+                    auto_downgraded: false,
+                    remote: true,
+                },
+                ClientTarget::Desktop {
+                    endpoint,
+                    app_name: "auto-scape".into(),
+                },
+            )
+        }
+        (ShellKind::Auto, None) => {
+            auto_ui_runtime::ui::iced::run_app_with_title::<AutoscapeAutoWindow>(Some("AutoScape"))
+                .map_err(|error| format!("{error:?}"))
+        }
+        (ShellKind::Rust, Some(endpoint)) => {
+            let (width, height) = vm_window_size();
+            run_native_client(
+                AutoscapeWindow::default(),
+                ClientOpts {
+                    app_name: "auto-scape".into(),
+                    title: "AutoScape".into(),
+                    width,
+                    height,
+                    frame_mode: FrameMode::Commands,
+                    auto_downgraded: false,
+                    remote: true,
+                },
+                ClientTarget::Desktop {
+                    endpoint,
+                    app_name: "auto-scape".into(),
+                },
+            )
+        }
+        (ShellKind::Rust, None) => {
+            auto_ui_runtime::ui::iced::run_app_with_title::<AutoscapeWindow>(Some("AutoScape"))
+                .map_err(|error| format!("{error:?}"))
+        }
     };
 
     let outcome = with_shell_host(|h| {
@@ -247,6 +305,13 @@ fn main() {
     });
     let (before, mut json, cleanup) = outcome.expect("AutoScape host available at window shutdown");
     json["before_window_close"] = before;
+    json["shell_kind"] = serde_json::json!(match shell_kind {
+        ShellKind::Auto => "auto",
+        ShellKind::Rust => "rust",
+    });
+    if shell_kind == ShellKind::Auto {
+        json["auto_shell"] = auto_shell_evidence();
+    }
     json["frames_rendered"] = serde_json::json!(AUTOSCAPE_FRAMES.load(Ordering::Relaxed));
     json["cleanup_error"] = serde_json::json!(cleanup.as_ref().err());
     if let Some(path) = evidence_path {

@@ -1,0 +1,30 @@
+pub type TabItem {
+    index int
+    id int
+    title str
+    display_title str
+    close_label str
+    active bool
+    pending bool
+}
+
+pub type BookmarkItem {
+    index int
+    title str
+    address str
+}
+
+pub type CatalogItem {
+    identity str
+    title str
+    meta str
+    canonical str
+    summary str
+    has_tutorial bool
+}
+
+pub type SourceDocItem {
+    identity str
+    index int
+    button_label str
+}

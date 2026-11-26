@@ -1,0 +1,1319 @@
+//! AutoScape `.at` 七区浏览器外壳运行时桥接。
+//!
+//! 职责边界（PLAN-001）：
+//! - `src/front/app.at` + `src/front/types.at` 经 ACE `PackageStateEngine`
+//!   编译并在 AV 中运行，持有七区视图树、地址输入草稿、菜单/工具栏/页签/收藏/
+//!   目录界面投影及快捷键绑定。
+//! - [`crate::browser_shell::AutoscapeHost`] 作为单一权威状态源，负责地址解析、
+//!   导航代次/提交、每页历史、收藏持久化、应用会话与释放。
+//! - 本模块只做：`.at` 编译/挂载、宿主状态投影同步、ACE/AV 事件派发后按
+//!   `cmd_seq` 执行宿主操作、以及将 `PackageFrame::view()` 投影为原生 `View`
+//!   并把真实内容视口接入 `<outlet>`。
+
+use crate::browser_shell::{
+    address_input_id, with_shell_host, AutoscapeHost, ShellAction, ShellAppKind, ShellMenu,
+    AUTOSCAPE_FRAMES, NARROW_WINDOW_PX,
+};
+use ace_av::age_component::LegacyWidgetAlias;
+use ace_av::age_package::{WidgetElement, WidgetEvent, WidgetViewItem};
+use ace_core::source::age_package::compile_age_package_widget_runtime;
+use ace_core::source::packages::{PackageModuleInput, PACKAGES_CAPABILITY};
+use auto_ui_runtime::ui::ace_node_desktop::{
+    current_session, selected_package_view, NodeDesktopMsg,
+};
+use auto_ui_runtime::ui::ace_package_bridge::{PackageFrame, PackageStateEngine};
+use auto_ui_runtime::ui::ace_state_bridge::{AceStateValue, DispatchOutcome};
+use auto_ui_runtime::ui::ase_gallery::PreviewKind;
+use auto_ui_runtime::ui::component::FocusRequest;
+use auto_ui_runtime::ui::style::Style;
+use auto_ui_runtime::ui::{Component, View};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock, RwLock};
+
+pub const AUTO_SHELL_SOURCE_PATH: &str = "src/front/app.at";
+pub const AUTO_SHELL_TYPES_PATH: &str = "src/front/types.at";
+const SHELL_INSTANCE_ID: &str = "autoscape-shell";
+
+const FRONT_TYPES_AT: &str = include_str!("front/types.at");
+const FRONT_APP_AT: &str = include_str!("front/app.at");
+
+/// 浏览器启动可选外壳形态（PLAN-001 默认 `Auto`；`Rust` 保留基线对照）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellKind {
+    Auto,
+    Rust,
+}
+
+#[derive(Clone, Debug)]
+pub enum ShellAutoMsg {
+    AutoEvent {
+        revision: u64,
+        message: String,
+        args: Vec<AceStateValue>,
+    },
+    AutoInput {
+        revision: u64,
+        message: String,
+        text: String,
+    },
+    FrameClick(usize),
+    Package(NodeDesktopMsg),
+    ShellTick,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabSyncRow {
+    index: i32,
+    id: i32,
+    title: String,
+    display_title: String,
+    close_label: String,
+    active: bool,
+    pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BookmarkSyncRow {
+    index: i32,
+    title: String,
+    address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogSyncRow {
+    identity: String,
+    title: String,
+    meta: String,
+    canonical: String,
+    summary: String,
+    has_tutorial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SourceSyncRow {
+    identity: String,
+    index: i32,
+    button_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavSyncRow {
+    active_tab: i32,
+    committed_addr: String,
+    pending: bool,
+    failure_text: String,
+    status_line: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChromeSyncRow {
+    narrow: bool,
+    show_bar: bool,
+    panel_open: bool,
+    open_menu: String,
+    hover_hint: String,
+    preview_error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ViewportSyncRow {
+    show_outlet: bool,
+    show_gallery: bool,
+    catalog_filter: String,
+    address_fallback: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncSnapshot {
+    tabs: Vec<TabSyncRow>,
+    bookmarks: Vec<BookmarkSyncRow>,
+    catalog: Vec<CatalogSyncRow>,
+    sources: Vec<SourceSyncRow>,
+    nav: NavSyncRow,
+    chrome: ChromeSyncRow,
+    viewport: ViewportSyncRow,
+}
+
+pub struct AutoShellRuntime {
+    engine: PackageStateEngine,
+    shortcuts: BTreeMap<String, String>,
+    source_sha256: String,
+    types_sha256: String,
+    last_sync: Option<SyncSnapshot>,
+    last_cmd_seq: i32,
+    last_focus_seq: i32,
+    pending_focus: bool,
+    ace_dispatches: u64,
+    host_commands: u64,
+}
+
+impl std::fmt::Debug for AutoShellRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoShellRuntime")
+            .field("source_sha256", &self.source_sha256)
+            .field("ace_dispatches", &self.ace_dispatches)
+            .field("host_commands", &self.host_commands)
+            .field("revision", &self.revision())
+            .finish()
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let digest: [u8; 32] = Sha256::new().chain_update(text.as_bytes()).finalize().into();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn package_units() -> Vec<PackageModuleInput> {
+    vec![
+        PackageModuleInput {
+            package: "app".into(),
+            version: "0.1.0".into(),
+            id: "types".into(),
+            source: FRONT_TYPES_AT.into(),
+            provider: None,
+        },
+        PackageModuleInput {
+            package: "app".into(),
+            version: "0.1.0".into(),
+            id: "main".into(),
+            source: FRONT_APP_AT.into(),
+            provider: None,
+        },
+    ]
+}
+
+fn extract_shortcuts(units: &[PackageModuleInput]) -> Result<BTreeMap<String, String>, String> {
+    let compiled = compile_age_package_widget_runtime(
+        units,
+        "app::main",
+        LegacyWidgetAlias::Accept,
+        &[PACKAGES_CAPABILITY.into()],
+    )
+    .map_err(|diags| {
+        diags
+            .iter()
+            .map(|d| format!("{}: {}", d.code, d.message))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })?;
+    let entry = compiled
+        .description
+        .components
+        .iter()
+        .find(|c| c.module == "app::main")
+        .ok_or_else(|| "app::main component missing from package compilation".to_string())?;
+    let mut map = BTreeMap::new();
+    for row in &entry.members {
+        if row.role != "bind" {
+            continue;
+        }
+        let Ok(key) = serde_json::from_str::<String>(&row.name) else {
+            continue;
+        };
+        let Some(message) = row.text.as_ref() else {
+            continue;
+        };
+        if !key.is_empty()
+            && !key.contains(':')
+            && entry
+                .messages
+                .iter()
+                .any(|m| m.name == *message && m.payload.is_empty())
+            && entry.handler_msgs.iter().any(|h| h == message)
+        {
+            map.insert(key, message.clone());
+        }
+    }
+    Ok(map)
+}
+
+fn menu_to_key(menu: Option<ShellMenu>) -> String {
+    match menu {
+        Some(ShellMenu::File) => "file".into(),
+        Some(ShellMenu::View) => "view".into(),
+        Some(ShellMenu::Nav) => "nav".into(),
+        Some(ShellMenu::Favorites) => "favorites".into(),
+        Some(ShellMenu::Window) => "window".into(),
+        None => String::new(),
+    }
+}
+
+fn key_to_menu(key: &str) -> Option<ShellMenu> {
+    match key {
+        "file" => Some(ShellMenu::File),
+        "view" => Some(ShellMenu::View),
+        "nav" => Some(ShellMenu::Nav),
+        "favorites" => Some(ShellMenu::Favorites),
+        "window" => Some(ShellMenu::Window),
+        _ => None,
+    }
+}
+
+fn truncate_tab_title(title: &str, pending: bool, narrow: bool) -> String {
+    let base = if narrow && title.chars().count() > 6 {
+        let prefix: String = title.chars().take(6).collect();
+        format!("{prefix}…")
+    } else {
+        title.to_string()
+    };
+    if pending {
+        format!("{base}…")
+    } else {
+        base
+    }
+}
+
+fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
+    let active = host.active_index();
+    let tabs = host
+        .tabs()
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            let pending = tab.pending.is_some();
+            let title = tab.title().to_string();
+            TabSyncRow {
+                index: index as i32,
+                id: tab.id as i32,
+                display_title: truncate_tab_title(&title, pending, narrow),
+                title,
+                close_label: format!("×{}", tab.id),
+                active: index == active,
+                pending,
+            }
+        })
+        .collect();
+
+    let bookmarks = host
+        .bookmarks()
+        .iter()
+        .enumerate()
+        .map(|(index, bm)| BookmarkSyncRow {
+            index: index as i32,
+            title: bm.title.clone(),
+            address: bm.address.clone(),
+        })
+        .collect();
+
+    let filter = host.catalog_filter().to_string();
+    let mut catalog = Vec::new();
+    let mut sources = Vec::new();
+    for entry in host.filtered_catalog() {
+        catalog.push(CatalogSyncRow {
+            identity: entry.identity.clone(),
+            title: entry.title.clone(),
+            meta: format!("{} · v{}", entry.category, entry.version),
+            canonical: entry.canonical(),
+            summary: entry.summary.clone(),
+            has_tutorial: entry.tutorial.is_some(),
+        });
+        for (index, doc) in entry.sources.iter().enumerate() {
+            sources.push(SourceSyncRow {
+                identity: entry.identity.clone(),
+                index: index as i32,
+                button_label: format!("源码·{}", doc.label),
+            });
+        }
+    }
+
+    let tab = host.active_tab();
+    let committed_addr = tab.committed_address().unwrap_or_default().to_string();
+    let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
+        matches!(p.target.kind, ShellAppKind::Node { .. })
+    });
+    let has_web = tab.committed.as_ref().is_some_and(|p| p.web.is_some());
+    let has_preview = tab.preview.is_some();
+    let show_outlet = has_web || has_preview || committed_is_guest;
+    let show_gallery = !show_outlet && tab.committed.is_some();
+
+    let nav = NavSyncRow {
+        active_tab: active as i32,
+        committed_addr: committed_addr.clone(),
+        pending: tab.pending.is_some(),
+        failure_text: tab
+            .failure
+            .as_ref()
+            .map(|f| f.message.clone())
+            .unwrap_or_default(),
+        status_line: host.status_line(),
+    };
+
+    let chrome = ChromeSyncRow {
+        narrow,
+        show_bar: host.favorites_bar_visible(),
+        panel_open: host.favorites_panel_open(),
+        open_menu: menu_to_key(host.open_menu()),
+        hover_hint: host.hover_hint().unwrap_or_default().to_string(),
+        preview_error: tab.preview_error.clone().unwrap_or_default(),
+    };
+
+    let viewport = ViewportSyncRow {
+        show_outlet,
+        show_gallery,
+        catalog_filter: filter,
+        address_fallback: committed_addr,
+    };
+
+    SyncSnapshot {
+        tabs,
+        bookmarks,
+        catalog,
+        sources,
+        nav,
+        chrome,
+        viewport,
+    }
+}
+
+fn state_int(states: &[(String, AceStateValue)], name: &str) -> Option<i32> {
+    states.iter().find_map(|(k, v)| match (k == name, v) {
+        (true, AceStateValue::Int(i)) => Some(*i),
+        _ => None,
+    })
+}
+
+fn state_str(states: &[(String, AceStateValue)], name: &str) -> String {
+    states
+        .iter()
+        .find_map(|(k, v)| match (k == name, v) {
+            (true, AceStateValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+impl AutoShellRuntime {
+    pub fn new() -> Result<Self, String> {
+        let units = package_units();
+        let shortcuts = extract_shortcuts(&units)?;
+        let mut engine = PackageStateEngine::new(units, "app::main", LegacyWidgetAlias::Accept)?;
+        engine.mount(SHELL_INSTANCE_ID, Vec::new())?;
+        Ok(Self {
+            engine,
+            shortcuts,
+            source_sha256: sha256_hex(FRONT_APP_AT),
+            types_sha256: sha256_hex(FRONT_TYPES_AT),
+            last_sync: None,
+            last_cmd_seq: 0,
+            last_focus_seq: 0,
+            pending_focus: false,
+            ace_dispatches: 0,
+            host_commands: 0,
+        })
+    }
+
+    pub fn from_host(host: &AutoscapeHost, narrow: bool) -> Result<Self, String> {
+        let mut rt = Self::new()?;
+        rt.sync_from_host(host, narrow)?;
+        Ok(rt)
+    }
+
+    pub fn shortcuts(&self) -> &BTreeMap<String, String> {
+        &self.shortcuts
+    }
+
+    pub fn source_sha256(&self) -> &str {
+        &self.source_sha256
+    }
+
+    pub fn frame(&self) -> Option<Arc<PackageFrame>> {
+        self.engine.package_frame(SHELL_INSTANCE_ID)
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.frame().map_or(0, |f| f.revision)
+    }
+
+    pub fn ace_dispatches(&self) -> u64 {
+        self.ace_dispatches
+    }
+
+    pub fn host_commands(&self) -> u64 {
+        self.host_commands
+    }
+
+    pub fn states(&self) -> Vec<(String, AceStateValue)> {
+        self.engine.read_all(SHELL_INSTANCE_ID).unwrap_or_default()
+    }
+
+    pub fn take_focus_pending(&mut self) -> bool {
+        let pending = self.pending_focus;
+        self.pending_focus = false;
+        pending
+    }
+
+    pub fn sync_from_host(&mut self, host: &AutoscapeHost, narrow: bool) -> Result<(), String> {
+        let snap = snapshot_from_host(host, narrow);
+        let prev = self.last_sync.as_ref();
+
+        if prev.is_none_or(|p| p.tabs != snap.tabs) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearTabs")?;
+            for t in &snap.tabs {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushTab",
+                    &[
+                        AceStateValue::Int(t.index),
+                        AceStateValue::Int(t.id),
+                        AceStateValue::Str(t.title.clone()),
+                        AceStateValue::Str(t.display_title.clone()),
+                        AceStateValue::Str(t.close_label.clone()),
+                        AceStateValue::Bool(t.active),
+                        AceStateValue::Bool(t.pending),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.bookmarks != snap.bookmarks) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearBookmarks")?;
+            for b in &snap.bookmarks {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushBookmark",
+                    &[
+                        AceStateValue::Int(b.index),
+                        AceStateValue::Str(b.title.clone()),
+                        AceStateValue::Str(b.address.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.catalog != snap.catalog) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearCatalog")?;
+            for c in &snap.catalog {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushCatalog",
+                    &[
+                        AceStateValue::Str(c.identity.clone()),
+                        AceStateValue::Str(c.title.clone()),
+                        AceStateValue::Str(c.meta.clone()),
+                        AceStateValue::Str(c.canonical.clone()),
+                        AceStateValue::Str(c.summary.clone()),
+                        AceStateValue::Bool(c.has_tutorial),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.sources != snap.sources) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearSources")?;
+            for s in &snap.sources {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushSource",
+                    &[
+                        AceStateValue::Str(s.identity.clone()),
+                        AceStateValue::Int(s.index),
+                        AceStateValue::Str(s.button_label.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        let tab_switched = prev.is_some_and(|p| {
+            p.nav.active_tab != snap.nav.active_tab
+                || p.nav.committed_addr != snap.nav.committed_addr
+        });
+        if prev.is_none_or(|p| p.nav != snap.nav) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncNav",
+                &[
+                    AceStateValue::Int(snap.nav.active_tab),
+                    AceStateValue::Str(snap.nav.committed_addr.clone()),
+                    AceStateValue::Bool(snap.nav.pending),
+                    AceStateValue::Str(snap.nav.failure_text.clone()),
+                    AceStateValue::Str(snap.nav.status_line.clone()),
+                    AceStateValue::Bool(tab_switched),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.chrome != snap.chrome) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncChrome",
+                &[
+                    AceStateValue::Bool(snap.chrome.narrow),
+                    AceStateValue::Bool(snap.chrome.show_bar),
+                    AceStateValue::Bool(snap.chrome.panel_open),
+                    AceStateValue::Str(snap.chrome.open_menu.clone()),
+                    AceStateValue::Str(snap.chrome.hover_hint.clone()),
+                    AceStateValue::Str(snap.chrome.preview_error.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.viewport != snap.viewport) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncViewport",
+                &[
+                    AceStateValue::Bool(snap.viewport.show_outlet),
+                    AceStateValue::Bool(snap.viewport.show_gallery),
+                    AceStateValue::Str(snap.viewport.catalog_filter.clone()),
+                    AceStateValue::Str(snap.viewport.address_fallback.clone()),
+                ],
+            )?;
+        }
+
+        self.last_sync = Some(snap);
+        Ok(())
+    }
+
+    pub fn dispatch_ui_event(
+        &mut self,
+        host: &mut AutoscapeHost,
+        narrow: bool,
+        expected_revision: Option<u64>,
+        message: &str,
+        args: &[AceStateValue],
+    ) -> Result<(), String> {
+        if let Some(expected) = expected_revision {
+            let current = self.revision();
+            if expected != current {
+                return Err(format!(
+                    "auto-shell stale frame revision {expected} != current {current}"
+                ));
+            }
+        }
+        let outcome = if args.is_empty() {
+            self.engine.dispatch(SHELL_INSTANCE_ID, message)?
+        } else {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, message, args)?
+        };
+        self.ace_dispatches += 1;
+
+        let states = match outcome {
+            DispatchOutcome::Delivered(states) => states,
+            DispatchOutcome::Dropped(reason) => {
+                return Err(format!("auto-shell dispatch dropped: {reason:?}"))
+            }
+            DispatchOutcome::InFlight => {
+                return Err("auto-shell dispatch unexpectedly in-flight".into())
+            }
+        };
+
+        let focus_seq = state_int(&states, "focus_seq").unwrap_or(self.last_focus_seq);
+        let has_frame_focus = self
+            .frame()
+            .is_some_and(|f| !f.focus_requests().is_empty());
+        if focus_seq != self.last_focus_seq || has_frame_focus {
+            self.last_focus_seq = focus_seq;
+            self.pending_focus = true;
+            host.request_address_focus();
+        }
+
+        let cmd_seq = state_int(&states, "cmd_seq").unwrap_or(self.last_cmd_seq);
+        if cmd_seq != self.last_cmd_seq {
+            self.last_cmd_seq = cmd_seq;
+            let kind = state_str(&states, "cmd_kind");
+            let arg = state_str(&states, "cmd_arg");
+            let index = state_int(&states, "cmd_index").unwrap_or(0).max(0) as usize;
+            self.host_commands += 1;
+            let exec_res = self.execute_host_command(host, &kind, &arg, index);
+            let _ = self.sync_from_host(host, narrow);
+            return exec_res;
+        }
+
+        Ok(())
+    }
+
+    pub fn dispatch_shortcut(
+        &mut self,
+        host: &mut AutoscapeHost,
+        narrow: bool,
+        key: &str,
+    ) -> Result<bool, String> {
+        let Some(message) = self.shortcuts.get(key).cloned() else {
+            return Ok(false);
+        };
+        self.dispatch_ui_event(host, narrow, None, &message, &[])?;
+        Ok(true)
+    }
+
+    pub fn dispatch_script_action(
+        &mut self,
+        host: &mut AutoscapeHost,
+        narrow: bool,
+        action: &ShellAction,
+    ) -> Result<(), String> {
+        match action {
+            ShellAction::Navigate(addr) | ShellAction::BarOpen(addr) => {
+                self.dispatch_ui_event(
+                    host,
+                    narrow,
+                    None,
+                    "EditAddress",
+                    &[AceStateValue::Str(addr.clone())],
+                )?;
+                self.dispatch_ui_event(host, narrow, None, "SubmitAddress", &[])
+            }
+            ShellAction::Back => self.dispatch_ui_event(host, narrow, None, "Back", &[]),
+            ShellAction::Forward => self.dispatch_ui_event(host, narrow, None, "Forward", &[]),
+            ShellAction::Refresh => self.dispatch_ui_event(host, narrow, None, "Refresh", &[]),
+            ShellAction::Stop => self.dispatch_ui_event(host, narrow, None, "Stop", &[]),
+            ShellAction::NewTab => self.dispatch_ui_event(host, narrow, None, "NewTab", &[]),
+            ShellAction::SelectTab(index) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "SelectTab",
+                &[AceStateValue::Int(*index as i32)],
+            ),
+            ShellAction::CloseTab(index) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "CloseTab",
+                &[AceStateValue::Int(*index as i32)],
+            ),
+            ShellAction::FavoriteAdd => {
+                self.dispatch_ui_event(host, narrow, None, "FavoriteAdd", &[])
+            }
+            ShellAction::FavoriteDelete(index) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "FavoriteDelete",
+                &[AceStateValue::Int(*index as i32)],
+            ),
+            ShellAction::FavoriteOpen(index) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "FavoriteOpen",
+                &[AceStateValue::Int(*index as i32)],
+            ),
+            ShellAction::ToggleBar => {
+                self.dispatch_ui_event(host, narrow, None, "ToggleFavoritesBar", &[])
+            }
+            ShellAction::TogglePanel => {
+                self.dispatch_ui_event(host, narrow, None, "ToggleFavoritesPanel", &[])
+            }
+            ShellAction::HoverIn(addr) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "HoverIn",
+                &[AceStateValue::Str(addr.clone())],
+            ),
+            ShellAction::HoverOut => self.dispatch_ui_event(host, narrow, None, "HoverOut", &[]),
+            ShellAction::CatalogFilter(q) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "FilterCatalog",
+                &[AceStateValue::Str(q.clone())],
+            ),
+            ShellAction::PreviewTutorial(id) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "PreviewTutorial",
+                &[AceStateValue::Str(id.clone())],
+            ),
+            ShellAction::PreviewSource(id, idx) => self.dispatch_ui_event(
+                host,
+                narrow,
+                None,
+                "PreviewSource",
+                &[
+                    AceStateValue::Str(id.clone()),
+                    AceStateValue::Int(*idx as i32),
+                ],
+            ),
+            ShellAction::ClosePreview => {
+                self.dispatch_ui_event(host, narrow, None, "ClosePreview", &[])
+            }
+            ShellAction::Click(target) => host.click(*target),
+            ShellAction::PackageInput {
+                message,
+                occurrence,
+                text,
+            } => host.package_input(message, *occurrence, text.clone()),
+        }
+    }
+
+    fn execute_host_command(
+        &self,
+        host: &mut AutoscapeHost,
+        kind: &str,
+        arg: &str,
+        index: usize,
+    ) -> Result<(), String> {
+        match kind {
+            "menu_toggle" => {
+                if let Some(menu) = key_to_menu(arg) {
+                    host.toggle_menu(menu);
+                }
+                Ok(())
+            }
+            "menu_close" => {
+                host.close_menu();
+                Ok(())
+            }
+            "new_tab" => {
+                host.new_tab();
+                Ok(())
+            }
+            "select_tab" => host.select_tab(index),
+            "close_tab" => host.close_tab(index),
+            "close_active_tab" => host.close_tab(host.active_index()),
+            "toggle_bar" => {
+                host.toggle_favorites_bar();
+                Ok(())
+            }
+            "toggle_panel" => {
+                host.toggle_favorites_panel();
+                Ok(())
+            }
+            "back" => host.back(),
+            "forward" => host.forward(),
+            "refresh" => host.refresh(),
+            "stop" => host.stop(),
+            "refresh_or_stop" => {
+                let pending = host.active_tab().pending.is_some();
+                if pending {
+                    host.stop()
+                } else {
+                    host.refresh()
+                }
+            }
+            "retry_failed" => host.retry_failed(),
+            "focus_address" => {
+                host.request_address_focus();
+                Ok(())
+            }
+            "submit_address" => {
+                host.address_edited(arg.to_string());
+                host.submit_address()
+            }
+            "open_address" => host.navigate(arg),
+            "hover_in" => {
+                host.hover_in(arg.to_string());
+                Ok(())
+            }
+            "hover_out" => {
+                host.hover_out();
+                Ok(())
+            }
+            "fav_add" => host.add_favorite(),
+            "fav_open" => host.open_favorite(index),
+            "fav_del" => host.remove_favorite(index),
+            "catalog_filter" => {
+                host.set_catalog_filter(arg.to_string());
+                Ok(())
+            }
+            "preview_tutorial" => host.open_preview(arg, PreviewKind::Tutorial),
+            "preview_source" => host.open_preview(arg, PreviewKind::Source(index)),
+            "close_preview" => {
+                host.close_preview();
+                Ok(())
+            }
+            other => Err(format!("unknown auto-shell host command `{other}`")),
+        }
+    }
+
+    pub fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "shell_source": "auto",
+            "source_path": AUTO_SHELL_SOURCE_PATH,
+            "types_path": AUTO_SHELL_TYPES_PATH,
+            "source_sha256": self.source_sha256,
+            "types_sha256": self.types_sha256,
+            "mount_mode": "ace-package-outlet",
+            "ace_dispatches": self.ace_dispatches,
+            "host_commands": self.host_commands,
+            "frame_revision": self.revision(),
+            "shortcuts": self.shortcuts,
+        })
+    }
+}
+
+static AUTO_SHELL: OnceLock<RwLock<Option<AutoShellRuntime>>> = OnceLock::new();
+
+pub fn install_auto_shell(runtime: AutoShellRuntime) {
+    let cell = AUTO_SHELL.get_or_init(|| RwLock::new(None));
+    *cell.write().unwrap() = Some(runtime);
+}
+
+pub fn with_auto_shell<R>(f: impl FnOnce(&mut AutoShellRuntime) -> R) -> Option<R> {
+    let cell = AUTO_SHELL.get()?;
+    let mut guard = cell.write().ok()?;
+    guard.as_mut().map(f)
+}
+
+pub fn auto_shell_evidence() -> serde_json::Value {
+    with_auto_shell(|rt| rt.evidence()).unwrap_or_else(|| serde_json::json!(null))
+}
+
+/// 将 `PackageFrame::view()` 投影为原生 `View<ShellAutoMsg>`，并将 `<outlet>`
+/// 替换为宿主真实内容视口（WebDoc / 预览 / guest AutoFrame）。
+pub fn project_auto_view(frame: &PackageFrame, outlet: &View<ShellAutoMsg>) -> View<ShellAutoMsg> {
+    let items = project_items(frame.revision, frame.view(), outlet);
+    View::col().children(items).build()
+}
+
+fn prop<'a>(element: &'a WidgetElement, key: &str) -> Option<&'a str> {
+    element
+        .properties
+        .iter()
+        .rev()
+        .find_map(|(k, v)| (k == key).then_some(v.as_str()))
+}
+
+fn event_args_to_ace(event: &WidgetEvent) -> Vec<AceStateValue> {
+    event.args.iter().map(AceStateValue::from).collect()
+}
+
+fn event_to_msg(revision: u64, event: &WidgetEvent) -> ShellAutoMsg {
+    ShellAutoMsg::AutoEvent {
+        revision,
+        message: event.message.clone(),
+        args: event_args_to_ace(event),
+    }
+}
+
+fn project_items(
+    revision: u64,
+    items: &[WidgetViewItem],
+    outlet: &View<ShellAutoMsg>,
+) -> Vec<View<ShellAutoMsg>> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            WidgetViewItem::Text(text) => Some(View::text(text.clone())),
+            WidgetViewItem::Element(el) => Some(project_element(revision, el, outlet)),
+            WidgetViewItem::Timer(_) => None,
+        })
+        .collect()
+}
+
+fn project_element(
+    revision: u64,
+    element: &WidgetElement,
+    outlet: &View<ShellAutoMsg>,
+) -> View<ShellAutoMsg> {
+    if element.tag == "outlet" {
+        return outlet.clone();
+    }
+    let style_str = prop(element, "style").or_else(|| prop(element, "class"));
+    let parsed_style = style_str.and_then(|s| Style::parse(s).ok());
+    if element.tag == "input" {
+        let placeholder = prop(element, "placeholder").unwrap_or_default();
+        let value = prop(element, "value").unwrap_or_default();
+        let mut input = View::input(placeholder).value(value);
+        if let Some(s) = style_str {
+            input = input.style(s);
+        }
+        if let Some(ev) = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("oninput"))
+        {
+            let msg = ev.message.clone();
+            input = input.on_text(move |text| ShellAutoMsg::AutoInput {
+                revision,
+                message: msg.clone(),
+                text,
+            });
+        }
+        if let Some(ev) = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onenter"))
+        {
+            input = input.on_submit(event_to_msg(revision, ev));
+        }
+        return input.build();
+    }
+
+    if element.tag == "button" {
+        let label = element
+            .label
+            .as_deref()
+            .or_else(|| prop(element, "text"))
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(ev) = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onclick"))
+        {
+            return View::Button {
+                label,
+                onclick: event_to_msg(revision, ev),
+                style: parsed_style,
+                on_right_click: None,
+                content: None,
+                disabled: prop(element, "disabled") == Some("true"),
+                keyboard: None,
+            };
+        }
+        return View::text(label);
+    }
+
+    if element.tag == "text" && element.children.is_empty() {
+        let content = element
+            .label
+            .as_deref()
+            .or_else(|| prop(element, "text"))
+            .unwrap_or_default()
+            .to_owned();
+        return View::Text {
+            content,
+            style: parsed_style,
+            selectable: false,
+        };
+    }
+
+    let children = project_items(revision, &element.children, outlet);
+    if element.tag == "mouse-area" {
+        let content = View::col().children(children).build();
+        let on_enter = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseenter"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_exit = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseleave"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_click = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onclick"))
+            .map(|ev| event_to_msg(revision, ev));
+        return View::MouseArea {
+            content: Box::new(content),
+            on_click,
+            on_enter,
+            on_exit,
+            on_double_click: None,
+            on_context_menu: None,
+            on_release: None,
+            on_move: None,
+            logical_extent: None,
+            style: parsed_style,
+        };
+    }
+
+    let builder = if element.tag == "row" {
+        View::row()
+    } else {
+        View::col()
+    };
+    let builder = if let Some(style) = parsed_style {
+        builder.with_style(style)
+    } else {
+        builder
+    };
+    builder.children(children).build()
+}
+
+pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<ShellAutoMsg> {
+    let tab = host.active_tab();
+    if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
+        let mut doc = View::col().spacing(6).padding(12);
+        doc = doc
+            .child(View::text_styled(
+                format!("{} — {}（release {}）", web.title, web.address, web.release),
+                "text-sm",
+            ))
+            .child(View::text_styled(
+                format!("sha256 {}", web.sha256_hex),
+                "text-xs",
+            ))
+            .child(auto_ui_runtime::ui::autodown_render::render_document::<
+                ShellAutoMsg,
+            >(&web.body, true));
+        return doc.build();
+    }
+
+    if let Some(preview) = &tab.preview {
+        let mut doc = View::col().spacing(6).padding(12);
+        let head = View::row()
+            .spacing(6)
+            .child(View::button_styled(
+                "返回目录",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "ClosePreview".into(),
+                    args: Vec::new(),
+                },
+                "px-2 py-1 rounded bg-muted text-foreground",
+            ))
+            .child(View::text_styled(
+                format!(
+                    "{} · {} · v{}",
+                    preview.title, preview.kind_label, preview.version
+                ),
+                "font-bold",
+            ))
+            .build();
+        doc = doc
+            .child(head)
+            .child(View::text_styled(
+                format!("来源修订 {}", preview.revision),
+                "text-xs",
+            ))
+            .child(View::text_styled(
+                format!(
+                    "{} · sha256 {} · {} 字节",
+                    preview.path, preview.sha256, preview.bytes
+                ),
+                "text-xs",
+            ));
+        if preview.kind == PreviewKind::Tutorial {
+            doc = doc.child(auto_ui_runtime::ui::autodown_render::render_document::<
+                ShellAutoMsg,
+            >(&preview.body, true));
+        } else {
+            doc = doc.child(View::text_styled(preview.body.clone(), "font-mono"));
+        }
+        return doc.build();
+    }
+
+    let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
+        matches!(p.target.kind, ShellAppKind::Node { .. })
+    });
+    if committed_is_guest {
+        if let Some(view) = selected_package_view() {
+            return view.map_msg(ShellAutoMsg::Package);
+        }
+        if let Some((texts, states, buttons, generation)) = current_session(|s| {
+            (
+                s.texts.clone(),
+                s.states.clone(),
+                s.buttons.clone(),
+                s.generation,
+            )
+        }) {
+            let mut frame = View::col().spacing(6).padding(12);
+            frame = frame.child(View::text_styled(
+                format!("frame session generation {generation}"),
+                "text-sm",
+            ));
+            for i in 0..texts.len().max(states.len()) {
+                for (leaf, text) in texts.get(i).into_iter().flatten().enumerate() {
+                    frame = frame.child(View::text(format!("t{leaf}: {text}")));
+                }
+                for (name, value) in states.get(i).into_iter().flatten() {
+                    frame = frame.child(View::text(format!("{name} = {value}")));
+                }
+            }
+            let mut row = View::row().spacing(6);
+            for (target, (label, _msg)) in buttons.iter().enumerate() {
+                row = row.child(View::button_styled(
+                    label.clone(),
+                    ShellAutoMsg::FrameClick(target),
+                    "px-2 py-1 rounded bg-secondary text-secondary-foreground",
+                ));
+            }
+            return frame.child(row.build()).build();
+        }
+    }
+
+    View::empty()
+}
+
+/// AutoScape `.at` 外壳窗口组件（默认产品入口）。
+#[derive(Debug, Default)]
+pub struct AutoscapeAutoWindow;
+
+impl Component for AutoscapeAutoWindow {
+    type Msg = ShellAutoMsg;
+
+    fn on(&mut self, msg: ShellAutoMsg) {
+        let narrow = auto_ui_runtime::ui::style::theme::window_width() < NARROW_WINDOW_PX;
+        match msg {
+            ShellAutoMsg::AutoEvent {
+                revision,
+                message,
+                args,
+            } => {
+                let _ = with_shell_host(|host| {
+                    let _ = with_auto_shell(|rt| {
+                        if let Err(err) =
+                            rt.dispatch_ui_event(host, narrow, Some(revision), &message, &args)
+                        {
+                            host.errors.push(format!("auto-shell {message}: {err}"));
+                        }
+                    });
+                });
+            }
+            ShellAutoMsg::AutoInput {
+                revision,
+                message,
+                text,
+            } => {
+                let _ = with_shell_host(|host| {
+                    let _ = with_auto_shell(|rt| {
+                        if let Err(err) = rt.dispatch_ui_event(
+                            host,
+                            narrow,
+                            Some(revision),
+                            &message,
+                            &[AceStateValue::Str(text)],
+                        ) {
+                            host.errors.push(format!("auto-shell {message}: {err}"));
+                        }
+                    });
+                });
+            }
+            ShellAutoMsg::FrameClick(target) => {
+                let _ = with_shell_host(|host| host.click(target));
+            }
+            ShellAutoMsg::Package(pkg_msg) => {
+                let _ = with_shell_host(|host| host.package_message(pkg_msg));
+            }
+            ShellAutoMsg::ShellTick => {
+                let _ = with_shell_host(|host| {
+                    host.step_with_script(|h, action| {
+                        if let Some(res) = with_auto_shell(|rt| {
+                            rt.dispatch_script_action(h, narrow, action)
+                        }) {
+                            res
+                        } else {
+                            h.execute_script_action(action)
+                        }
+                    });
+                    let _ = with_auto_shell(|rt| rt.sync_from_host(host, narrow));
+                });
+            }
+        }
+    }
+
+    fn tick_interval_ms(&self) -> Option<u32> {
+        Some(20)
+    }
+
+    fn tick_msg(&self) -> Option<ShellAutoMsg> {
+        Some(ShellAutoMsg::ShellTick)
+    }
+
+    fn key_bindings(&self) -> std::collections::HashMap<String, String> {
+        with_auto_shell(|rt| {
+            rt.shortcuts()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn key_message(&self, key: &str) -> Option<ShellAutoMsg> {
+        with_auto_shell(|rt| {
+            let message = rt.shortcuts().get(key)?.clone();
+            Some(ShellAutoMsg::AutoEvent {
+                revision: rt.revision(),
+                message,
+                args: Vec::new(),
+            })
+        })
+        .flatten()
+    }
+
+    fn take_focus_request(&mut self) -> Option<FocusRequest> {
+        let auto_focus = with_auto_shell(|rt| rt.take_focus_pending()).unwrap_or(false);
+        with_shell_host(|host| {
+            if auto_focus {
+                host.request_address_focus();
+            }
+            host.take_focus_request()
+        })
+        .flatten()
+    }
+
+    fn view(&self) -> View<ShellAutoMsg> {
+        AUTOSCAPE_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let narrow = auto_ui_runtime::ui::style::theme::window_width() < NARROW_WINDOW_PX;
+        with_shell_host(|host| {
+            with_auto_shell(|rt| {
+                let _ = rt.sync_from_host(host, narrow);
+                if let Some(frame) = rt.frame() {
+                    let outlet = render_outlet_content(host, frame.revision);
+                    project_auto_view(&frame, &outlet)
+                } else {
+                    View::col()
+                        .padding(16)
+                        .child(View::text("AutoScape .at frame unavailable"))
+                        .build()
+                }
+            })
+            .unwrap_or_else(|| {
+                View::col()
+                    .padding(16)
+                    .child(View::text("AutoScape .at shell not installed"))
+                    .build()
+            })
+        })
+        .unwrap_or_else(|| {
+            View::col()
+                .padding(16)
+                .child(View::text("AutoScape host not installed"))
+                .build()
+        })
+    }
+}
+
+/// 测试辅助：在已发布的 `PackageFrame::view()` 中查找带匹配事件键与消息的 `WidgetEvent`。
+pub fn find_frame_event<'a>(
+    items: &'a [WidgetViewItem],
+    event_key: &str,
+    message: &str,
+    label_filter: Option<&str>,
+) -> Option<&'a WidgetEvent> {
+    for item in items {
+        let WidgetViewItem::Element(el) = item else {
+            continue;
+        };
+        let label_matches = label_filter.is_none_or(|expected| {
+            el.label.as_deref() == Some(expected)
+                || prop(el, "text") == Some(expected)
+                || prop(el, "placeholder") == Some(expected)
+        });
+        if label_matches {
+            if let Some(ev) = el
+                .events
+                .iter()
+                .find(|e| e.key.eq_ignore_ascii_case(event_key) && e.message == message)
+            {
+                return Some(ev);
+            }
+        }
+        if let Some(found) = find_frame_event(&el.children, event_key, message, label_filter) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 测试辅助：收集 `PackageFrame::view()` 中的所有可见文本叶子（用于断定七区内容）。
+pub fn collect_frame_texts(items: &[WidgetViewItem], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            WidgetViewItem::Text(t) => out.push(t.clone()),
+            WidgetViewItem::Element(el) => {
+                if let Some(lbl) = &el.label {
+                    out.push(lbl.clone());
+                } else if let Some(text) = prop(el, "text") {
+                    out.push(text.to_string());
+                }
+                collect_frame_texts(&el.children, out);
+            }
+            WidgetViewItem::Timer(_) => {}
+        }
+    }
+}
+
+pub fn shell_input_id_for_test() -> String {
+    address_input_id()
+}

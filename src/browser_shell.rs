@@ -1380,9 +1380,22 @@ impl AutoscapeHost {
         self.hover_hint = None;
     }
 
-    fn request_address_focus(&mut self) {
+    pub fn request_address_focus(&mut self) {
         self.focus_epoch.fetch_add(1, Ordering::AcqRel);
         self.focus_address = true;
+    }
+
+    pub fn take_focus_request(&mut self) -> Option<FocusRequest> {
+        if !self.focus_address {
+            return None;
+        }
+        self.focus_address = false;
+        let expected = self.focus_epoch.load(Ordering::Acquire);
+        Some(FocusRequest::new(
+            address_input_id(),
+            Arc::clone(&self.focus_epoch),
+            expected,
+        ))
     }
 
     // ----- 菜单/工具/收藏栏 -----
@@ -1479,73 +1492,62 @@ impl AutoscapeHost {
         self.script.iter().all(|(t, _)| *t <= self.tick_no)
     }
 
-    fn run_due_script(&mut self) {
-        let due: Vec<ShellAction> = self
-            .script
-            .iter()
-            .filter(|(t, _)| *t == self.tick_no)
-            .map(|(_, a)| a.clone())
-            .collect();
-        for action in due {
-            let result = match &action {
-                ShellAction::Navigate(input) => self.navigate(input).map(|_| ()),
-                ShellAction::Back => self.back(),
-                ShellAction::Forward => self.forward(),
-                ShellAction::Refresh => self.refresh(),
-                ShellAction::Stop => self.stop(),
-                ShellAction::NewTab => {
-                    self.new_tab();
-                    Ok(())
-                }
-                ShellAction::SelectTab(index) => self.select_tab(*index),
-                ShellAction::CloseTab(index) => self.close_tab(*index),
-                ShellAction::Click(target) => self.click(*target),
-                ShellAction::FavoriteAdd => self.add_favorite(),
-                ShellAction::FavoriteDelete(index) => self.remove_favorite(*index),
-                ShellAction::FavoriteOpen(index) => self.open_favorite(*index),
-                ShellAction::BarOpen(text) => {
-                    self.address_edited(text.clone());
-                    self.submit_address()
-                }
-                ShellAction::ToggleBar => {
-                    self.toggle_favorites_bar();
-                    Ok(())
-                }
-                ShellAction::TogglePanel => {
-                    self.toggle_favorites_panel();
-                    Ok(())
-                }
-                ShellAction::HoverIn(address) => {
-                    self.hover_in(address.clone());
-                    Ok(())
-                }
-                ShellAction::HoverOut => {
-                    self.hover_out();
-                    Ok(())
-                }
-                ShellAction::CatalogFilter(text) => {
-                    self.set_catalog_filter(text.clone());
-                    Ok(())
-                }
-                ShellAction::PreviewTutorial(identity) => {
-                    self.open_preview(identity, PreviewKind::Tutorial)
-                }
-                ShellAction::PreviewSource(identity, index) => {
-                    self.open_preview(identity, PreviewKind::Source(*index))
-                }
-                ShellAction::ClosePreview => {
-                    self.close_preview();
-                    Ok(())
-                }
-                ShellAction::PackageInput {
-                    message,
-                    occurrence,
-                    text,
-                } => self.package_input(message, *occurrence, text.clone()),
-            };
-            if let Err(error) = result {
-                self.errors.push(format!("script {action:?}: {error}"));
+    pub fn execute_script_action(&mut self, action: &ShellAction) -> Result<(), String> {
+        match action {
+            ShellAction::Navigate(input) => self.navigate(input),
+            ShellAction::Back => self.back(),
+            ShellAction::Forward => self.forward(),
+            ShellAction::Refresh => self.refresh(),
+            ShellAction::Stop => self.stop(),
+            ShellAction::NewTab => {
+                self.new_tab();
+                Ok(())
             }
+            ShellAction::SelectTab(index) => self.select_tab(*index),
+            ShellAction::CloseTab(index) => self.close_tab(*index),
+            ShellAction::Click(target) => self.click(*target),
+            ShellAction::FavoriteAdd => self.add_favorite(),
+            ShellAction::FavoriteDelete(index) => self.remove_favorite(*index),
+            ShellAction::FavoriteOpen(index) => self.open_favorite(*index),
+            ShellAction::BarOpen(text) => {
+                self.address_edited(text.clone());
+                self.submit_address()
+            }
+            ShellAction::ToggleBar => {
+                self.toggle_favorites_bar();
+                Ok(())
+            }
+            ShellAction::TogglePanel => {
+                self.toggle_favorites_panel();
+                Ok(())
+            }
+            ShellAction::HoverIn(address) => {
+                self.hover_in(address.clone());
+                Ok(())
+            }
+            ShellAction::HoverOut => {
+                self.hover_out();
+                Ok(())
+            }
+            ShellAction::CatalogFilter(text) => {
+                self.set_catalog_filter(text.clone());
+                Ok(())
+            }
+            ShellAction::PreviewTutorial(identity) => {
+                self.open_preview(identity, PreviewKind::Tutorial)
+            }
+            ShellAction::PreviewSource(identity, index) => {
+                self.open_preview(identity, PreviewKind::Source(*index))
+            }
+            ShellAction::ClosePreview => {
+                self.close_preview();
+                Ok(())
+            }
+            ShellAction::PackageInput {
+                message,
+                occurrence,
+                text,
+            } => self.package_input(message, *occurrence, text.clone()),
         }
     }
 
@@ -1680,8 +1682,25 @@ impl AutoscapeHost {
     /// 挂载提交 → 会话层步进（AV poll → 真实 handler → 差量 apply；
     /// Clock 到期校时）。
     pub fn step(&mut self) -> StepOutcome {
+        self.step_with_script(|h, action| h.execute_script_action(action))
+    }
+
+    pub fn step_with_script(
+        &mut self,
+        mut on_action: impl FnMut(&mut Self, &ShellAction) -> Result<(), String>,
+    ) -> StepOutcome {
         self.tick_no += 1;
-        self.run_due_script();
+        let due: Vec<ShellAction> = self
+            .script
+            .iter()
+            .filter(|(t, _)| *t == self.tick_no)
+            .map(|(_, a)| a.clone())
+            .collect();
+        for action in due {
+            if let Err(error) = on_action(self, &action) {
+                self.errors.push(format!("script {action:?}: {error}"));
+            }
+        }
         self.drain_web_events();
         self.commit_active_pending();
         let outcome = self.sessions.step_selected();

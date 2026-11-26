@@ -9,14 +9,16 @@ publish = false
 auto-ui-runtime = { path = "../auto-ui/crates/auto-ui-runtime", features = ["ace-bridge"] }
 auto-lang-core = { path = "../auto-lang/crates/auto-lang-core" }
 ase-m0 = { path = "../auto-lang/experimental/ase-m0" }
+ace-core = { path = "../auto-lang/experimental/ace/crates/core" }
+ace-av = { path = "../auto-lang/experimental/ace/crates/av" }
 dirs = "6.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-sha2 = "0.10"
 tempfile = "3"
 
 [patch.crates-io]
