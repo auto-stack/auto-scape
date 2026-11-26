@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-005
-status: reviewed
+status: archived
 feature_name: AutoOS 虚拟桌面 WebView 合成可行性
 author: [Codex]
 created_at: 2026-11-26
 updated_at: 2026-11-27
 plan_revision: 1
-current_step: 3
+current_step: 4
 total_steps: 4
 supersedes_spec_components: []
 new_spec_components: []
@@ -18,7 +18,7 @@ affects: [autoscape]
 
 ## 0. 变更摘要
 
-本计划是 [ASE 首批网络访问可行性验证](../design/strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 的切片。先用可复验的最短链路形成实测结论。
+本计划是 [ASE 首批网络访问可行性验证](../../design/strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 的切片。先用可复验的最短链路形成实测结论。
 
 ## 1. 目标
 
@@ -34,9 +34,9 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 
 ## 4. 需求分析与背景调查
 
-用户已确定 [地址与内容分工](../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。2026-11-27 `/goal 完成计划005` 授予端到端交付授权（工作树实施、复审、边界修复、规范确认、合并与归档）。
+用户已确定 [地址与内容分工](../../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。2026-11-27 `/goal 完成计划005` 授予端到端交付授权（工作树实施、复审、边界修复、规范确认、合并与归档）。
 
-依据 [AutoOS 077](../../../auto-os/docs/plans/077-autoscape-native-app.md) 的桌面启动实证、[桌面规范](../../../auto-os/docs/specs/shell/desktop-app-launch.md) 和 [AutoOS 075](../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md)。004 依赖只约束真实网页联合探针。005 T-01 可与 004 并行，检查已交裁剪、层级、坐标和关闭接口，并以受控代理表面试探；其结果只能证明宿主机制。
+依据 [AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 的桌面启动实证、[桌面规范](../../../../auto-os/docs/specs/shell/desktop-app-launch.md) 和 [AutoOS 075](../../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md)。004 依赖只约束真实网页联合探针。005 T-01 可与 004 并行，检查已交裁剪、层级、坐标和关闭接口，并以受控代理表面试探；其结果只能证明宿主机制。
 
 ## 5. 详细设计
 
@@ -91,8 +91,8 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 - [x] T-03 复审证据和能力边界
   - owner_stage: review。依赖 T-02。按实际实现与观测逐项核对，区分探针成功、部分通过和具体阻断。AC-03。
   - 证据：按冻结提交 `6e9d6aa5259c5237d3284a74975ae2686ca831c9`（分支 `codex/plan-005-dev`）复核：① `git diff 7ef9088..6e9d6aa` 仅含 `src/main.rs`（+1）、`src/webview_probe.rs`（+52）与 `tests/autoscape_desktop_composition.rs`（+657），未修改默认启动路径、未引入 CEF 或正式外部表面协议、无 `.autoos/specs.json` 或 `docs/plans/attachments/` 写入；② `autoscape_desktop_composition` 4/4 通过（编译 `6.40s`、执行 `17.84s`、总墙钟 `24.401s`；4 例单耗 `4.777s`/`5.052s`/`4.196s`/`3.811s`，均 `<= 10.000s`，零测试内构建且使用 dev/debug profile）；③ 既有回归 `autoscape_webview_probe` 5/5（`16.53s` 执行 / `17.997s` 总墙钟，3.068s–3.597s）与 `p001_v06_auto_os_desktop_protocol_launch` 1/1（`1.644s` 执行 / `7.073s` 总墙钟）通过；④ 规范增量核对：`docs/specs/auto-shell.md`（SHA-256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`）未改动，符合“无产品规范增量”批准结论；⑤ 边界说明：代理表面机制验证（V-01 及 V-02/V-03 代理几何/生命周期）通过，而真实网页在 AutoOS 虚拟桌面内的视觉截图与真实合成属于 G-01～G-04 具名阻断下的未达范围（独立窗口退路另按 PLAN-004 保持可用）；本复审在同会话内按冻结提交与实测输出完成，非独立会话人工实机走查。
-- [ ] T-04 归档结论与交接
-  - owner_stage: merge。依赖 T-03。将证据摘要和后继依赖折入归档计划，收尾处理专属工作树和材料。AC-04。
+- [x] T-04 归档结论与交接
+  - owner_stage: merge。依赖 T-03。已将 `codex/plan-005-dev` (`6e9d6aa5259c5237d3284a74975ae2686ca831c9`) `--ff-only` 合入 `main`（review 记录提交 `f57cd2b03ce276f459b45cebf741cee6cb01be71`），并在 `main` 通过 `scripts/build-auto-os.ps1` 构建、CLI 冒烟与 `autoscape_desktop_composition` 4/4 landing 测试；核对 `docs/specs/auto-shell.md` SHA-256 (`969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`) 未变；结论与 G-01..G-05 归属/owner 交接已折入 §9–§10 并归档至 `docs/plans/archived/005-autoos-webview-composition-feasibility.md`。AC-04。
 
 ## 9. 复审记录
 
@@ -125,7 +125,26 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 2026-11-27 · stage: review | review_scope: final | reviewer_identity/limitations: 同会话规划/执行复审（非独立会话；按冻结提交 6e9d6aa5259c5237d3284a74975ae2686ca831c9 与实测输出核对；真机视觉截图因 G-01..G-04 接缝缺失未产生） | plan_id: PLAN-005 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-005/auto-scape | branch: codex/plan-005-dev | reviewed_commit: 6e9d6aa5259c5237d3284a74975ae2686ca831c9 | base_commit: 7ef9088 | dependency_revisions: auto-lang c2dc31a5, auto-ui 050d70bd, auto-web 0cfc7c78, auto-down 456c86a | spec_inputs: docs/specs/auto-shell.md (SHA-256 969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b, 无产品规范增量) | acceptance_results: AC-01 pass, AC-02 pass（得出当前不可行结论并具名 G-01..G-05 缺口与独立窗退路）, AC-03 pass | pending_closeout_gates: T-04 merge/archive/cleanup | findings: none | evidence: autoscape_desktop_composition 4/4 (17.84s run / 24.401s total; each <=10s) + autoscape_webview_probe 5/5 (16.53s run / 17.997s total) + p001_v06 1/1 (1.65s run / 7.073s total) | next: merge
 
 2026-11-27 · stage: goal | plan_id: PLAN-005 | plan_revision: r1 | round: 2 | from: review | to: merge | status: reviewed | outcome: pass | commit: 6e9d6aa5259c5237d3284a74975ae2686ca831c9 | next: merge
+2026-11-27 · stage: merge | PLAN-005 r1 | completion_kind: delivered | outcome: delivered-pending-cleanup | prepared: 2026-11-27 | landed: f57cd2b03ce276f459b45cebf741cee6cb01be71 (delivery 6e9d6aa5259c5237d3284a74975ae2686ca831c9, --ff-only) | canonical_verified: docs/specs/auto-shell.md unchanged (sha256 969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b) | build_main: pwsh -NoProfile -File scripts/build-auto-os.ps1 exit=0 elapsed=191.439s (cargo dev 2m 13s; target/debug/auto-scape.exe sha256 67625fa6e7bd628ffd73d5f3d1f427c266a1f51e40bd3c782275882ffe44c78b) | smoke_main: auto-scape.exe --list-apps exit=0 elapsed=2.769s (4 apps: Counter/Clock/Gallery/Todo, web_in_flight=0) | test_main: cargo test --offline --locked -j 4 --test autoscape_desktop_composition -- --test-threads=1 --nocapture in target/auto-os/f57cd2b03ce27/auto-scape exit=0 4/4 passed (total=157.551s, compile=2m 23s, run=13.93s) | deployment_freshness: target/debug/auto-scape.exe built from f57cd2b; sibling D:/autostack/auto-os submodule apps/auto-scape gitlink still pinned at dbb5a964fe621392a7040f42a808bb134b812cc1 (not touched by PLAN-005) | archive: docs/plans/archived/005-autoos-webview-composition-feasibility.md | next: cleanup
 
-## 10. 待澄清事项
+### 主分支合入复验耗时明细（main @ f57cd2b03ce276f459b45cebf741cee6cb01be71）
 
-AutoOS/AutoUI 对外部表面、同步与输入的接纳状态需 T-01 实查。独立窗浏览能力不受这条桌面合成依赖限制。
+| 范围/用例 | 结果 | 耗时 | 备注 |
+|---|---|---|---|
+| `scripts/build-auto-os.ps1` | passed | `191.439s` | cargo `dev` 构建 `2m 13s`；生成 `target/debug/auto-scape.exe` |
+| `target/debug/auto-scape.exe --list-apps` | passed | `2.769s` | `web_in_flight=0`，列出 Counter / Clock / Gallery / Todo |
+| `autoscape_desktop_composition`（4 cases 合计） | 4/4 passed | `157.551s` | 编译 `2m 23s`，运行 `13.93s` |
+| `p005_v01_broker_session_identity_and_proxy_surface` | passed | `3.924s` | `<= 10.000s` |
+| `p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy` | passed | `4.098s` | `<= 10.000s` |
+| `p005_v02_v03_webview_desktop_seam_missing_negative_proof` | passed | `2.642s` | `<= 10.000s` |
+| `p005_v03_workspace_minimize_close_lifecycle_and_gaps` | passed | `3.261s` | `<= 10.000s` |
+
+## 10. 待澄清事项与终局结论
+
+- **可行性结论（2026-11-27，pinned deps baseline）**：当前 AutoOS 虚拟桌面模式（`--render-mode=desktop` / broker）**暂不可**直接同窗合成系统 WebView 标签页。`--render-mode=independent` 独立窗口浏览（PLAN-004）继续作为已验证显式回退路径；虚拟桌面模式下 Gallery / `Counter` 等本地 ASE 应用不受影响，进入 HTTP/HTTPS 网页会显式报出 `init_phase = "desktop_composition_seam_missing"` 与具名缺口。
+- **缺口与 Owner 交接清单**：
+  - `G-01`（`auto-ui`）：`broker_surface.rs` 的 `BrokerSurfaceHost` 与 `DisplayListV2` 仅消费纯文本/几何命令，缺少可承载外部原生/离屏像素图元。
+  - `G-02`（`auto-ui`）：`IcedDesktopHost` 在 `host.rs` 未向客户端公开平台 `HWND` 或子窗口挂接接口（`BrokerSurfaceSession` 仅有逻辑 `window_id` 与 `node_id`）。
+  - `G-03`（`auto-os`）：`apps/desktop` 合成器（`auto-os` PLAN-075 `status: drafting`, `outcome: blocked`, 0/6）缺少外部表面 Z-order/裁剪/遮挡合成与双通道输入转发接缝。
+  - `G-04`（`auto-ui` / `auto-os`）：`desktop_protocol/message.rs` 与 `host.rs` 尚无跨进程键盘/IME 转发或帧同步状态机（最小化/关闭仅回收 DisplayList 与会话）。
+  - `G-05`（后继方案方向，非本计划交付）：后续若要在单窗口虚拟桌面内真合成浏览器页面，需由 `auto-os` / `auto-ui` 先落地通用外部像素/纹理合成接缝（如 CEF OSR 离屏帧或等价原生子窗协议，详见设计方向 [005 §1–§4](#1-目标)）。
