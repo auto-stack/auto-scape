@@ -19,7 +19,7 @@
 3. **图标与提示协议**：图标按钮的标签内嵌 U+EE01 `<lucide-name>` U+EE02 `<visible-text>` U+EE03 `<tooltip>`，由原生渲染器解析为线性图标与悬停提示，操作名称可辨认。
 4. **三点菜单**：右边缘与 ⋮ 对齐，锚在导航行下沿（`top-[89px]`），绝对定位覆盖在内容之上，打开时内容区位置不变。菜单使用独立 `bg-popover` 表面、细描边与轻阴影，展开时 ⋮ 显示选中底色。项目统一左对齐，按页签（新建/关闭）、导航（后退/前进/刷新/停止）与收藏（收藏栏/添加收藏/收藏面板）三组排列，组间以细线分隔；执行动作后收起。
 5. **收藏栏**：导航工具栏下方以细线分隔的窄条，`if .show_favorites_bar && !.narrow` 时显示真实收藏标题与删除图标。窄窗收起收藏栏，收藏相关动作仍可从菜单访问。
-6. **主内容区与 `<outlet>`**：未打开外部内容时，`.at` 在冷调内容底上渲染 Gallery：标题、筛选输入与 `border` / `bg-card` / `shadow-sm` 轻轮廓卡片，保留目录筛选、打开、教程与源码预览入口，`mouse-area` 悬停驱动 `HoverIn` / `HoverOut`。常规宽度在卡片行下方列出带应用名的源码预览项；窄窗使用紧凑卡片并收起源码列表与卡片摘要。打开本地应用（`Counter` / `Clock` / `Todo`）、教程/源码预览或 AutoWeb HTTPS 只读文档时，`.at` 激活 `<outlet>`，由 `render_outlet_content` 填入真实内容视口；guest 内容区事件（`ShellAutoMsg::FrameClick` / `ShellAutoMsg::Package`）直接进入对应应用会话。
+6. **主内容区与 `<outlet>`**：未打开外部内容时，`.at` 在冷调内容底上渲染 Gallery：标题、筛选输入与 `border` / `bg-card` / `shadow-sm` 轻轮廓卡片，保留目录筛选、打开、教程与源码预览入口，`mouse-area` 悬停驱动 `HoverIn` / `HoverOut`。源码预览入口列在所属卡片内；窄窗使用紧凑卡片并省略摘要，打开、教程与源码入口仍保留。打开本地应用（`Counter` / `Clock` / `Todo`）、教程/源码预览或 AutoWeb HTTPS 只读文档时，`.at` 激活 `<outlet>`，由 `render_outlet_content` 填入真实内容视口；guest 内容区事件（`ShellAutoMsg::FrameClick` / `ShellAutoMsg::Package`）直接进入对应应用会话。
 7. **底部状态栏**：主内容行以 `flex-1` 占满剩余高度，状态栏随后贴住内容窗口底边，顶部细线分隔。按 `悬停目标 > 错误 > 加载中 > 已提交来源` 的宿主优先级显示 `status_line`，非悬停时右侧显示 `就绪`。
 
 浅色主题使用冷蓝灰中性面与靛蓝提示；深色主题通过 `dark:` 变体维持同一语义层级，保证前景与选中态可读。两种模式沿用 `< 720px` 窄窗断点。

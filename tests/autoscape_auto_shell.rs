@@ -581,10 +581,10 @@ fn p001_v04_auto_shell_gallery_filter_and_previews() {
     // Every registered Todo source has a preview entry in the shell frame.
     let catalog_texts = frame_texts(&rt);
     for label in [
-        "Todo · 源码·前端 app.at",
-        "Todo · 源码·共享 Store todo_store.at",
-        "Todo · 源码·后端 db.at",
-        "Todo · 源码·后端 api.at",
+        "源码·前端 app.at",
+        "源码·共享 Store todo_store.at",
+        "源码·后端 db.at",
+        "源码·后端 api.at",
     ] {
         assert!(
             catalog_texts.iter().any(|t| t == label),
@@ -627,7 +627,7 @@ fn p001_v04_auto_shell_gallery_filter_and_previews() {
         &mut rt,
         &mut host,
         false,
-        "Todo · 源码·共享 Store todo_store.at",
+        "源码·共享 Store todo_store.at",
         "PreviewSource",
     );
     assert_eq!(
