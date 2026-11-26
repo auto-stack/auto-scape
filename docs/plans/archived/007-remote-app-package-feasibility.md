@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-007
-status: reviewed
+status: archived
 feature_name: 远程 app:// 源码包与 ACE 字节码包可行性
 author: [Codex]
 created_at: 2026-11-26
 updated_at: 2026-11-27
 plan_revision: 1
-current_step: 3
+current_step: 4
 total_steps: 4
 supersedes_spec_components: []
 new_spec_components: []
@@ -18,7 +18,7 @@ affects: [autoscape]
 
 ## 0. 变更摘要
 
-本计划是 [ASE 首批网络访问可行性验证](../design/strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 的切片。先用可复验的最短链路形成实测结论。
+本计划是 [ASE 首批网络访问可行性验证](../../design/strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 的切片。先用可复验的最短链路形成实测结论。
 
 ## 1. 目标
 
@@ -34,9 +34,9 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 
 ## 4. 需求分析与背景调查
 
-用户已确定 [地址与内容分工](../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。2026-11-27 `/goal 完成计划007` 授予端到端交付授权（工作树实施、复审、边界修复、规范确认、合并与归档）。
+用户已确定 [地址与内容分工](../../design/31-autoscape-autoweb.md#41-scheme-分工)，本轮授权为更新设计、路线和编制计划，执行待另行启动。本计划范围是可行性验证，产品接口交付以同批和后续决定为准。2026-11-27 `/goal 完成计划007` 授予端到端交付授权（工作树实施、复审、边界修复、规范确认、合并与归档）。
 
-[外壳规范](../specs/auto-shell.md) 和当前 `resolve_address` 仅证明本地登记、根地址与真实 outlet。[ACE 969](../../../auto-lang/docs/plans/archive/969-ace-m2-facade.md)、[978](../../../auto-lang/docs/plans/archive/978-ace-m2-build.md)、[981](../../../auto-lang/docs/plans/archive/981-ace-m2-age.md) 是公共执行/制品/AGE 接缝调查入口。978 已交的 SDK/预编译消费只作为核实入口，字节码能否从下载字节打开真实 AGE 会话仍须单独证明。可从当前固定版本开始调查，独立窗或无窗口探针可同时展开，005 不构成前置。
+[外壳规范](../../specs/auto-shell.md) 和当前 `resolve_address` 仅证明本地登记、根地址与真实 outlet。[ACE 969](../../../../auto-lang/docs/plans/archive/969-ace-m2-facade.md)、[978](../../../../auto-lang/docs/plans/archive/978-ace-m2-build.md)、[981](../../../../auto-lang/docs/plans/archive/981-ace-m2-age.md) 是公共执行/制品/AGE 接缝调查入口。978 已交的 SDK/预编译消费只作为核实入口，字节码能否从下载字节打开真实 AGE 会话仍须单独证明。可从当前固定版本开始调查，独立窗或无窗口探针可同时展开，005 不构成前置。
 
 ## 5. 详细设计
 
@@ -81,8 +81,9 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 - [x] T-03 复审证据和能力边界
   - owner_stage: review。依赖 T-02。按实际实现与观测逐项核对，区分探针成功、部分通过和具体阻断。AC-03。
   - 证据：按冻结提交 `b04d2ae11eb364eef28901f5af79f14a5c41728e`（分支 `codex/plan-007-dev`）复核：① `git diff d6a2fdb..b04d2ae` 仅含 `src/lib.rs`（+1）、`src/remote_app.rs`（+778）与 `tests/autoscape_remote_app_package.rs`（+665），未改动 `Cargo.toml`/`Cargo.lock` 或默认启动路径，无 `.autoos/specs.json` 或 `docs/plans/attachments/` 写入；② `autoscape_remote_app_package` 3/3 通过（`4.77s`，单例 `0.876s`/`0.647s`/`3.240s`，均 `<= 10.000s`，`dev/debug` profile，预构建 `ui980` 零测试内编译）+ `autoscape_shell_navigation` 21/21（`1.60s`）；③ `docs/specs/auto-shell.md` SHA-256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` 未改动，符合“无产品规范增量”批准结论；④ 明确记录公网准入前置与具名 owner（见 §10）。
-- [ ] T-04 归档结论与交接
+- [x] T-04 归档结论与交接
   - owner_stage: merge。依赖 T-03。将证据摘要和后继依赖折入归档计划，收尾处理专属工作树和材料。AC-04。
+  - 证据：`b04d2ae11eb364eef28901f5af79f14a5c41728e` 已通过 `wt-guard.ps1` 检查并 `git merge --ff-only codex/plan-007-dev` 合入本地 `main`；`docs/specs/auto-shell.md`（SHA-256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`）核验无未批准偏差；主检出落地构建（`scripts/build-auto-os.ps1`）、窗口冒烟与 `autoscape_remote_app_package` 3/3 全部通过；已归档于 `docs/plans/archived/007-remote-app-package-feasibility.md`，清理回执见 §9。
 
 ## 9. 复审记录
 
@@ -113,6 +114,20 @@ Windows、AutoScape 现有 Auto 外壳、ACE/AGE 与原生宿主。未来探针�
 2026-11-27 · stage: review | review_scope: final | reviewer_identity/limitations: 同会话规划/执行复审（非独立会话；按冻结提交 b04d2ae11eb364eef28901f5af79f14a5c41728e 与实测输出核对；真机公网发布者/签名链不在本次受信回环 fixture 范围内） | plan_id: PLAN-007 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-007/auto-scape | branch: codex/plan-007-dev | reviewed_commit: b04d2ae11eb364eef28901f5af79f14a5c41728e | base_commit: d6a2fdb | dependency_revisions: auto-lang c2dc31a5, auto-ui 050d70bd, auto-web 0cfc7c78, auto-down 456c86a | spec_inputs: docs/specs/auto-shell.md (SHA-256 969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b, 无产品规范增量) | acceptance_results: AC-01 pass (本地/远程源码通过；远程字节码 AV 单元验证通过 + AGE 挂载接缝具名阻断), AC-02 pass, AC-03 pass | pending_closeout_gates: T-04 merge/archive/cleanup | findings: none | evidence: autoscape_remote_app_package 3/3 (4.77s; each <=10s) + autoscape_shell_navigation 21/21 (1.60s)，全部自 b04d2ae1 冻结基线复核 | next: merge
 
 2026-11-27 · stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 2 | from: review | to: merge | status: reviewed | outcome: pass | commit: b04d2ae11eb364eef28901f5af79f14a5c41728e | next: merge
+
+2026-11-27 · stage: merge | PLAN-007 r1 | outcome: delivered-pending-cleanup | completion_kind: delivered | prepared `reviewed b04d2ae11eb364eef28901f5af79f14a5c41728e` / spec `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` / delivery `b04d2ae11eb364eef28901f5af79f14a5c41728e` · landed `main` ff-only tip `b04d2ae11eb364eef28901f5af79f14a5c41728e` · canonical_verified `docs/specs/auto-shell.md` `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b`（无产品规范增量） · archive `docs/plans/archived/007-remote-app-package-feasibility.md` · next: landing_build_and_cleanup。
+
+- 主检出落地构建与 smoke 计时表（dev/debug，Windows x64）：
+
+| 落地检查项 | 结果（通过/失败/跳过） | 准备/构建 | 执行 | 总墙钟耗时 |
+|---|---|---|---|---|
+| `scripts/build-auto-os.ps1 -MirrorRoot D:/autostack -Offline` | exit 0（`target/debug/auto-scape.exe` SHA-256 `c5a3fc35850086a0af1853cf103c30533692fff4470b30eb0ff2dcdf0f41a10f`） | 2m 02s（cargo build） | — | 167.047s |
+| `.\target\debug\auto-scape.exe --script "2:newtab" --min-frames 8 --evidence ... --exit-on-script` | exit 0（`shell_kind: auto`, `tabs: 2`, `shutdown.done: true`, `errors: []`, `frames_rendered: 11`） | 复用上步二进制 | 3.301s | 3.301s |
+| `cargo test --offline --locked --target-dir D:\autostack\auto-scape\target -j 4 --test autoscape_remote_app_package -- --test-threads=1 --nocapture` | 3 passed, 0 failed, 0 ignored（`0.908s` / `0.642s` / `3.291s`，均 `<=10s`） | 4.16s（test 编译） | 4.85s | 9.365s |
+
+2026-11-27 · stage: merge | PLAN-007 r1 | checkpoint: cleaned | outcome: pass | delivery_commit `b04d2ae11eb364eef28901f5af79f14a5c41728e` | archive_commit `107de8dcca4e20f41f392ee89486f69c701ccc67`（archive SHA-256 `c190fd0de466abe640ac46a1ee000499004cade88340f1fb6b14af101b3757fc`） | spec_sha256 `969110ea92915191f131c12cf68822dde20380822de3b2ed95124ae5931c431b` | cleanup: `D:/autostack/.wt/scape-007/`（1 个实现工作树 + 4 个固定依赖检出）已过 `wt-guard.ps1` 并移除，`codex/plan-007-dev` 分支已删除，无未解决问题保留 | next: none
+
+2026-11-27 · stage: goal | plan_id: PLAN-007 | plan_revision: r1 | round: 3 | from: merge | to: done | status: archived | outcome: pass | commit: b04d2ae11eb364eef28901f5af79f14a5c41728e | archive_commit: 107de8dcca4e20f41f392ee89486f69c701ccc67 | next: done
 
 ## 10. 待澄清事项
 
