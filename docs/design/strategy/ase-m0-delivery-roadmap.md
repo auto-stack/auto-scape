@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-26 · r14 · 路线正文迁至 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
+> 2026-11-26 · r16 · 新增 [网络访问首批可行性验证](#43-网络访问首批可行性验证)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -13,7 +13,7 @@
 | AGE / AutoUI | UI/2D/3D 呈现、布局输入与设备资源；实际能力按各 owner 合同 |
 | ASE | 复用 ACE/AGE/通信/安装能力，组织应用身份、Provider、Realm/Session、AutoFrame、前后台绑定与生命周期 |
 | AutoScape | 消费 ASE 的浏览器产品；Gallery 是首个应用访问场景 |
-| AutoWeb | Design31 的网络应用体系/协议语境；其分发、安全与部署合同保留 |
+| AutoWeb | Design31 的网络应用交付及服务设计。`autoweb://` 仅指已交原型的兼容入口。 |
 | auto-web | 现有服务框架仓，提供 ASE 可消费的服务/HTTP 能力；不更名，不被 ASE 重新实现 |
 
 原文 AutoWeb Runtime 对应 ASE 内的共享应用运行时职责，本文新增总称而非全仓机械重命名。ASE 不成为另一套编译器、UI 引擎、RPC 框架或包管理器。本轮不创建独立 ASE 仓；M0 用语言仓独立实验 workspace 与 UI owner 的薄适配器验证，未来仓界单独决定。
@@ -113,6 +113,19 @@ flowchart TD
 
 没有“ASE 全部完成→ACE/AGE 才验收”的反向依赖。需要的最小公共能力在原967–981中交付，本批只实现消费适配和验证工具；发现需要扩展上游语义时修订原owner合同，不能在ASE复制实现。冻结已审分支仅在原合同允许时供准备，正式验收仍取已落地来源，不能借新集成分支跳过门。
 
+### 4.3 网络访问首批可行性验证
+
+003 已交付的 Auto 外壳作为共同基线。地址语义见 [Design31 §4.1](../31-autoscape-autoweb.md#41-scheme-分工) 和 [网络访问设计](../autoscape/autoweb-service-protocol.md)。`app://` 打开本地或远程应用，远程可交付 Auto 源码包和 ACE 字节码包。`add://` 直接读取 HTTPS 的 AutoDown 正文。普通网页由系统 WebView 显示，确认的 HTTPS AutoDown 响应可由原生视口渲染。历史兼容保留 1119 的证据和旧入口。
+
+| 计划 | 首批范围 | 实施排序与交付依赖 |
+|---|---|---|
+| [004 · Windows 系统 WebView](../../plans/004-system-webview-feasibility.md) | Windows 独立窗嵌入 WebView2 Evergreen，验证真实网页、输入、导航和退出。 | 可先验证，使用既有 Auto 外壳和 Windows 宿主。输出 005 所需的表面生命周期和 006 所需的响应接缝。 |
+| [005 · AutoOS 虚拟桌面合成](../../plans/005-autoos-webview-composition-feasibility.md) | 先查外部表面、裁剪、遮挡、坐标、焦点和关闭；有接缝就做真实网页同窗验证。 | 接口盘点可与 004 并行。真实合成需要 004 的结果及 AutoOS/AutoUI 可消费的表面接口。以 [AutoOS 075](../../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md) 的实际共享合成交付核对差额。 |
+| [006 · ADD 直读 AutoDown](../../plans/006-add-autodown-document-feasibility.md) | 直接文档、MIME 区分、原生渲染和旧收藏。 | `add://` 独立链路复用 1119 与现有 AGE/AutoUI 接缝，可先行。普通 HTTPS 与 WebView 的内容转交依赖 004，文档链路无需 005。 |
+| [007 · 远程应用包](../../plans/007-remote-app-package-feasibility.md) | 受信测试发布来源上的源码包和真实 ACE 字节码包接纳，验证现有应用会话与安全前置。 | 先查当前固定依赖。源码复用 ACE/AV 与 AGE 原生视口。二进制实证需适用的 ACE 公开制品生产、验证、装载及 AGE 兼容接口，按实际交付进入。无需 004、005 或整个 ACE/AGE M2 收尾。 |
+
+四项目前均为草案。正式启用虚拟桌面内的 WebView 以 005 的真实同窗结果为准。若需增加通用外部表面接口，005 应交给 AutoOS/AutoUI owner 形成独立任务。独立窗浏览和原生文档可按照各自证据继续排程。远程公网应用在 007 证明制品接纳路径后，还需后继发行和网络执行准入。
+
 ## 5. 接口准入与研究截止点
 
 每个接口进入实施前记录：主责仓/Plan/切片、版本/ABI/profile、落地SHA、实际验证入口和覆盖范围、关闭/取消语义、ASE消费点。以原Plan为权威，不在路线维护第二套完成勾选。frontmatter `depends_on` 表示涉及的Plan并集，局部消费前置由各Plan §5任务明确，不把切片描述误成整包已完成。
@@ -156,3 +169,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-11-26 r14 记录 [AutoScape 002](../../plans/archived/002-browser-toolbar-layout.md) 归档，以及 [AutoScape 003](../../plans/archived/003-native-shell-visual-design.md) 的界面参考和视觉适配草案。
 
 2026-11-26 r15 [AutoScape 003](../../plans/archived/003-native-shell-visual-design.md) 交付并归档：冷蓝灰页签带、靛蓝活动标记、Lucide 线性工具栏、分组浮层、卡片内源码入口与贴底状态栏落地；浅深主题、常规/窄窗独立窗口和 AutoOS 桌面协议已验。规范见 [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)。
+
+2026-11-26 r16 确认本地及远程 `app://`、`add://` 文档和普通网页三类路径。新增 004–007 可行性计划，登记 AutoOS 075 的实际接口依赖。当前仅更新设计和路线，计划均待启动。

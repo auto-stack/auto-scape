@@ -1,6 +1,6 @@
 # 31 — AutoScape / AutoWeb：Auto 原生浏览器与统一应用寻址运行时
 
-> 2026-11-20 专题设计：[AutoScape 浏览器外壳](autoscape/browser-shell.md)核对现有原生窗口并定义七个界面区域。[AutoWeb 服务与访问协议](autoscape/autoweb-service-protocol.md)在 HTTPS 上定义原生资源发现、验证和服务绑定，包含待评审的 `autoweb://` 原生专用地址写法。
+> 2026-11-26 网络访问设计更新。[AutoScape 浏览器外壳](autoscape/browser-shell.md)核对现有原生窗口并定义七个界面区域。[AutoWeb 服务与访问协议](autoscape/autoweb-service-protocol.md)定义 HTTPS 下的内容路由、远程应用接纳和服务绑定。`autoweb://` 是 PLAN-1119 的旧原型入口，网络访问的新设计见 §4.1、§9 和 [ASE 实施路线](strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证)。
 
 > 2026-11-12 ASE 命名/首批规划：**Auto Scape Engine（ASE）** 为包括前后台技术的整体框架，AutoScape 保留为浏览器产品名；共享应用运行时归 ASE，AutoWeb 网络体系及 auto-web 服务仓职责保留。新增 [ASE M0 路线](strategy/ase-m0-delivery-roadmap.md)与 PLAN-1020–1023：基线→无窗口AV→文字嵌入→交互会话，按 ACE/AGE 最小正式接口进入，不等整个 M2，也不先实现完整旧引擎版。本轮仅规划，未施工。
 
@@ -10,7 +10,7 @@
 
 > 2026-10-29 命名/首期仓界补充：[Design50](../../../auto-lang/docs/design/50-autoweb-service-framework-and-repo-boundaries.md)规划auto-web独立服务框架仓，首期承接现有HTTP合同、生成与运行链；这是本生态的服务端子域，不提前启动本文浏览器、Realm/沙箱、分发或远程运行。当前仅设计，实施排在884、887后，885及应用原合同不增加迁仓前置。
 
-## v0.6 当前阶段合同（2026-10-16）
+## v0.6 阶段合同（2026-10-16 历史基线）
 
 本版以调研/有限原型为主；下文M1/M2施工图是候选设计，不代表全部已经实施或全部升格为发布门禁。总体阶段见[矩阵](../../../auto-lang/docs/roadmap-v0.6.md#7-v06路线阶段与拆分边界矩阵2026-10-16)。
 
@@ -37,10 +37,7 @@
 
 ## 1. 核心定义与设计原则
 
-**AutoScape** 是 AutoOS 面向本地、网络与未来远程应用的统一浏览器 Shell。它以 **AutoWeb Runtime**
-为底座，原生加载 AutoUI / AutoDown（抛弃 HTML/CSS/JS），并通过 `app://`、Intent、AppResolver、
-AppProvider 与 AutoFrame，把"网站、应用、嵌入式应用和远程应用"统一到同一套
-AppRealm / AppSession 模型中。
+**AutoScape** 是 AutoOS 的浏览器。Auto 外壳持有地址栏、页签、菜单与收藏。应用页签经 ASE Resolver、Provider 和 AutoFrame 启动独立 AppRealm/AppSession。AutoDown 文档使用原生文档视口。普通 HTML 网页由系统 WebView 呈现。三种内容共用外壳和导航生命周期，各自持有执行、输入与存储边界。
 
 > **设计原则**：URI 表示"是什么"；Intent 表示"要做什么"；Provider 表示"在哪里、如何运行"。
 > **应用身份不随 VM、EXE、RenderQueue 或远程执行方式变化。**
@@ -117,8 +114,9 @@ URI scheme；不再通过 Host 合并子 App 源码/合并后端实现嵌入。
 
 | Scheme | 语义 | 示例 |
 |---|---|---|
-| `https://` | Internet 网络资源 / AutoWeb Deployment | `https://demo.example/003-converter/` |
-| `app://` | 稳定逻辑应用身份 | `app://auto.image-viewer/` |
+| `http://` / `https://` | 普通网络页面交系统 WebView。HTTPS 顶层响应明确为 AutoDown 时转原生文档视口。 | `https://docs.example.org/guide` |
+| `app://` | 应用身份及启动入口。解析本地登记或明确的远程发布来源。 | `app://auto.image-viewer/`、`app://apps.example.org/converter/` |
+| `add://` | AutoDown Document。映射到等价 HTTPS 地址，直接读取 AutoDown 正文。 | `add://docs.example.org/guide` |
 | `auto://` | AutoOS 系统资源 | `auto://settings/display` |
 | `file://` | 本地文件资源 | `file:///E:/Photos/a.jpg` |
 | `resource://` | Capability-backed 临时资源 | `resource://session/8dd7…` |
@@ -126,6 +124,8 @@ URI scheme；不再通过 Host 合并子 App 源码/合并后端实现嵌入。
 官方 namespace 保留 `auto.*`（`app://auto.image-viewer/`、`app://auto.settings/`）；第三方可用
 `vendor.app` 形式，唯一性最终结合签名发布者身份解决。`app://auto.settings/display` 中
 `auto.settings` 是 App Identity，`/display` 是 App Route。
+
+Resolver 保留显式本地身份及路由，远程按明确的发布地址或登记取得 HTTPS 来源。`app://apps.example.org/converter/` 是候选远程地址形状，authority 与应用路由的判定由 [007](../plans/007-remote-app-package-feasibility.md) 验证。未登记本地身份直接报错，避免把本地拼写错误变成网络访问。页面与应用的来源分别按各自的授权和数据根隔离。
 
 ### 4.2 URI 是名词，Intent 是动词
 
@@ -282,13 +282,13 @@ AutoScape 本身是**普通 AutoUI 应用**（薄 Shell）；核心 App loading 
 
 | 组件 | 职责 |
 |---|---|
-| Omnibar | 接受 `https://`/`app://`/`auto://`/`file://`、搜索词、App 名与命令；统一进 Resolver |
+| Omnibar | 接受 `http://`、`https://`、`app://`、`add://` 及既有地址类型，经统一入口分派给各自的 Resolver 或 handler。 |
 | Tab Strip | Top-Level BrowsingContext 容器 |
 | Navigation | Back/Forward/Reload/Stop；与 BrowsingContext history 绑定 |
 | Permission UI | AppRealm 权限、资源授权、跨 Realm 请求 |
 | Downloads / Resources | 网络下载与 capability resource 管理 |
 | DevTools | VTree、Realm、ServiceBinding、网络、VM、RenderQueue、消息通道与性能分析 |
-| Legacy Web Handler | `text/html` 等交系统 WebView/Chromium/WebKit |
+| 网页视口 | 普通网页交系统 WebView，Windows 先验 WebView2 Evergreen。AutoDown 使用原生视口。 |
 
 Omnibar 与 AutoOS Launcher 最终共享同一 Universal Resolver：Launcher 偏应用/命令，AutoScape 偏
 导航/历史，底层 URI/Intent 语义一致。
@@ -312,11 +312,16 @@ Omnibar 与 AutoOS Launcher 最终共享同一 Universal Resolver：Launcher 偏
 转译。AutoScape 让 Auto 生态拥有"无需宿主框架"的直达入口，a2r 保证传统 Web 兼容——这正是
 "动静结合第一优势"在客户端侧的体现。
 
-### 9.2 一个 URL 首先定位 Application Deployment
+### 9.2 远程应用的应用包与部署描述
 
-`https://demo.example/003-converter/` 不应理解为"某前端文件路径"，而解析为一个 Application
-Deployment：AutoWeb Runtime 取 Deployment Descriptor → frontend artifact、assets、logical
-services、版本、权限要求。
+从远程 `app://` 导航得到受验证的发布地址，通过 HTTPS 下载应用。应用包可采用两种形态。
+
+- **Auto 源码包**包括 Auto 源码、AGE 界面声明以及构建所需的包闭包。由 ACE 的公开源码编译路径进入应用运行时，AGE 挂载界面。
+- **ACE 字节码包**由 ACE 的正式制品工具产生。客户端经公开入口验证和加载字节码，再按同一应用会话与 AGE 界面对接。具体格式、目标、profile、ABI 和 AGE Schema 以 ACE/AGE 公开接口实证为准。
+
+远程发布可以用部署描述提供应用 ID、发行版本、制品候选、摘要、兼容信息、权限及逻辑服务。宿主依来源和发布者校验、运行隔离及兼容性决定接纳。远程和本地即使 app ID 文本相同，也各自按来源确定权限和数据根。接纳前的 URL 解析和下载不创建 AppSession。
+
+`add://` 和普通 HTTPS 文档属于网页导航。AutoDown 响应直接承载文档正文，部署描述留在应用分发链及 PLAN-1119 的兼容入口。
 
 ### 9.3 前端只依赖 logical service
 
@@ -344,10 +349,11 @@ let result = Converter.convert_temperature(20, Celsius, Fahrenheit)
 Typed RPC 由编译器自动生成序列化、版本校验、错误模型与 a2r 的 TS/Rust stub；低层 HTTP/fetch 仍在
 但不应成为 Auto App 调自身后端的主路径。
 
-### 9.5 兼容传统 HTML Web
+### 9.5 网页内容选择与系统 WebView
 
-按 Content-Type / handler 路由：Auto 内容进 AutoWeb Runtime，`text/html` 进系统 WebView。a2r 提供
-反向兼容（同一 Auto 源生成传统 Vue/HTML 形态）。第一阶段不自研 HTML engine。
+普通 `http://`、`https://` 交系统 WebView。收到已确认的顶层 HTTPS `text/vnd.autodown` 表示时，转交原生只读 AutoDown 视口。服务器可以在同一 HTTPS URL 用 `Accept` 和 `Content-Type` 提供 HTML 或 AutoDown，并用 `Vary: Accept` 分开缓存。AutoScape 的普通网页请求和切换 handler 的实际接缝由 [004](../plans/004-system-webview-feasibility.md) 与 [006](../plans/006-add-autodown-document-feasibility.md) 一起验证。
+
+Windows 首先用 WebView2 验独立窗口。AutoOS 虚拟桌面的网页表面另由 [005](../plans/005-autoos-webview-composition-feasibility.md) 核实合成、层级、焦点和资源释放。共享合成与窗口生命周期归 AutoOS/AutoUI，应用及 AutoDown 原生视口消费现有 AGE 接缝。
 
 ## 10. 远程 AutoOS 演进方向（语义远程桌面）
 
@@ -406,7 +412,9 @@ App/Service 语义，仅替换 Resolver/Deployment backend。
 | 15 | Legacy HTML handler | ❌ 缺 | 系统 WebView 桥接（中，可后置） |
 | 16 | RemoteProvider 语义流 | 🟡 雏形 | 508 WS DrawList 流已验证；VTree patch/hybrid surface 桌面化（大，远期） |
 
-## 13. 分期路线（融入版重排；v0.6 建议范围 = M1 + M2-lite，计划分解见 §14）
+## 13. 分期路线（历史设计；v0.6 原建议为 M1 + M2-lite）
+
+当前网络访问与浏览器可行性排程以 [ASE 路线 §4.3](strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 为准。以下阶段及 §14 任务图保留早期路线背景。
 
 原稿 MVP 八步保留为骨架，按本地差距重排为三里程碑：
 
@@ -442,7 +450,7 @@ App/Service 语义，仅替换 Resolver/Deployment backend。
 **明确不做**（v0.6）：细粒度 capability/签名、Typed RPC、内容协商 fallback、legacy HTML、
 RemoteProvider 产品化（技术预览除外）。
 
-## 14. 落地计划分解（v0.6 施工图——下次启动照此拆 plan，无需回翻会话）
+## 14. 历史落地计划分解（v0.6 原施工图）
 
 > **本节性质**（用户 2026-09-20 裁定：先行记录、暂不立项）：v0.6 = M1 + M2-lite 共 **七个计划
 > P-A..P-G** 的依赖图、各自步骤、本地锚点与验收要点。下次启动时逐个走 `/auto-plan:new`，
@@ -548,18 +556,18 @@ E≈2–4 / F≈2–3 / G≈2–3；合计 ~14–24 周，双轨并行三个月�
 
 ## 15. 待决问题
 
-原稿八问照录 + 融入版新增四问：
+保留早期问题，并更新本轮已明确的分工。
 
 - 第三方 namespace 唯一性与签名规则（vendor.app 是否足够，还是 publisher identity 参与解析）；
 - AppRealm/AppSession 复用规则（单例/多实例/per-document 由 Manifest 如何声明）；
-- 网络 AutoUI artifact 发布格式：源码、AST/bytecode、VTree template，还是多 representation 协商；
-- AutoWeb Origin 定义：沿用 scheme+host+port，还是叠加 logical app identity；
+- 网络 Auto 应用支持源码包和 ACE 字节码包。格式、制品选择与兼容性由 007 核对。
+- 普通网页和网络文档沿 HTTPS 来源。远程应用另外核对发布者与应用身份，正式映射由 007 核对。
 - ServiceBinding/Typed RPC 的版本协商、错误模型、authentication context；
 - NativeProvider 的 RenderQueue 协议如何表达 route、Intent、window lifecycle 与 surface attachment
   （本地注：v1.11 表面 z 平面声明与 v1.12 采纳协议已是部分答案）；
 - AutoFrame detach 时 Session 迁移还是重新绑定 Context；跨进程/远程下如何保持状态
   （本地注：L2/L3 迁移语义可复用）；
-- Legacy HTML Tab 与 AutoWeb Tab 的统一 history/downloads/permissions/DevTools 体验。
+- WebView、原生 AutoDown 文档和应用页签统一历史与收藏的细节。下载、权限及 DevTools 的产品范围另定。
 - **（新增）AutoFrame 与 VirtualWindow 是否同一 primitive**：固定 rect 嵌入容器是否就是虚拟窗的
   特化形态，还是独立轻量容器？裁定影响 462 机制的复用面与 AutoFrame 实现成本。
 - **（新增）合并单 VM 形态是否保留为 dev 快速路径**：PLAN-662 的快启动优化建立在合并编译产物缓存
@@ -575,8 +583,8 @@ E≈2–4 / F≈2–3 / G≈2–3；合计 ~14–24 周，双轨并行三个月�
 
 | 章节 | 应定义内容 |
 |---|---|
-| Deployment Descriptor | URL→App Deployment 解析格式；frontend artifact、assets、services、version、runtime requirements |
-| HTTP / Content Negotiation | AutoUI/AutoDown media type、Accept、HTML fallback、a2r representation |
+| Deployment Descriptor | 远程 app 发布描述。源码/字节码候选、资源、服务、发行版本和运行时要求。 |
+| HTTP / Content Negotiation | HTML 与 AutoDown 响应媒体类型、Accept 和 Vary。 |
 | ServiceBinding / Router | logical service 名、物理 endpoint、same-app authentication、dev/prod mapping |
 | Typed RPC | IDL、序列化、版本、错误、streaming、取消、超时 |
 | Origin / Session / Auth | AppRealm 与网络 Origin 的关系；Cookie/token/session；跨 Realm 调用策略 |
@@ -591,8 +599,4 @@ E≈2–4 / F≈2–3 / G≈2–3；合计 ~14–24 周，双轨并行三个月�
 
 ## 17. 结论
 
-AutoScape 最重要的价值不是"做一个能渲染 AutoUI 的浏览器"，而是把 AutoOS 的本地应用、网络应用、
-嵌入式应用与远程应用统一到同一寻址和运行模型：URI 定位身份/资源，Intent 表达动作，AppResolver
-决定 Handler，AppProvider 决定执行方式，AppSession 抹平 VM 与 EXE，AutoFrame/Tab 只是
-BrowsingContext 的不同宿主。这套模型先在 Launcher 和 UI Gallery 跑通（M1），再向 HTTPS AutoWeb
-扩展（M2），AutoScape 无需以"重造浏览器"为起点，自然长成 AutoOS 的网络应用入口。
+AutoScape 提供统一地址栏与页签体验。ASE 通过应用身份和 Provider 打开本地及远程应用，原生文档视口渲染 AutoDown，系统 WebView 显示普通网页。首批按 [ASE 路线 §4.3](strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证) 验证这三类内容和 AutoOS 同窗合成，后续产品工作按可行性结论与实际接口交付排程。

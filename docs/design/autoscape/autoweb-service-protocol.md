@@ -1,60 +1,38 @@
-# AutoWeb 服务与访问协议
+# AutoScape 网络访问与 AutoWeb 服务设计
 
-> 2026-11-20 · v1 草案，待评审。面向 AutoScape、AutoFrame 和 CLI，定义如何寻址、下载并验证 Auto 原生内容，以及如何绑定其服务。沿用 [Design 31 §9、§16](../31-autoscape-autoweb.md) 的域边界。
-> [PLAN-1119](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) 已于 2026-11-23 归档 8/8。Windows 真窗已接入受控 HTTPS、`autoweb://` 别名、只读 AutoDown、同源校验、条件缓存和导航取消。实际媒体类型、取消边界和文档支持范围见 [HTTPS 只读导航规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)。下文仍包含尚未实施的远程制品与服务设计。
+> 2026-11-26 · 设计更新。普通网页、AutoDown 文档和远程应用复用标准 HTTP/HTTPS，按内容类型和启动意图区分。以下为目标设计，执行顺序见 [ASE 路线](../strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证)。
+> [PLAN-1119](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) 已于 2026-11-23 归档 8/8。Windows 真窗已接入受控 HTTPS、`autoweb://` 别名、只读 AutoDown、同源校验、条件缓存和导航取消。实际媒体类型、取消边界和文档支持范围见 [HTTPS 只读导航规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)。该归档仍是已交现状，保留旧别名与部署描述的兼容验证范围。
 
 ## 1. 地址和传输
 
-AutoWeb v1 定义服务端如何描述和交付 Auto 应用、AutoDown 文档、资源和逻辑服务。服务器使用 HTTPS。AutoScape 通过 HTTP 内容协商决定请求何种表示，沿用已有的域名、证书、反向代理和缓存机制。HTTP 请求方法、状态码和默认端口由 HTTP 层处理。[HTTP 语义 RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html)、[HTTP 缓存 RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)。
-
-| 地址 | 语义与处理 |
+| 地址 | 处理方式 |
 |---|---|
-| `https://demo.example/gallery/` | 正式发布、分享和导航用的服务器地址。AutoScape 请求 AutoWeb 表示；站点若也提供 HTML，可供原有 Web 客户端访问。 |
-| `autoweb://demo.example/gallery/` | 可选的 Auto 原生专用地址写法，待评审。客户端先解析并校验，再映射到同一 host、有效 port、路径与查询的 `https://` 地址；省略端口使用 HTTPS 默认端口。只接受 AutoWeb 表示，服务器未提供时显示明确错误。 |
-| `app://auto.demo.clock/` | 稳定的应用身份，由本地 Registry/Resolver 查找。网络端返回相同 app ID 时仍是一个独立的网络来源。 |
-| `auto://settings/display` | AutoOS 内部路由和资源，按系统授权 Resolver 处理。 |
+| `http://` / `https://` | 普通网站交系统 WebView。确认 HTTPS 顶层响应是 `text/vnd.autodown` 时转入原生 AutoDown。HTTP 普通网页在界面标明不安全。 |
+| `add://docs.example.org/guide` | AutoDown Document。解析后按等价 `https://docs.example.org/guide` 请求，原生渲染 AutoDown 正文。 |
+| `app://auto.demo.clock/` | 打开稳定的本地应用身份，由 Registry/Resolver 解析。 |
+| `app://apps.example.org/clock/` | 示例远程应用地址。Resolver 从明确的发布来源经 HTTPS 下载 Auto 源码包或 ACE 字节码包。 |
+| `autoweb://` | 1119 原型兼容入口，保留其旧只读部署描述路径。 |
 
-发布者只在 HTTPS 配置监听。可选别名使用与 HTTPS 地址相同的网络来源、缓存隔离和 TLS 校验，规范地址用于复制链接；如果用户明确选了「原生专用」，历史和收藏另保存该打开方式。别名应由解析后的 URL 构造，而不是对用户输入做全局字符串替换。域名、端口与重定向沿标准 URL 解析；拒绝带 userinfo 的地址。片段仅用于已打开内容内部跳转，不发给资源或服务端点。[URL Standard](https://url.spec.whatwg.org/)。
+`add://` 与远程 `app://` 使用标准 HTTPS 传输、证书和缓存。根据已解析 URL 构造实际请求。片段留给客户端，用户信息不参与可导航地址。解码、重定向、缓存和来源身份沿各自 handler 的边界执行。[HTTP 语义 RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.html) · [URL Standard](https://url.spec.whatwg.org/)。
 
-## 2. 发布与发现
+## 2. 文档响应和远程应用发布
 
-导航请求发往用户输入的 URL，首选版本化的部署描述。服务器通过明确的 `Content-Type` 声明响应；若同一 URL 还提供传统 HTML 或其他表示，响应带 `Vary: Accept`。普通 HTTPS 导航若具备 HTML 转交能力，可在 `Accept` 中加入优先级较低的 `text/html`。下例为原生专用请求，媒体类型和字段是拟定合同。
+### 2.1 AutoDown 文档
 
-```http
-GET /gallery/guide/ HTTP/1.1
-Host: demo.example
-Accept: application/vnd.autoweb.deployment+json
-```
+专用 `add://` 请求声明 `Accept: text/vnd.autodown`。服务可以直接返回 `200 OK`、`Content-Type: text/vnd.autodown; charset=utf-8` 和 AutoDown 正文。若同一路径还提供 HTML，服务按 `Accept` 选择表示，并发 `Vary: Accept`。正文入口无新增格式定义。内容类型错误、TLS 失败、取消、超限和只读准入失败均有独立导航结果。
 
-```http
-HTTP/1.1 200 OK
-Content-Type: application/vnd.autoweb.deployment+json
-Vary: Accept
-Cache-Control: max-age=60
-ETag: "guide-v1"
-```
+普通 HTTP/HTTPS 的 HTML 由 WebView 处理。普通 HTTPS 响应转交以已确认的实际顶层媒体类型为准。首批验证由 WebView 回调和响应体归属决定怎样交接，考虑重定向、Cookie 与缓存。每个网页先额外请求一次探测的方式会增加负载，也可能得到与 WebView 不同的认证结果。已保存的旧 HTTPS 收藏和 `autoweb://` 以旧 1119 路径做迁移样本。
 
-```json
-{
-  "protocolVersion": 1,
-  "appId": "auto.demo.guide",
-  "release": "1.0.0",
-  "title": "Gallery 指南",
-  "entry": {
-    "kind": "autodown",
-    "href": "./guide.ad",
-    "sha256": "<64 hex characters for the resource bytes>"
-  },
-  "assets": [],
-  "services": []
-}
-```
+### 2.2 应用包与部署描述
 
-- `protocolVersion` 是描述格式版本，`release` 是发行版本。v1 以 UTF-8 JSON 传递，检查必需字段、重复字段名、媒体类型和支持的版本。入口与资源声明 URI、种类和 SHA-256，以最终匹配的描述 URL 为相对解析基准。资源验证包含 HTTP 媒体类型与声明种类的匹配。摘要覆盖 HTTP 内容编码解码后交给应用验证的字节。客户端按明确的读取上限约束解码后大小、资源数量和请求期限。
-- 第一阶段只接同源的只读 AutoDown 表示或受信测试用的可检查资源。HTTPS 明确返回 HTML 时，普通 HTTPS 导航可提示交给已有 Web handler；原生专用地址报告不支持。未知类型、错误描述版本、完整性失败或网络错误各有状态，不按扩展名猜测，也不把错误的内容交执行器。
-- AutoUI 应用激活阶段使用 `kind: autoui`，描述必须附目标、ACE profile、ABI、AGE Schema 与所需能力，并喂给公开制品验证/装载入口。真实网络执行须同时具备发布者/签名验证、权限及沙箱边界、可校验回收和明确缓存更新策略。哈希确认下载内容与描述相符；发布者校验和隔离负责能否运行该内容。制品表示单独按 ACE/AGE 已交格式冻结。
+远程 `app://` 的候选发布地址提供应用制品，可附部署描述供选择和校验。描述可以声明应用身份、发布者、版本、制品地址及摘要、ACE profile/ABI、AGE Schema、所需能力和逻辑服务。正式制品格式、表述和候选选择规则在 [007](../../plans/007-remote-app-package-feasibility.md) 绑定实际 ACE/AGE 公共入口。
 
-HTTP `404` 表示该地址没有目标，`406` 表示该服务器未提供客户端可接受的表示，`5xx` 表示服务端失败。状态栏把它们分别显示为目标不存在、该内容类型不可用、服务器错误；成功的 HTTP 状态后仍须完成描述和资源验证。网络状态到浏览器状态的映射沿 [HTTP 状态码语义](https://www.rfc-editor.org/rfc/rfc9110.html#name-status-codes)。
+| 制品 | 接纳链 |
+|---|---|
+| Auto 源码包 | 获取源码闭包和 AGE 界面声明，经 ACE 公开编译、验证及宿主接口启动应用。 |
+| ACE 字节码包 | 获取预编译字节，校验发布来源、完整性及运行时兼容，经 ACE 公开验证与装载接口启用，AGE 挂载其应用界面。 |
+
+首批使用受信且可重放的测试发布来源。公网执行依赖发布者认证、权限、编译/运行隔离、资源限额和缓存更新；字节下载成功与真实应用接纳分别验收。保留首批只读文档原型的 JSON 格式和证据，应用分发格式以后继实证冻结。
 
 ## 3. 服务绑定
 
@@ -71,16 +49,17 @@ HTTP 框架和服务端路由归 auto-web；语言类型和制品验证归 ACE�
 
 ## 4. 来源、安全与缓存
 
-- 使用最终的规范 HTTPS origin（scheme、host、有效 port）划分网络权限；app ID 进一步区分同源的不同应用。由客户端从解析和受验证的会话真值建立来源，描述中的 app ID 或容器标题不能变更来源。别名、HTTP 重定向与描述中的 URL 解析均接受同一套校验。只读首版自动请求限同源 HTTPS，拒绝降级、跨源跳转，以及描述尝试访问本地文件或系统地址。跨来源导航走独立的显式浏览器导航与授权。
+- 使用最终的规范 HTTPS origin（scheme、host、有效 port）划分网络权限；app ID 进一步区分同源的不同应用。由客户端从解析和受验证的会话真值建立来源，描述中的 app ID 或容器标题不能变更来源。别名、HTTP 重定向与描述中的 URL 解析均接受同一套校验。原生文档与应用制品首批自动请求限同源 HTTPS，拒绝降级、跨源获取和本地文件或系统地址。普通网页由 WebView 处理标准 Web 导航，页面不继承 ASE 应用权限。
 - 描述沿标准 HTTP 验证器更新。匹配原地址与请求表示的有效描述可用 `If-None-Match` 验证；`304` 复用该条已缓存的有效表示，再检查当前策略及制品有效性。HTTP `Cache-Control`、`Vary` 和权限条件按原语义处理。制品缓存按内容摘要查找字节，按发布者/来源、目标、profile/ABI/Schema、能力重新决定装载资格。新版本先验证完整内容再原子切换，失败不覆盖之前已验证的版本。本地与远程数据根分开。
 - 一次导航拥有取消句柄和页签代次。按阶段记录解析、请求、描述验证、资源验证和呈现/激活结果；停止、同页签重新导航或关页会取消没有其他使用者的在途请求。切换页签后其余完成只更新原页签的合法状态，呈现仍由选中页签决定。首次连接和缓存重验证分别验收。离线运行、跨源服务授权、流式 RPC、远程语义帧及完整安装/更新另有各自能力合同。
 
 ## 5. 验证顺序
 
-| 阶段 | 可证明的结果 | 进入条件 |
-|---|---|---|
-| 本地外壳 | 地址栏解析已登记的应用，打开真实页签、收藏和历史 | 复用 ASE 已交原型、已验的原生显示及输入接口。见 [外壳设计](browser-shell.md)。 |
-| HTTPS 只读访问 | 一台测试 HTTPS 服务器返回真实部署描述，由 AutoScape 在独立页签打开同源 AutoDown 文档。观测二次访问的条件验证、缓存命中、普通 HTTPS 与原生专用打开方式，并用坏证书、错媒体、坏描述、越界资源和迟到请求做反例。 | 真实 HTTPS 客户端/服务、证书验证、受约束的文档渲染、版号与读取上限。 |
-| 原生制品与服务 | 已验证应用从服务器下载并挂载，读取同源 typed 服务；错误或超时不串页，更新与关闭有证据。 | ACE/AGE 正式制品与公共嵌入、签名/来源校验、隔离和权限、服务接口。可写服务追加身份认证与恢复验收。 |
+| 验证切片 | 首批要回答的问题 |
+|---|---|
+| [004 · Windows 系统 WebView](../../plans/004-system-webview-feasibility.md) | 普通 HTTP/HTTPS 在独立窗口内能否与 Auto 工具栏、输入、历史和页签共存。 |
+| [005 · AutoOS 合成](../../plans/005-autoos-webview-composition-feasibility.md) | 网页表面是否能服从虚拟桌面的层级、裁剪、焦点与关闭。可先盘点接口，真实合成需 004 的表面证据。 |
+| [006 · ADD 直读](../../plans/006-add-autodown-document-feasibility.md) | 原生渲染直接返回的 AutoDown 正文，以及普通 HTTPS MIME 转交和旧书签兼容。直读可独立验证，普通 HTTPS 联验依赖 004。 |
+| [007 · 远程应用包](../../plans/007-remote-app-package-feasibility.md) | 源码包与真实 ACE 字节码包从下载到受检接纳和真实会话的公开路径及缺口。 |
 
-只读原型已独立交付。1111 的本地 Todo 绑定仍按其本地服务合同推进。后续网络制品与服务接入各自固定客户端接口、服务端版本和失败语义。
+1111 的本地服务继续按原合同运行。首批计划验证网页与应用的接缝，全量远程发行或业务服务待公用接口和接纳条件明确后再规划。

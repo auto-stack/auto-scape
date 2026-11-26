@@ -9,6 +9,12 @@
 > 2026-11-20 · 设计草案。基于 [Design 31 §8](../31-autoscape-autoweb.md) 和 ASE 已交付的原生会话。网络地址和服务见 [AutoWeb 访问协议](autoweb-service-protocol.md)。
 > [PLAN-1118](../../../../auto-lang/docs/plans/archive/1118-autoscape-native-browser-shell.md) 已归档 8/8，交付 Windows 真窗七区、地址导航、页签历史和收藏持久化。[PLAN-1119](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) 已复用外壳接通 HTTPS 只读文档。当前入口与已验范围见 [本地外壳规范](../../../../auto-lang/docs/specs/ase/local-browser-shell.md) 和 [HTTPS 只读规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)。
 
+## 网络页签与原生内容
+
+AutoScape 的地址栏、页签、历史、收藏与菜单由 Auto 外壳统一管理。ASE Provider 打开本地或下载后的远程 `app://` 应用。原生文档视口读 `add://` 返回的 AutoDown 正文。普通网页落在系统 WebView 内容区，Windows 首验 WebView2 Evergreen。HTTPS 顶层响应确认是 AutoDown 时走原生文档视口。具体地址、媒体类型与来源规则见 [网络访问设计](autoweb-service-protocol.md)。
+
+应用和文档继续复用已有 AGE 原生视口。Windows 独立窗口先核系统 WebView 子视图的真实输入、回调与层级。AutoOS 桌面模式目前由 broker 合成 DisplayList v2，网页表面需另验层级、裁剪、DPI、焦点与关窗。独立窗口的成功可作为对照。默认虚拟桌面的正式 Web 入口取决于 [005 的真实合成证据](../../plans/005-autoos-webview-composition-feasibility.md)。委派给 WebView 的网页权限与 ASE 应用能力各自隔离。
+
 ## 1118 之前的验证窗口
 
 ASE 已有实际运行的 Windows 原生窗口。AutoUI 的 `ase_m0_sessions_window` 通过 Iced 打开名为「ASE M0 交互会话」的窗口，从显式登记的应用文件打开实例。窗口可以打开 Counter 和 Clock，切换或关闭会话，呈现选中的应用及业务输入。1109 通过了真窗自动验收，包括焦点、resize、切换校时和关窗资源释放。该入口是原型验证工具，界面主要是打开按钮、会话页签和内容区。来源：[窗口入口](../../../../auto-ui/crates/auto-ui-runtime/examples/ase_m0_sessions_window.rs)、[窗口视图](../../../../auto-ui/crates/auto-ui-runtime/src/ui/ase_m0_sessions.rs)、[1109 交付记录](../../../../auto-lang/docs/plans/archive/1109-ase-clock-tab-lifecycle.md)。
@@ -46,7 +52,7 @@ ASE 已有实际运行的 Windows 原生窗口。AutoUI 的 `ase_m0_sessions_win
 
 - **AutoScape** 用普通 AutoUI 描述菜单、导航工具、页签、收藏和状态。窗口、布局、焦点与内容嵌入消费 AGE / AutoUI 公共宿主能力。外壳持有“哪个页签打开什么”及浏览器配置。
 - **ASE** 消费导航意图，从 AppResolver 得到应用或文档目标，再用相应 Provider 激活。可视结果经 AutoFrame 提交到当前页签。沿用 1106/1109 的增量执行、选中车道和代次撤销。真实的包级会话、通用挂载和导航接口按各自已交付的范围接线，窗口原型内的状态读数保留为诊断入口。
-- **地址、收藏、历史使用同一导航入口。** 首切片接受已注册的根 `app://` 地址和可解析的本地应用名。未登记地址返回可重试的解析错误。后续按协议接入 `https://`。`auto://` 与 `file://` 由各自公开 Resolver 与授权能力接入。
+- **地址、收藏、历史使用同一导航入口。** 首切片接受已注册的根 `app://` 地址和可解析的本地应用名。未登记地址返回可重试的解析错误。1119 接入 HTTPS 的只读原型。新的普通网页与原生文档路径见本篇「网络页签与原生内容」。`auto://` 与 `file://` 由各自公开 Resolver 与授权能力接入。
 - **导航有待提交和已提交两种状态。** 加载完成并确认目标应用或文档可呈现后，一次提交页签标题、规范地址、返回/前进记录和视口。地址栏在编辑时显示输入，失焦后显示已提交来源。失败保留已提交来源，单独展示失败的请求与重试入口。快速 A→B→A、停止和关页均使旧请求失效，旧完成无法覆盖新页签。
 - 页签的标题、图标、地址和历史是轻量元数据。新建页签或查看 Gallery 目录只载入元数据、图标与文档入口。当前真实应用会话仍沿已验上限和显式回收策略运行；超过原型资源上限时提示关闭或明确重开。切回仍驻留的页签复用同一会话，Clock 按已验证规则恢复。地址、权限提示与菜单由浏览器外壳控制，应用内容只在其 AutoFrame 内接收输入。收藏按本地浏览器配置持久化，独立于应用数据根。
 
@@ -54,6 +60,6 @@ ASE 已有实际运行的 Windows 原生窗口。AutoUI 的 `ase_m0_sessions_win
 
 1. 在一个真窗口接齐七个区域，先用现有 Counter、Clock 和轻量 Gallery 首页。打开一个本地应用至少支持地址栏、目录和收藏三条真实入口。
 2. 验收后退、前进、刷新/停止、同 app 独立页签、切换/关闭、收藏重启保留，以及坏地址、迟到完成和上限。检查键盘焦点、窄窗布局和自动真窗输入。业务结果、状态释放和应用装载次数仍写入运行证据。
-3. 外壳可先设计和接现有本地接口。1111 的后端验证与外壳可分别推进；1112 在实际原生包和前后台调用接口交付后提供 Todo 内容。网络外壳先消费只读服务器资源，远程可执行应用和服务按 AutoWeb 协议的进入条件接入。
+3. 外壳可先设计和接现有本地接口。1111 的后端验证与外壳可分别推进；1112 在实际原生包和前后台调用接口交付后提供 Todo 内容。1119 已验证首个只读服务器资源。远程应用下载、普通网页和直接读取 AutoDown 按新一轮可行性计划验收。
 
 首期验收成功的产品证据是七区可操作的本地浏览器，以及实际原生应用挂载。网络验收另按 [AutoWeb 访问协议](autoweb-service-protocol.md)。
