@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Clone, Debug)]
 pub struct WebViewProbeOptions {
     pub enabled: bool,
+    pub desktop_mode: bool,
     pub profile_dir: PathBuf,
     pub runtime_dir: Option<PathBuf>,
     pub spki_pin: Option<String>,
@@ -52,6 +53,7 @@ impl Default for WebViewProbeOptions {
     fn default() -> Self {
         Self {
             enabled: false,
+            desktop_mode: false,
             profile_dir: PathBuf::new(),
             runtime_dir: None,
             spki_pin: None,
@@ -184,10 +186,12 @@ struct TabComHandle {
 
 #[derive(Default)]
 struct ProbeReport {
+    desktop_mode: bool,
     webview_created: bool,
     init_phase: String,
     runtime_version: Option<String>,
     runtime_error: Option<String>,
+    composition_gap: Option<serde_json::Value>,
     profile_dir: String,
     init_ms: Option<u64>,
     browser_process_id: Option<u32>,
@@ -227,6 +231,7 @@ struct ProbeState {
 impl ProbeState {
     fn new(options: WebViewProbeOptions) -> Self {
         let profile_dir = options.profile_dir.to_string_lossy().into_owned();
+        let desktop_mode = options.desktop_mode;
         Self {
             options,
             host_hwnd: None,
@@ -242,6 +247,7 @@ impl ProbeState {
             last_layout: None,
             last_bounds: None,
             report: ProbeReport {
+                desktop_mode,
                 init_phase: "idle_before_first_web_tab".to_string(),
                 profile_dir,
                 ..Default::default()
@@ -1393,6 +1399,50 @@ pub fn sync_on_ui_thread(
                     entry.pending_url = Some(url.clone());
                     entry.closed = false;
 
+                    if state.options.desktop_mode {
+                        let hwnd = resolve_host_hwnd(state);
+                        if state.report.runtime_version.is_none()
+                            && state.report.runtime_error.is_none()
+                        {
+                            match check_runtime_available(state.options.runtime_dir.as_ref()) {
+                                Ok(ver) => state.report.runtime_version = Some(ver),
+                                Err(err) => state.report.runtime_error = Some(err),
+                            }
+                        }
+                        if let Some(entry) = state.tabs.get_mut(&tab_id) {
+                            entry.pending_url = None;
+                        }
+                        let msg = "desktop_composition_seam_missing: AutoOS desktop broker has no external WebView surface seam (use independent window fallback)".to_string();
+                        state.report.desktop_mode = true;
+                        state.report.init_phase = "desktop_composition_seam_missing".to_string();
+                        state.report.composition_gap = Some(json!({
+                            "mode": "desktop-broker-headless",
+                            "host_hwnd_available": hwnd.is_some(),
+                            "external_surface_protocol": false,
+                            "dcomp_target_available": false,
+                            "dxgi_shared_texture_import": false,
+                            "visibility_notification_protocol": false,
+                            "dpi_scale_protocol": false,
+                            "ime_request_forwarded_by_desktop_broker": false,
+                            "fallback": "independent_window",
+                        }));
+                        state.report.failures.push(json!({
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "url": url,
+                            "web_error_status": 0,
+                            "message": msg,
+                        }));
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation,
+                            url,
+                            message: msg,
+                            web_error_status: 0,
+                        });
+                        continue;
+                    }
+
                     if let Some(err) = &state.env_failed {
                         let msg = err.clone();
                         entry.pending_url = None;
@@ -1640,11 +1690,13 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
         let r = &state.report;
         json!({
             "enabled": state.options.enabled,
+            "desktop_mode": r.desktop_mode,
             "binding": "direct-webview2-com-0.39.1",
             "webview_created": r.webview_created,
             "init_phase": r.init_phase,
             "runtime_version": r.runtime_version,
             "runtime_error": r.runtime_error,
+            "composition_gap": r.composition_gap,
             "profile_dir": r.profile_dir,
             "init_ms": r.init_ms,
             "browser_process_id": r.browser_process_id,

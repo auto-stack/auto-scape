@@ -190,6 +190,7 @@ fn main() {
         let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
         host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
             enabled: true,
+            desktop_mode: desktop,
             profile_dir,
             runtime_dir: webview_runtime_dir,
             spki_pin: webview_spki_pin,
