@@ -1,6 +1,6 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。
+> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。
 
 ## 1. 权责与所有权边界
 
@@ -8,8 +8,8 @@
 |---|---|---|
 | `.at` 浏览器外壳 | [src/front/app.at](../../src/front/app.at)、[src/front/types.at](../../src/front/types.at) | 七区视图树、地址输入草稿（`address_text` / `address_dirty`）、菜单展开态、目录筛选输入、悬停提示展示、快捷键声明（`bind`）、聚焦意图（`ui.focus`）与类型化动作发射（`cmd_seq` / `cmd_kind` / `cmd_arg` / `cmd_index`）。 |
 | 运行时桥接 | [src/auto_shell.rs](../../src/auto_shell.rs)（`AutoShellRuntime`、`AutoscapeAutoWindow`、`project_auto_view`） | 编译与挂载 `.at` 包、指纹门控投影同步（`sync_from_host`，含宿主历史游标派生的 `can_go_back` / `can_go_forward`）、帧代次校核与 ACE/AV 事件派发（`dispatch_ui_event`）、将 `PackageFrame::view()` 投影为 `View<ShellAutoMsg>` 并把真实内容视口接入 `<outlet>`。 |
-| ASE 浏览器宿主 | [src/browser_shell.rs](../../src/browser_shell.rs)（`AutoscapeHost`） | 地址归一化与 `ase-m0` 严格解析、每页签 `nav_generation` 与提交状态机、每页历史游标、收藏 JSON 原子持久化、guest `AseSessionHost` 会话上限（2 活）与释放、AutoWeb HTTPS 只读 worker。 |
-| 原生窗口与桌面宿主 | [src/main.rs](../../src/main.rs)、`auto_ui_runtime` | Windows 独立窗口（`run_app_with_title`）与 AutoOS 桌面协议（`run_native_client` / `ClientTarget::Desktop`）、`FocusRequest` 一次性聚焦（`address_input_id()` = `auto_input_地址_0_false`）。 |
+| ASE 浏览器宿主 | [src/browser_shell.rs](../../src/browser_shell.rs)（`AutoscapeHost`） | 地址归一化与 `ase-m0` / `reqwest::Url` 标准 HTTP(S) 解析、每页签 `nav_generation` 与提交状态机、统一跨内容类型历史游标（`HistoryRoute`：`App` / `AddDoc` / `WebView` / `AutowebLegacy`）、收藏路由与 JSON 原子持久化、guest `AseSessionHost` 会话上限（2 活）与释放、AutoWeb HTTPS 只读 worker 与 `add://` 直读 worker。 |
+| 原生窗口与桌面宿主 | [src/main.rs](../../src/main.rs)、[src/webview_probe.rs](../../src/webview_probe.rs)、`auto_ui_runtime` | Windows 独立窗口（`run_app_with_title`）默认且惰性启用系统 WebView2（仅首次 `http://`/`https://` 导航创建环境与控制器，默认禁用探针求值与 SPKI 绕过）、宿主拥有的 Win32 弹出三点菜单（`AutoScapePopupMenuClass`）、AutoOS 桌面协议（`run_native_client` / `ClientTarget::Desktop`）与 `FocusRequest` 一次性聚焦（`address_input_id()` = `auto_input_地址_0_false`）。 |
 
 ## 2. 七区与交互合同
 
@@ -17,7 +17,7 @@
 1. **标题和页签行**：保留原生窗口标题栏的产品名，内容第一行为连续冷蓝灰页签带（`bg-muted`，底部细线）。活动页签使用浅靛蓝底色、深靛蓝文字与左侧 3px 靛蓝选中条，圆角只保留右侧；未选中页签使用中性前景，悬停提亮。新建与关闭使用 Lucide 线性图标。窗口宽度 `< 720px` 时标题截断为 6 字符 + `…`。
 2. **导航工具栏**：第二行使用页面底色。左侧依次为后退、前进和刷新/停止，同一视觉重量的 Lucide 线性图标（`arrow-left` / `arrow-right` / `rotate-cw` / `x`）。历史边界按钮带 `disabled` 并以减弱前景显示，点击不改变已提交地址。中间为可伸缩的浅填充、细边线、轻圆角地址输入；编辑草稿留在 `.at`，回车提交进入 `AutoscapeHost`，失败保留已提交地址与历史。右侧依次为收藏当前页（`star`）、收藏面板（`bookmark`）与三点菜单（`more-vertical`）。
 3. **图标与提示协议**：图标按钮的标签内嵌 U+EE01 `<lucide-name>` U+EE02 `<visible-text>` U+EE03 `<tooltip>`，由原生渲染器解析为线性图标与悬停提示，操作名称可辨认。
-4. **三点菜单**：右边缘与 ⋮ 对齐，锚在导航行下沿（`top-[89px]`），绝对定位覆盖在内容之上，打开时内容区位置不变。菜单使用独立 `bg-popover` 表面、细描边与轻阴影，展开时 ⋮ 显示选中底色。项目统一左对齐，按页签（新建/关闭）、导航（后退/前进/刷新/停止）与收藏（收藏栏/添加收藏/收藏面板）三组排列，组间以细线分隔；执行动作后收起。
+4. **三点菜单**：右边缘与 ⋮ 对齐，锚在导航行下沿（`top-[89px]`），绝对定位覆盖在内容之上，打开时内容区位置不变。菜单使用独立 `bg-popover` 表面、细描边与轻阴影，展开时 ⋮ 显示选中底色。项目统一左对齐，按页签（新建/关闭）、导航（后退/前进/刷新/停止）与收藏（收藏栏/添加收藏/收藏面板）三组排列，组间以细线分隔；执行动作后收起。在 Windows 独立窗口显示真实 WebView2 网页时，由宿主拥有的 Win32 弹出窗口（`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`）在同一几何位置与项目顺序呈现在子 HWND 之上并处理点击，保留 WebView2 尺寸与页面状态，收起后网页恢复焦点与交互。
 5. **收藏栏**：导航工具栏下方以细线分隔的窄条，`if .show_favorites_bar && !.narrow` 时显示真实收藏标题与删除图标。窄窗收起收藏栏，收藏相关动作仍可从菜单访问。
 6. **主内容区与 `<outlet>`**：未打开外部内容时，`.at` 在冷调内容底上渲染 Gallery：标题、筛选输入与 `border` / `bg-card` / `shadow-sm` 轻轮廓卡片，保留目录筛选、打开、教程与源码预览入口，`mouse-area` 悬停驱动 `HoverIn` / `HoverOut`。源码预览入口列在所属卡片内；窄窗使用紧凑卡片并省略摘要，打开、教程与源码入口仍保留。打开本地应用（`Counter` / `Clock` / `Todo`）、教程/源码预览或 AutoWeb HTTPS 只读文档时，`.at` 激活 `<outlet>`，由 `render_outlet_content` 填入真实内容视口；guest 内容区事件（`ShellAutoMsg::FrameClick` / `ShellAutoMsg::Package`）直接进入对应应用会话。
 7. **底部状态栏**：主内容行以 `flex-1` 占满剩余高度，状态栏随后贴住内容窗口底边，顶部细线分隔。按 `悬停目标 > 错误 > 加载中 > 已提交来源` 的宿主优先级显示 `status_line`，非悬停时右侧显示 `就绪`。
@@ -35,7 +35,7 @@
 - **CLI 入口**：`auto-scape [--shell auto|rust] [--render-mode independent|desktop] [--desktop-endpoint <pipe>] [--config-home <dir>] [--todo-data <dir>]`
   - 默认 `--shell auto` 启动 `AutoscapeAutoWindow`（`.at` 外壳）。
   - `--shell rust` 保留 `AutoscapeWindow` 作为行为对照基线。
-- **独立窗口与 AutoOS 原生启动链**：两种模式共用同一 `AutoscapeAutoWindow` 与 `AutoscapeHost`，经 `run_app_with_title` 或 `run_native_client`（DisplayList v2）渲染；宿主关闭或 `--exit-on-script` 收口时执行 `close_all()` 释放全部会话。
+- **独立窗口与 AutoOS 原生启动链**：Windows 独立窗口（默认及 `--render-mode independent`）惰性启用系统 WebView2 处理普通 HTTP/HTTPS（HTTP 在状态栏标注不安全），`app://` 与 `add://` 沿 AGE 原生视口运行；同一页签内跨应用、文档与网页共享单一可观察历史与游标。`--webview-probe` 仅用于显式测试探针与受控测试证书选项。AutoOS 桌面模式（`--render-mode desktop`）保持现有外部表面范围。两种模式共用同一 `AutoscapeAutoWindow` 与 `AutoscapeHost`，经 `run_app_with_title` 或 `run_native_client`（DisplayList v2）渲染；宿主关闭或 `--exit-on-script` 收口时执行 `close_all()` 释放全部会话与 WebView 控制器。
 - **证据字段**：证据 JSON 记录 `shell_kind`（`"auto"` / `"rust"`）与 `auto_shell`（`shell_source`、`source_path`、`types_path`、`source_sha256`、`types_sha256`、`mount_mode: "ace-package-outlet"`、`ace_dispatches`、`host_commands`、`frame_revision`、`shortcuts`）。
 
 ## 4. 固定依赖版本（`upstreams.json`）

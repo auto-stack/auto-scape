@@ -651,6 +651,7 @@ fn p006_v03a_legacy_autoweb_and_bookmarks_roundtrip() {
         .with_webview_probe(WebViewProbeOptions {
             enabled: true,
             desktop_mode: false,
+            probe_mode: false,
             profile_dir: config_dir.join("wv-profile"),
             runtime_dir: None,
             spki_pin: None,

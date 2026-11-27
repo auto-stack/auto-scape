@@ -341,8 +341,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             .map(|f| f.message.clone())
             .unwrap_or_default(),
         status_line: host.status_line(),
-        can_go_back: tab.cursor > 0 || tab.webview_can_go_back,
-        can_go_forward: (tab.cursor + 1 < tab.history.len()) || tab.webview_can_go_forward,
+        can_go_back: tab.cursor > 0,
+        can_go_forward: tab.cursor + 1 < tab.history.len(),
     };
 
     let chrome = ChromeSyncRow {

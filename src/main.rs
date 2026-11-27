@@ -155,6 +155,9 @@ fn main() {
     if desktop && exit_on_script {
         invalid_launch("desktop mode closes through the AutoOS window lifecycle");
     }
+    if webview_spki_pin.is_some() && !webview_probe {
+        invalid_launch("--webview-spki-pin requires --webview-probe");
+    }
     if exit_on_script && (script_spec.is_none() || evidence_path.is_none() || await_window_close) {
         eprintln!("auto-scape: --exit-on-script requires --script and --evidence without --await-window-close");
         std::process::exit(2);
@@ -186,14 +189,15 @@ fn main() {
         host = host.with_autoweb_options(options);
     }
     #[cfg(windows)]
-    if webview_probe {
+    if !desktop || webview_probe {
         let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
         host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
             enabled: true,
             desktop_mode: desktop,
+            probe_mode: webview_probe,
             profile_dir,
             runtime_dir: webview_runtime_dir,
-            spki_pin: webview_spki_pin,
+            spki_pin: if webview_probe { webview_spki_pin } else { None },
         });
     }
     let todo_project = todo_project.unwrap_or_else(|| {

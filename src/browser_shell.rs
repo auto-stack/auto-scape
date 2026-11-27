@@ -162,24 +162,24 @@ pub fn resolve_address_with_webview(
         if let Some((scheme, rest)) = input.split_once("://") {
             let scheme_lower = scheme.to_ascii_lowercase();
             if matches!(scheme_lower.as_str(), "http" | "https") {
-                if rest.is_empty() || rest.starts_with('/') || input.chars().any(char::is_whitespace)
+                if rest.is_empty()
+                    || rest.starts_with('/')
+                    || input.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
                     return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
                 }
-                let host = rest
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                let canonical = if rest.contains('/') {
-                    format!("{scheme_lower}://{rest}")
-                } else {
-                    format!("{scheme_lower}://{rest}/")
+                let url = reqwest::Url::parse(input)
+                    .map_err(|e| ResolveRefusal(format!("resolve: invalid web URL {input:?}: {e}")))?;
+                if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
+                    return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
+                }
+                let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+                    return Err(ResolveRefusal(format!("resolve: web URL missing host {input:?}")));
                 };
                 return Ok(ResolvedTarget {
                     identity: format!("webview:{host}"),
-                    display: host,
-                    canonical,
+                    display: host.to_string(),
+                    canonical: url.as_str().to_string(),
                     kind: ShellAppKind::WebView,
                     web: None,
                     add: None,
@@ -382,11 +382,22 @@ impl BookmarkStore {
 // 页签与导航
 // ---------------------------------------------------------------------------
 
-/// 一条历史记录（地址 + 提交时标题）。
+/// 历史记录路由身份（PLAN-008：同一页签内跨应用、文档与网页重开时保留路由边界）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryRoute {
+    App,
+    AddDoc,
+    WebView,
+    AutowebLegacy,
+}
+
+/// 一条历史记录（地址 + 提交时标题 + 内容路由）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub address: String,
     pub title: String,
+    pub route: HistoryRoute,
 }
 
 /// 已提交的网络只读文档页（PLAN-1119；一次可呈现时与地址/历史/视口
@@ -431,6 +442,8 @@ pub struct PendingNav {
     pub generation: u64,
     pub target: ResolvedTarget,
     pub mode: NavMode,
+    /// `NavMode::Reopen` 目标游标（仅提交成功时落位）。
+    pub target_cursor: Option<usize>,
     /// guest 目标的已装载票据（Gallery/WebDoc 为 None）。
     pub ticket: Option<AseOpenTicket>,
     /// 网络目标的取消旗标（PLAN-1119；置位后 worker 在下一 chunk/跳中止）。
@@ -461,9 +474,10 @@ pub struct ShellTab {
     pub preview: Option<Preview>,
     /// 最近一次预览拒绝（具名；已提交页面与历史不动）。
     pub preview_error: Option<String>,
-    /// PLAN-004：WebView2 网页段内历史与标题投影。
+    /// PLAN-004 / PLAN-008：WebView2 网页段内历史与标题投影。
     pub webview_can_go_back: bool,
     pub webview_can_go_forward: bool,
+    pub webview_segment_synced: bool,
     pub webview_title: Option<String>,
     pub webview_url: Option<String>,
 }
@@ -482,6 +496,7 @@ impl ShellTab {
             preview_error: None,
             webview_can_go_back: false,
             webview_can_go_forward: false,
+            webview_segment_synced: false,
             webview_title: None,
             webview_url: None,
         }
@@ -927,7 +942,7 @@ impl AutoscapeHost {
                 }
             }
         };
-        self.navigate_with_mode_and_webview(&address, NavMode::New, webview_override)
+        self.navigate_with_mode_and_webview(&address, NavMode::New, None, webview_override)
     }
 
     /// 关闭预览（回到目录索引；已提交地址/历史不动）。
@@ -1084,6 +1099,7 @@ impl AutoscapeHost {
             tab.history.push(HistoryEntry {
                 address: app.canonical(),
                 title: app.display.clone(),
+                route: HistoryRoute::App,
             });
             tab.cursor = 0;
         }
@@ -1192,13 +1208,14 @@ impl AutoscapeHost {
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
-        self.navigate_with_mode_and_webview(input, mode, None)
+        self.navigate_with_mode_and_webview(input, mode, None, None)
     }
 
     fn navigate_with_mode_and_webview(
         &mut self,
         input: &str,
         mode: NavMode,
+        target_cursor: Option<usize>,
         webview_override: Option<bool>,
     ) -> Result<(), String> {
         let target = match resolve_address_with_webview(
@@ -1354,6 +1371,7 @@ impl AutoscapeHost {
             generation,
             target,
             mode,
+            target_cursor,
             ticket,
             web: web_cancel,
             is_webview,
@@ -1433,8 +1451,9 @@ impl AutoscapeHost {
             web: None,
         });
         // 历史语义：New 且地址与游标记录不同 → 截断前进并追加；
-        // Refresh/Reopen 不动历史。
+        // Reopen → 提交时落位 target_cursor；Refresh 不动历史。
         let tab = &mut self.tabs[self.active];
+        tab.webview_segment_synced = false;
         if mode == NavMode::New {
             let current = tab.history.get(tab.cursor);
             if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
@@ -1442,8 +1461,18 @@ impl AutoscapeHost {
                 tab.history.push(HistoryEntry {
                     address: target.canonical.clone(),
                     title: target.display.clone(),
+                    route: HistoryRoute::App,
                 });
                 tab.cursor = tab.history.len() - 1;
+            }
+        } else if mode == NavMode::Reopen {
+            if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len()) {
+                tab.cursor = tc;
+            }
+            if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                entry.address = target.canonical.clone();
+                entry.title = target.display.clone();
+                entry.route = HistoryRoute::App;
             }
         }
         tab.failure = None;
@@ -1469,31 +1498,6 @@ impl AutoscapeHost {
     }
 
     fn step_cursor(&mut self, delta: i32) -> Result<(), String> {
-        #[cfg(windows)]
-        if self.webview_probe_enabled()
-            && self.tabs[self.active]
-                .committed
-                .as_ref()
-                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
-        {
-            let tab_id = self.tabs[self.active].id;
-            let addr = self.tabs[self.active]
-                .committed_address()
-                .unwrap_or("")
-                .to_string();
-            if delta < 0 && self.tabs[self.active].webview_can_go_back {
-                self.webview_commands
-                    .push(crate::webview_probe::WebViewCommand::GoBack { tab_id });
-                self.log("back", addr, "webview GoBack".into());
-                return Ok(());
-            }
-            if delta > 0 && self.tabs[self.active].webview_can_go_forward {
-                self.webview_commands
-                    .push(crate::webview_probe::WebViewCommand::GoForward { tab_id });
-                self.log("forward", addr, "webview GoForward".into());
-                return Ok(());
-            }
-        }
         let (history_len, cursor, committed_address, tab_id) = {
             let tab = &self.tabs[self.active];
             (
@@ -1515,6 +1519,50 @@ impl AutoscapeHost {
         }
         let next = next as usize;
         let entry = self.tabs[self.active].history[next].clone();
+        #[cfg(windows)]
+        if self.webview_probe_enabled()
+            && entry.route == HistoryRoute::WebView
+            && self.tabs[self.active]
+                .committed
+                .as_ref()
+                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+            && self.tabs[self.active].webview_segment_synced
+            && ((delta < 0 && self.tabs[self.active].webview_can_go_back)
+                || (delta > 0 && self.tabs[self.active].webview_can_go_forward))
+        {
+            if let Some(stale) = self.tabs[self.active].pending.take() {
+                if let Some(cancel) = &stale.web {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                drop(stale.ticket);
+            }
+            self.tabs[self.active].nav_generation += 1;
+            let generation = self.tabs[self.active].nav_generation;
+            let target = self.tabs[self.active]
+                .committed
+                .as_ref()
+                .expect("committed WebView page")
+                .target
+                .clone();
+            self.tabs[self.active].pending = Some(PendingNav {
+                generation,
+                target,
+                mode: NavMode::Reopen,
+                target_cursor: Some(next),
+                ticket: None,
+                web: None,
+                is_webview: true,
+            });
+            self.tabs[self.active].failure = None;
+            let cmd = if delta < 0 {
+                crate::webview_probe::WebViewCommand::GoBack { tab_id, generation }
+            } else {
+                crate::webview_probe::WebViewCommand::GoForward { tab_id, generation }
+            };
+            self.webview_commands.push(cmd);
+            self.log(action, &entry.address, format!("webview {action} (cursor {cursor} → {next})"));
+            return Ok(());
+        }
         if committed_address.as_deref() == Some(entry.address.as_str()) {
             self.tabs[self.active].cursor = next;
             self.log(
@@ -1524,12 +1572,18 @@ impl AutoscapeHost {
             );
             Ok(())
         } else {
-            // 未驻留历史页：游标先落位（重开失败回退），按原地址显式重开。
-            self.tabs[self.active].cursor = next;
-            let result = self.navigate_with_mode(&entry.address, NavMode::Reopen);
+            let webview_override = match entry.route {
+                HistoryRoute::WebView => Some(true),
+                HistoryRoute::AutowebLegacy => Some(false),
+                HistoryRoute::App | HistoryRoute::AddDoc => None,
+            };
+            let result = self.navigate_with_mode_and_webview(
+                &entry.address,
+                NavMode::Reopen,
+                Some(next),
+                webview_override,
+            );
             if result.is_err() {
-                self.tabs[self.active].cursor = cursor;
-                let _ = tab_id;
                 self.log(
                     action,
                     &entry.address,
@@ -1543,13 +1597,30 @@ impl AutoscapeHost {
     /// 刷新当前目标：同地址重新装载（guest 新会话新代次、种子 0），不加
     /// 历史。空提交（无历史）具名拒。
     pub fn refresh(&mut self) -> Result<(), String> {
-        let tab = &self.tabs[self.active];
-        let Some(address) = tab.committed_address().map(|s| s.to_string()) else {
-            let message = "refresh refused: no committed page".to_string();
-            self.log("refresh", "", message.clone());
-            return Err(message);
+        let (address, webview_override) = {
+            let tab = &self.tabs[self.active];
+            let Some(page) = tab.committed.as_ref() else {
+                let message = "refresh refused: no committed page".to_string();
+                self.log("refresh", "", message.clone());
+                return Err(message);
+            };
+            let ov = match page.target.kind {
+                ShellAppKind::WebView => Some(true),
+                ShellAppKind::WebDoc
+                    if page.target.add.is_none()
+                        && page
+                            .web
+                            .as_ref()
+                            .is_some_and(|w| w.release == "https-handoff") =>
+                {
+                    Some(true)
+                }
+                ShellAppKind::WebDoc if page.target.add.is_none() => Some(false),
+                _ => None,
+            };
+            (page.target.canonical.clone(), ov)
         };
-        self.navigate_with_mode(&address, NavMode::Refresh)
+        self.navigate_with_mode_and_webview(&address, NavMode::Refresh, None, webview_override)
     }
 
     /// 停止：使活动页签的进行中请求失效（票据 drop → 引擎释放；网络旗
@@ -1683,14 +1754,30 @@ impl AutoscapeHost {
             self.log("favorite", "", message.clone());
             return Err(message);
         };
-        let route = match page.target.kind {
-            ShellAppKind::WebView => Some(BookmarkRoute::WebView),
-            ShellAppKind::WebDoc if page.target.add.is_some() => Some(BookmarkRoute::AddDoc),
-            ShellAppKind::WebDoc => Some(BookmarkRoute::AutowebLegacy),
-            ShellAppKind::Node { .. } | ShellAppKind::Gallery => None,
+        let (route, title) = match page.target.kind {
+            ShellAppKind::WebView => (
+                Some(BookmarkRoute::WebView),
+                self.tabs[self.active].title().to_string(),
+            ),
+            ShellAppKind::WebDoc
+                if page
+                    .web
+                    .as_ref()
+                    .is_some_and(|w| w.release == "https-handoff") =>
+            {
+                (Some(BookmarkRoute::WebView), page.target.display.clone())
+            }
+            ShellAppKind::WebDoc if page.target.add.is_some() => {
+                (Some(BookmarkRoute::AddDoc), page.target.display.clone())
+            }
+            ShellAppKind::WebDoc => (
+                Some(BookmarkRoute::AutowebLegacy),
+                page.target.display.clone(),
+            ),
+            ShellAppKind::Node { .. } | ShellAppKind::Gallery => (None, page.target.display.clone()),
         };
         let bookmark = Bookmark {
-            title: page.target.display.clone(),
+            title,
             address: page.target.canonical.clone(),
             open_as: "tab".to_string(),
             route,
@@ -1861,18 +1948,23 @@ impl AutoscapeHost {
             | ShellAction::WebViewWaitEval(_) => Ok(()),
             ShellAction::WebViewEval { key, script } => {
                 #[cfg(windows)]
-                if self.webview_probe_enabled() {
-                    let tab_id = self.tabs[self.active].id;
-                    let resolved = crate::webview_probe::preset_probe_script(script);
-                    self.webview_commands.push(
-                        crate::webview_probe::WebViewCommand::Eval {
-                            tab_id,
-                            key: key.clone(),
-                            script: resolved,
-                        },
-                    );
+                {
+                    if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                        let tab_id = self.tabs[self.active].id;
+                        let resolved = crate::webview_probe::preset_probe_script(script);
+                        self.webview_commands.push(
+                            crate::webview_probe::WebViewCommand::Eval {
+                                tab_id,
+                                key: key.clone(),
+                                script: resolved,
+                            },
+                        );
+                        return Ok(());
+                    }
                 }
-                Ok(())
+                let msg = "webview probe eval refused outside --webview-probe".to_string();
+                self.log("webview-eval", key, msg.clone());
+                Err(msg)
             }
             ShellAction::FocusAddressBar => {
                 #[cfg(windows)]
@@ -1995,6 +2087,12 @@ impl AutoscapeHost {
                         web: Some(page),
                     });
                     let tab = &mut self.tabs[index];
+                    tab.webview_segment_synced = false;
+                    let route = if target.add.is_some() {
+                        HistoryRoute::AddDoc
+                    } else {
+                        HistoryRoute::AutowebLegacy
+                    };
                     if mode == NavMode::New {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
@@ -2002,9 +2100,23 @@ impl AutoscapeHost {
                             tab.history.push(HistoryEntry {
                                 address: target.canonical.clone(),
                                 title,
+                                route,
                             });
                             tab.cursor = tab.history.len() - 1;
                         }
+                    } else if mode == NavMode::Reopen {
+                        if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len()) {
+                            tab.cursor = tc;
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.address = target.canonical.clone();
+                            entry.title = title;
+                            entry.route = route;
+                        }
+                    } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                        entry.address = target.canonical.clone();
+                        entry.title = title;
+                        entry.route = route;
                     }
                     tab.failure = None;
                     self.nav_log.push(NavEvent {
@@ -2118,6 +2230,12 @@ impl AutoscapeHost {
                         web: Some(page),
                     });
                     let tab = &mut self.tabs[index];
+                    tab.webview_segment_synced = false;
+                    let route = if target.add.is_some() {
+                        HistoryRoute::AddDoc
+                    } else {
+                        HistoryRoute::AutowebLegacy
+                    };
                     if mode == NavMode::New {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
@@ -2125,9 +2243,23 @@ impl AutoscapeHost {
                             tab.history.push(HistoryEntry {
                                 address: target.canonical.clone(),
                                 title,
+                                route,
                             });
                             tab.cursor = tab.history.len() - 1;
                         }
+                    } else if mode == NavMode::Reopen {
+                        if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len()) {
+                            tab.cursor = tc;
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.address = target.canonical.clone();
+                            entry.title = title;
+                            entry.route = route;
+                        }
+                    } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                        entry.address = target.canonical.clone();
+                        entry.title = title;
+                        entry.route = route;
                     }
                     tab.failure = None;
                     self.nav_log.push(NavEvent {
@@ -2214,13 +2346,17 @@ impl AutoscapeHost {
         let Some(opts) = self.webview_options.clone() else {
             return;
         };
-        let commands = std::mem::take(&mut self.webview_commands);
         let active_tab = &self.tabs[self.active];
         let active_is_webview = active_tab
             .committed
             .as_ref()
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
             && active_tab.preview.is_none();
+        if self.webview_commands.is_empty() && !active_is_webview && self.webview_evidence.is_none()
+        {
+            return;
+        }
+        let commands = std::mem::take(&mut self.webview_commands);
         let layout = crate::webview_probe::WebViewLayout {
             active_tab_id: active_tab.id,
             active_is_webview,
@@ -2304,16 +2440,29 @@ impl AutoscapeHost {
                                 tab.history.push(HistoryEntry {
                                     address: url.clone(),
                                     title: title.clone(),
+                                    route: HistoryRoute::WebView,
                                 });
                                 tab.cursor = tab.history.len() - 1;
+                            }
+                        } else if pending.mode == NavMode::Reopen {
+                            if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len())
+                            {
+                                tab.cursor = tc;
+                            }
+                            if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                                entry.address = url.clone();
+                                entry.title = title.clone();
+                                entry.route = HistoryRoute::WebView;
                             }
                         } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
                             entry.address = url.clone();
                             entry.title = title.clone();
+                            entry.route = HistoryRoute::WebView;
                         }
                         tab.failure = None;
                         tab.webview_can_go_back = can_go_back;
                         tab.webview_can_go_forward = can_go_forward;
+                        tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
                         self.nav_log.push(NavEvent {
@@ -2330,12 +2479,23 @@ impl AutoscapeHost {
                             committed.target.canonical = url.clone();
                             committed.target.display = title.clone();
                         }
-                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
-                            entry.address = url.clone();
+                        if tab.history.get(tab.cursor).map(|e| e.address.as_str())
+                            != Some(url.as_str())
+                        {
+                            tab.history.truncate(tab.cursor + 1);
+                            tab.history.push(HistoryEntry {
+                                address: url.clone(),
+                                title: title.clone(),
+                                route: HistoryRoute::WebView,
+                            });
+                            tab.cursor = tab.history.len() - 1;
+                        } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
                             entry.title = title.clone();
+                            entry.route = HistoryRoute::WebView;
                         }
                         tab.webview_can_go_back = can_go_back;
                         tab.webview_can_go_forward = can_go_forward;
+                        tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
                         self.nav_log.push(NavEvent {
@@ -2531,6 +2691,7 @@ impl AutoscapeHost {
                         web: Some(page),
                     });
                     let tab = &mut self.tabs[index];
+                    tab.webview_segment_synced = false;
                     if pending.mode == NavMode::New {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(url.as_str()) {
@@ -2538,12 +2699,23 @@ impl AutoscapeHost {
                             tab.history.push(HistoryEntry {
                                 address: url.clone(),
                                 title,
+                                route: HistoryRoute::WebView,
                             });
                             tab.cursor = tab.history.len() - 1;
+                        }
+                    } else if pending.mode == NavMode::Reopen {
+                        if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len()) {
+                            tab.cursor = tc;
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.address = url.clone();
+                            entry.title = title;
+                            entry.route = HistoryRoute::WebView;
                         }
                     } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
                         entry.address = url.clone();
                         entry.title = title;
+                        entry.route = HistoryRoute::WebView;
                     }
                     tab.failure = None;
                     tab.webview_can_go_back = false;
@@ -2564,6 +2736,42 @@ impl AutoscapeHost {
                 }
                 crate::webview_probe::WebViewOutcome::FocusAddressBarRequested => {
                     self.request_address_focus();
+                }
+                crate::webview_probe::WebViewOutcome::MenuCommand(cmd) => {
+                    self.close_menu();
+                    match cmd.as_str() {
+                        "new_tab" => {
+                            self.new_tab();
+                        }
+                        "close_active_tab" => {
+                            let _ = self.close_tab(self.active);
+                        }
+                        "back" => {
+                            let _ = self.back();
+                        }
+                        "forward" => {
+                            let _ = self.forward();
+                        }
+                        "refresh" => {
+                            let _ = self.refresh();
+                        }
+                        "stop" => {
+                            let _ = self.stop();
+                        }
+                        "toggle_bar" => {
+                            self.toggle_favorites_bar();
+                        }
+                        "fav_add" => {
+                            let _ = self.add_favorite();
+                        }
+                        "toggle_panel" => {
+                            self.toggle_favorites_panel();
+                        }
+                        _ => {}
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::MenuDismissed => {
+                    self.close_menu();
                 }
             }
         }
@@ -2652,7 +2860,7 @@ impl AutoscapeHost {
                     })),
                     "preview_error": tab.preview_error,
                     "history": tab.history.iter().map(|e| serde_json::json!({
-                        "address": e.address, "title": e.title,
+                        "address": e.address, "title": e.title, "route": e.route,
                     })).collect::<Vec<_>>(),
                     "cursor": tab.cursor,
                 })

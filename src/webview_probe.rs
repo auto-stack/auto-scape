@@ -32,19 +32,33 @@ use webview2_com::{
     WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{E_POINTER, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{COLORREF, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
+    FONT_QUALITY, FW_NORMAL, HFONT, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+};
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, VK_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+};
+const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_BORDER,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Clone, Debug)]
 pub struct WebViewProbeOptions {
     pub enabled: bool,
     pub desktop_mode: bool,
+    pub probe_mode: bool,
     pub profile_dir: PathBuf,
     pub runtime_dir: Option<PathBuf>,
     pub spki_pin: Option<String>,
@@ -55,6 +69,7 @@ impl Default for WebViewProbeOptions {
         Self {
             enabled: false,
             desktop_mode: false,
+            probe_mode: false,
             profile_dir: PathBuf::new(),
             runtime_dir: None,
             spki_pin: None,
@@ -71,9 +86,11 @@ pub enum WebViewCommand {
     },
     GoBack {
         tab_id: usize,
+        generation: u64,
     },
     GoForward {
         tab_id: usize,
+        generation: u64,
     },
     Reload {
         tab_id: usize,
@@ -148,6 +165,8 @@ pub enum WebViewOutcome {
         vary: Option<String>,
     },
     FocusAddressBarRequested,
+    MenuCommand(String),
+    MenuDismissed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -172,6 +191,7 @@ struct TabNavState {
     can_go_forward: bool,
     closed: bool,
     controller_pending: bool,
+    in_flight_nav: bool,
     blocked_schemes_count: usize,
     top_nav_urls: Vec<String>,
     handoff_pending_gen: Option<u64>,
@@ -188,6 +208,7 @@ impl TabNavState {
             can_go_forward: false,
             closed: false,
             controller_pending: false,
+            in_flight_nav: false,
             blocked_schemes_count: 0,
             top_nav_urls: vec![url],
             handoff_pending_gen: None,
@@ -227,11 +248,21 @@ struct ProbeReport {
     close_process_count: Option<usize>,
     host_objects_allowed: Option<bool>,
     web_message_enabled: Option<bool>,
+    last_menu_command: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuPopupState {
+    hwnd: HWND,
+    scale: f64,
+    hovered_row: Option<usize>,
 }
 
 struct ProbeState {
     options: WebViewProbeOptions,
     host_hwnd: Option<HWND>,
+    menu_popup: Option<MenuPopupState>,
+    menu_clicked_dismissed: bool,
     com_initialized: bool,
     env: Option<ICoreWebView2Environment>,
     env_creating: bool,
@@ -253,6 +284,8 @@ impl ProbeState {
         Self {
             options,
             host_hwnd: None,
+            menu_popup: None,
+            menu_clicked_dismissed: false,
             com_initialized: false,
             env: None,
             env_creating: false,
@@ -588,10 +621,12 @@ fn maybe_start_environment() {
     let opts = CoreWebView2EnvironmentOptions::default();
     let mut browser_args =
         String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
-    if let Some(pin) = &options.spki_pin {
-        if !pin.is_empty() {
-            browser_args.push_str(" --ignore-certificate-errors-spki-list=");
-            browser_args.push_str(pin);
+    if options.probe_mode {
+        if let Some(pin) = &options.spki_pin {
+            if !pin.is_empty() {
+                browser_args.push_str(" --ignore-certificate-errors-spki-list=");
+                browser_args.push_str(pin);
+            }
         }
     }
     unsafe {
@@ -913,6 +948,7 @@ unsafe fn configure_security_and_handlers(
                 with_probe(|state| {
                     let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
                     if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                        tab.in_flight_nav = true;
                         if tab.top_nav_urls.last() != Some(&uri) {
                             tab.top_nav_urls.push(uri.clone());
                         }
@@ -931,10 +967,16 @@ unsafe fn configure_security_and_handlers(
     )?;
 
     webview.add_SourceChanged(
-        &SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+        &SourceChangedEventHandler::create(Box::new(move |sender, args| {
             let Some(wv) = sender else {
                 return Ok(());
             };
+            if let Some(args) = args {
+                let mut is_new = BOOL(0);
+                if args.IsNewDocument(&mut is_new).is_ok() && is_new.as_bool() {
+                    return Ok(());
+                }
+            }
             let mut uri_pw = PWSTR::null();
             wv.Source(&mut uri_pw)?;
             let url = take_pwstr(uri_pw);
@@ -943,7 +985,7 @@ unsafe fn configure_security_and_handlers(
                     state.report.dropped_late_callbacks += 1;
                     return;
                 };
-                if tab.closed || tab.pending_url.is_some() {
+                if tab.closed || tab.pending_url.is_some() || tab.in_flight_nav {
                     if tab.closed {
                         state.report.dropped_late_callbacks += 1;
                     }
@@ -1298,6 +1340,7 @@ unsafe fn configure_security_and_handlers(
 
                 let generation = tab.generation;
                 if tab.handoff_pending_gen == Some(generation) {
+                    tab.in_flight_nav = false;
                     state.report.callbacks.push(json!({
                         "event": "NavigationCompleted",
                         "tab_id": tab_id,
@@ -1309,6 +1352,7 @@ unsafe fn configure_security_and_handlers(
                     }));
                     return;
                 }
+                tab.in_flight_nav = false;
                 if is_success.as_bool() {
                     tab.pending_url = None;
                     tab.current_url = url.clone();
@@ -1437,42 +1481,413 @@ unsafe fn configure_security_and_handlers(
     Ok(())
 }
 
+enum MenuRowSpec {
+    Item { label: &'static str, cmd: &'static str },
+    Separator,
+}
+
+const MENU_ROWS: &[MenuRowSpec] = &[
+    MenuRowSpec::Item { label: "新建页签", cmd: "new_tab" },
+    MenuRowSpec::Item { label: "关闭页签", cmd: "close_active_tab" },
+    MenuRowSpec::Separator,
+    MenuRowSpec::Item { label: "后退", cmd: "back" },
+    MenuRowSpec::Item { label: "前进", cmd: "forward" },
+    MenuRowSpec::Item { label: "刷新", cmd: "refresh" },
+    MenuRowSpec::Item { label: "停止", cmd: "stop" },
+    MenuRowSpec::Separator,
+    MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
+    MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },
+    MenuRowSpec::Item { label: "收藏面板", cmd: "toggle_panel" },
+];
+
+const MENU_WIDTH_DIP: f64 = 192.0;
+const MENU_PAD_DIP: f64 = 4.0;
+const MENU_ITEM_H_DIP: f64 = 30.0;
+const MENU_SEP_H_DIP: f64 = 9.0;
+
+fn menu_total_height_dip() -> f64 {
+    let body: f64 = MENU_ROWS
+        .iter()
+        .map(|row| match row {
+            MenuRowSpec::Item { .. } => MENU_ITEM_H_DIP,
+            MenuRowSpec::Separator => MENU_SEP_H_DIP,
+        })
+        .sum();
+    MENU_PAD_DIP * 2.0 + body
+}
+
+fn menu_row_bounds_px(row_idx: usize, scale: f64, width_px: i32) -> (i32, i32, i32, i32) {
+    let mut top_dip = MENU_PAD_DIP;
+    for (idx, row) in MENU_ROWS.iter().enumerate() {
+        let h_dip = match row {
+            MenuRowSpec::Item { .. } => MENU_ITEM_H_DIP,
+            MenuRowSpec::Separator => MENU_SEP_H_DIP,
+        };
+        if idx == row_idx {
+            let pad_x = (MENU_PAD_DIP * scale).round() as i32;
+            let top = (top_dip * scale).round() as i32;
+            let bottom = ((top_dip + h_dip) * scale).round() as i32;
+            return (pad_x, top, (width_px - pad_x).max(pad_x + 1), bottom);
+        }
+        top_dip += h_dip;
+    }
+    (0, 0, 0, 0)
+}
+
+fn menu_row_at_y(y_px: i32, scale: f64) -> Option<usize> {
+    let mut top_dip = MENU_PAD_DIP;
+    for (idx, row) in MENU_ROWS.iter().enumerate() {
+        let h_dip = match row {
+            MenuRowSpec::Item { .. } => MENU_ITEM_H_DIP,
+            MenuRowSpec::Separator => MENU_SEP_H_DIP,
+        };
+        let top = (top_dip * scale).round() as i32;
+        let bottom = ((top_dip + h_dip) * scale).round() as i32;
+        if y_px >= top && y_px < bottom {
+            return matches!(row, MenuRowSpec::Item { .. }).then_some(idx);
+        }
+        top_dip += h_dip;
+    }
+    None
+}
+
+unsafe extern "system" fn menu_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            let changed = with_probe(|state| {
+                if let Some(popup) = state.menu_popup.as_mut() {
+                    if popup.hwnd == hwnd {
+                        let next = menu_row_at_y(y, popup.scale);
+                        if popup.hovered_row != next {
+                            popup.hovered_row = next;
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let changed = with_probe(|state| {
+                if let Some(popup) = state.menu_popup.as_mut() {
+                    if popup.hwnd == hwnd && popup.hovered_row.is_some() {
+                        popup.hovered_row = None;
+                        return true;
+                    }
+                }
+                false
+            })
+            .unwrap_or(false);
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let clicked_cmd = with_probe(|state| {
+                let scale = state.menu_popup.map_or(1.0, |p| p.scale);
+                let row = menu_row_at_y(y, scale)?;
+                if let MenuRowSpec::Item { cmd, .. } = MENU_ROWS[row] {
+                    state.menu_clicked_dismissed = true;
+                    state.report.last_menu_command = Some(cmd.to_string());
+                    if let Some(obs) = state.report.menu_overlay_observation.as_mut() {
+                        obs["last_clicked_command"] = json!(cmd);
+                    }
+                    state
+                        .outcomes
+                        .push_back(WebViewOutcome::MenuCommand(cmd.to_string()));
+                    Some(cmd.to_string())
+                } else {
+                    None
+                }
+            })
+            .flatten();
+            if clicked_cmd.is_some() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let dark = auto_ui_runtime::ui::style::theme::dark_mode();
+            let (bg_rgb, fg_rgb, hover_rgb, sep_rgb, border_rgb) = if dark {
+                (0x00251f1c_u32, 0x00f4f1ee_u32, 0x003a312d_u32, 0x00423834_u32, 0x004a403b_u32)
+            } else {
+                (0x00ffffff_u32, 0x00241e1b_u32, 0x00f5efe9_u32, 0x00e8e1da_u32, 0x00d9d0c7_u32)
+            };
+            let bg_brush = CreateSolidBrush(COLORREF(bg_rgb));
+            let hover_brush = CreateSolidBrush(COLORREF(hover_rgb));
+            let sep_brush = CreateSolidBrush(COLORREF(sep_rgb));
+            let border_brush = CreateSolidBrush(COLORREF(border_rgb));
+            FillRect(hdc, &rc, bg_brush);
+            FrameRect(hdc, &rc, border_brush);
+
+            let (scale, hovered) = with_probe(|state| {
+                state
+                    .menu_popup
+                    .map_or((1.0, None), |p| (p.scale, p.hovered_row))
+            })
+            .unwrap_or((1.0, None));
+
+            let font_h = -((14.0 * scale).round() as i32).max(11);
+            let face = HSTRING::from("Segoe UI");
+            let font: HFONT = CreateFontW(
+                font_h,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(0),
+                0,
+                PCWSTR::from_raw(face.as_ptr()),
+            );
+            let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            let _ = SetTextColor(hdc, COLORREF(fg_rgb));
+
+            let text_pad = (12.0 * scale).round() as i32;
+            for (idx, row) in MENU_ROWS.iter().enumerate() {
+                let (left, top, right, bottom) = menu_row_bounds_px(idx, scale, rc.right);
+                match row {
+                    MenuRowSpec::Item { label, .. } => {
+                        let item_rc = RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        };
+                        if hovered == Some(idx) {
+                            FillRect(hdc, &item_rc, hover_brush);
+                        }
+                        let mut text_rc = RECT {
+                            left: left + text_pad,
+                            top,
+                            right: right - (4.0 * scale).round() as i32,
+                            bottom,
+                        };
+                        let mut wide: Vec<u16> = label.encode_utf16().collect();
+                        let _ = DrawTextW(
+                            hdc,
+                            &mut wide,
+                            &mut text_rc,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                        );
+                    }
+                    MenuRowSpec::Separator => {
+                        let mid = (top + bottom) / 2;
+                        let sep_rc = RECT {
+                            left: left + (4.0 * scale).round() as i32,
+                            top: mid,
+                            right: right - (4.0 * scale).round() as i32,
+                            bottom: mid + 1,
+                        };
+                        FillRect(hdc, &sep_rc, sep_brush);
+                    }
+                }
+            }
+
+            let _ = SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            let _ = DeleteObject(HGDIOBJ(hover_brush.0));
+            let _ = DeleteObject(HGDIOBJ(sep_brush.0));
+            let _ = DeleteObject(HGDIOBJ(border_brush.0));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_menu_popup_hwnd(owner: HWND) -> Option<HWND> {
+    static CLASS_INIT: std::sync::Once = std::sync::Once::new();
+    let class_name = HSTRING::from("AutoScapePopupMenuClass");
+    CLASS_INIT.call_once(|| {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(menu_popup_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+    let title = HSTRING::from("AutoScapeMenu");
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            WS_POPUP | WS_BORDER,
+            0,
+            0,
+            100,
+            100,
+            Some(owner),
+            None,
+            None,
+            None,
+        )
+    };
+    hwnd.ok()
+}
+
+fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32, wv_rect: &RECT) {
+    let show = layout.active_is_webview && layout.open_menu;
+    if !show {
+        let popup_hwnd = with_probe(|state| {
+            state.menu_clicked_dismissed = false;
+            state.menu_popup.map(|p| p.hwnd)
+        })
+        .flatten();
+        if let Some(p_hwnd) = popup_hwnd {
+            if unsafe { IsWindow(Some(p_hwnd)).as_bool() && IsWindowVisible(p_hwnd).as_bool() } {
+                let _ = unsafe { ShowWindow(p_hwnd, SW_HIDE) };
+            }
+        }
+        return;
+    }
+    if with_probe(|state| state.menu_clicked_dismissed).unwrap_or(false) {
+        return;
+    }
+
+    let win_w_dip = (client_w as f64) / scale;
+    let menu_left_dip = (win_w_dip - 12.0 - MENU_WIDTH_DIP).max(0.0);
+    let menu_top_dip = 89.0;
+    let menu_w_px = (MENU_WIDTH_DIP * scale).round() as i32;
+    let menu_h_px = (menu_total_height_dip() * scale).round() as i32;
+    let client_x = (menu_left_dip * scale).round() as i32;
+    let client_y = (menu_top_dip * scale).round() as i32;
+    let mut pt = POINT {
+        x: client_x,
+        y: client_y,
+    };
+    unsafe {
+        let _ = ClientToScreen(hwnd, &mut pt);
+    }
+
+    let existing = with_probe(|state| {
+        state
+            .menu_popup
+            .filter(|p| unsafe { IsWindow(Some(p.hwnd)).as_bool() })
+            .map(|p| p.hwnd)
+    })
+    .flatten();
+
+    let popup_hwnd = match existing.or_else(|| ensure_menu_popup_hwnd(hwnd)) {
+        Some(h) => h,
+        None => return,
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            popup_hwnd,
+            Some(HWND_TOP),
+            pt.x,
+            pt.y,
+            menu_w_px,
+            menu_h_px,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let _ = ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
+        let _ = InvalidateRect(Some(popup_hwnd), None, false);
+    }
+
+    let screen_rect = [pt.x, pt.y, pt.x + menu_w_px, pt.y + menu_h_px];
+    let mut item_rects = serde_json::Map::new();
+    for (idx, row) in MENU_ROWS.iter().enumerate() {
+        if let MenuRowSpec::Item { label, cmd } = row {
+            let (l, t, r, b) = menu_row_bounds_px(idx, scale, menu_w_px);
+            item_rects.insert(
+                (*cmd).to_string(),
+                json!({
+                    "label": label,
+                    "screen_rect_px": [pt.x + l, pt.y + t, pt.x + r, pt.y + b],
+                }),
+            );
+        }
+    }
+
+    let wv_top_dip = (wv_rect.top as f64) / scale;
+    let wv_right_dip = (wv_rect.right as f64) / scale;
+    let wv_bottom_dip = (wv_rect.bottom as f64) / scale;
+    let menu_bottom_dip = menu_top_dip + menu_total_height_dip();
+    let menu_right_dip = menu_left_dip + MENU_WIDTH_DIP;
+    let overlaps = menu_bottom_dip > wv_top_dip
+        && menu_top_dip < wv_bottom_dip
+        && menu_right_dip > 0.0
+        && menu_left_dip < wv_right_dip;
+
+    with_probe(|state| {
+        let prev_hover = state.menu_popup.and_then(|p| p.hovered_row);
+        state.menu_popup = Some(MenuPopupState {
+            hwnd: popup_hwnd,
+            scale,
+            hovered_row: prev_hover,
+        });
+        state.report.menu_overlay_observation = Some(json!({
+            "mechanism": "win32_owned_popup_hwnd",
+            "popup_hwnd_visible": unsafe { IsWindowVisible(popup_hwnd).as_bool() },
+            "popup_rect_screen_px": screen_rect,
+            "popup_item_rects_screen_px": item_rects,
+            "menu_rect_dip": {
+                "left": menu_left_dip,
+                "top": menu_top_dip,
+                "right": menu_right_dip,
+                "bottom": menu_bottom_dip,
+            },
+            "webview_rect_dip": {
+                "left": 0.0,
+                "top": wv_top_dip,
+                "right": wv_right_dip,
+                "bottom": wv_bottom_dip,
+            },
+            "overlaps": overlaps,
+            "webview_bounds_preserved": true,
+            "airspace_restriction": "child_hwnd_occludes_parent_swapchain_mitigated_by_owned_popup_hwnd",
+            "last_clicked_command": state.report.last_menu_command,
+        }));
+    });
+}
+
 fn apply_layout_outside_borrow(layout: WebViewLayout) {
     let snapshot = with_probe(|state| {
         state.last_layout = Some(layout);
         let hwnd = resolve_host_hwnd(state)?;
         let (rect, scale, client_w, client_h) = compute_bounds(hwnd, &layout);
-
-        if layout.open_menu && layout.active_is_webview {
-            let win_w_dip = (client_w as f64) / scale;
-            let menu_right_dip = (win_w_dip - 12.0).max(0.0);
-            let menu_left_dip = (menu_right_dip - 192.0).max(0.0);
-            let menu_top_dip = 89.0;
-            let menu_bottom_dip = menu_top_dip + 280.0;
-            let wv_top_dip = (rect.top as f64) / scale;
-            let wv_right_dip = (rect.right as f64) / scale;
-            let wv_bottom_dip = (rect.bottom as f64) / scale;
-            let overlaps = menu_bottom_dip > wv_top_dip
-                && menu_top_dip < wv_bottom_dip
-                && menu_right_dip > 0.0
-                && menu_left_dip < wv_right_dip;
-            state.report.menu_overlay_observation = Some(json!({
-                "menu_rect_dip": {
-                    "left": menu_left_dip,
-                    "top": menu_top_dip,
-                    "right": menu_right_dip,
-                    "bottom": menu_bottom_dip,
-                },
-                "webview_rect_dip": {
-                    "left": 0.0,
-                    "top": wv_top_dip,
-                    "right": wv_right_dip,
-                    "bottom": wv_bottom_dip,
-                },
-                "overlaps": overlaps,
-                "airspace_restriction": "WebView2 child HWND (Chrome_WidgetWin_0) always paints above parent wgpu/iced swapchain; iced z-50 dropdown menu overlaps WebView rect and is occluded unless rendered in an owned popup HWND or WebView bounds are trimmed/hidden",
-            }));
-        }
 
         let bounds_tuple = (rect.left, rect.top, rect.right, rect.bottom);
         let bounds_changed = state.last_bounds != Some(bounds_tuple);
@@ -1492,11 +1907,11 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             .iter()
             .map(|(&tab_id, com)| (tab_id, com.controller.clone()))
             .collect();
-        Some((rect, handles))
+        Some((hwnd, rect, scale, client_w, handles))
     })
     .flatten();
 
-    let Some((rect, handles)) = snapshot else {
+    let Some((hwnd, rect, scale, client_w, handles)) = snapshot else {
         return;
     };
 
@@ -1508,6 +1923,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             let _ = controller.SetIsVisible(visible);
         }
     }
+    sync_menu_popup(hwnd, &layout, scale, client_w, &rect);
 }
 
 fn drive_pending_evals() {
@@ -1689,12 +2105,24 @@ pub fn sync_on_ui_thread(
                         actions.push(DeferredComAction::NeedEnvStart);
                     }
                 }
-                WebViewCommand::GoBack { tab_id } => {
+                WebViewCommand::GoBack { tab_id, generation } => {
+                    if let Some(t) = state.tabs.get_mut(&tab_id) {
+                        t.generation = generation;
+                        t.pending_url = Some(t.current_url.clone());
+                        t.in_flight_nav = true;
+                        t.handoff_pending_gen = None;
+                    }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
                         actions.push(DeferredComAction::GoBack(com.webview.clone()));
                     }
                 }
-                WebViewCommand::GoForward { tab_id } => {
+                WebViewCommand::GoForward { tab_id, generation } => {
+                    if let Some(t) = state.tabs.get_mut(&tab_id) {
+                        t.generation = generation;
+                        t.pending_url = Some(t.current_url.clone());
+                        t.in_flight_nav = true;
+                        t.handoff_pending_gen = None;
+                    }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
                         actions.push(DeferredComAction::GoForward(com.webview.clone()));
                     }
@@ -1703,6 +2131,7 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.generation = generation;
                         t.pending_url = Some(t.current_url.clone());
+                        t.in_flight_nav = true;
                         t.top_nav_urls = vec![t.current_url.clone()];
                         t.handoff_pending_gen = None;
                     }
@@ -1714,6 +2143,7 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.generation += 1;
                         t.pending_url = None;
+                        t.in_flight_nav = false;
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
@@ -1724,6 +2154,7 @@ pub fn sync_on_ui_thread(
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.closed = true;
                         t.pending_url = None;
+                        t.in_flight_nav = false;
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
@@ -1735,7 +2166,17 @@ pub fn sync_on_ui_thread(
                     key,
                     script,
                 } => {
-                    state.pending_evals.push_back((tab_id, key, script));
+                    if state.options.probe_mode {
+                        state.pending_evals.push_back((tab_id, key, script));
+                    } else {
+                        state.report.failures.push(json!({
+                            "tab_id": tab_id,
+                            "generation": state.tabs.get(&tab_id).map_or(0, |t| t.generation),
+                            "url": "",
+                            "web_error_status": 0,
+                            "message": format!("webview probe eval refused outside --webview-probe (key={key})"),
+                        }));
+                    }
                 }
                 WebViewCommand::FocusWebView { tab_id } => {
                     if let Some(com) = state.com_tabs.get(&tab_id) {
@@ -1878,13 +2319,19 @@ pub fn close_all_on_ui_thread() {
             tab.closed = true;
             tab.pending_url = None;
         }
+        let popup = state.menu_popup.take().map(|p| p.hwnd);
         let env = state.env.take();
         let created = state.report.webview_created;
-        (coms, env, created)
+        (coms, popup, env, created)
     });
-    let Some((coms, env, created)) = taken else {
+    let Some((coms, popup, env, created)) = taken else {
         return;
     };
+    if let Some(p_hwnd) = popup {
+        if unsafe { IsWindow(Some(p_hwnd)).as_bool() } {
+            let _ = unsafe { DestroyWindow(p_hwnd) };
+        }
+    }
     for (_, com) in coms {
         let _ = unsafe { com.webview.Stop() };
         let _ = unsafe { com.controller.Close() };
@@ -1904,6 +2351,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
         json!({
             "enabled": state.options.enabled,
             "desktop_mode": r.desktop_mode,
+            "probe_mode": state.options.probe_mode,
             "binding": "direct-webview2-com-0.39.1",
             "webview_created": r.webview_created,
             "init_phase": r.init_phase,
