@@ -88,17 +88,17 @@ widget App {
     }
 
     view {
-        col (style: "relative w-full h-full bg-muted text-foreground") {
+        col (style: "relative w-full h-full rounded-lg border border-primary bg-muted text-foreground") {
             // ── Region 1: Tab strip (native title bar stays above) ──
             row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
                 for tab in .tabs {
                     if tab.active {
-                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md border border-primary bg-indigo-100 dark:bg-indigo-900") {
+                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md bg-indigo-100 dark:bg-indigo-900") {
                             button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 px-1.5 rounded bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-50 dark:hover:bg-indigo-800" }
                             button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-200 dark:hover:bg-indigo-800" }
                         }
                     } else {
-                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md border border-transparent bg-transparent") {
+                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md bg-transparent") {
                             button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 px-1.5 rounded bg-transparent text-sm text-muted-foreground hover:bg-background hover:text-foreground" }
                             button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
                         }
