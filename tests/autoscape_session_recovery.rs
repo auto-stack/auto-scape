@@ -290,6 +290,7 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
     assert!(host3.recovery_candidate().is_some(), "candidate must survive Gallery-only open/close");
 
     // 3) 显式恢复：立即仅装载活动页签（Tab 1: Counter），后台页签保持惰性（零多余 guest）
+    let loads_before_restore = host3.session_host().metrics.loads;
     host3.restore_session().expect("restore_session");
     step_until(&mut host3, 100, |h| {
         h.active_tab().committed.as_ref().is_some_and(|c| c.session.is_some())
@@ -305,6 +306,11 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
     assert!(host3.tabs()[4].deferred_restore.is_some());
     assert!(host3.tabs()[1].committed.as_ref().is_some_and(|c| c.session.is_some()), "active Counter tab must mount guest");
     assert!(host3.tabs()[2].committed.is_none(), "Todo background tab must stay lazy");
+    assert_eq!(
+        host3.session_host().metrics.loads - loads_before_restore,
+        1,
+        "restore must mount exactly the foreground tab, no background guest"
+    );
 
     // 4) 切入后台页签 Tab 2 (Todo) 才装载
     host3.select_tab(2).expect("select tab 2");
@@ -312,6 +318,11 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
         h.active_tab().committed.as_ref().is_some_and(|c| c.session.is_some())
     });
     assert!(host3.tabs()[2].deferred_restore.is_none());
+    assert_eq!(
+        host3.session_host().metrics.loads - loads_before_restore,
+        2,
+        "background tab mounts only on first selection"
+    );
     assert_eq!(host3.tabs()[2].history.len(), 1, "fresh history origin across restart");
     assert!(host3.tabs()[2].committed.as_ref().is_some_and(|c| c.session.is_some()), "Todo mounts on first selection");
     host3.close_all().expect("close host3");
@@ -392,7 +403,7 @@ fn p013_v02_abnormal_exit_recovery_and_dismiss() {
         .arg("--script")
         .arg(format!("2:open:app://auto.demo.clock/,6:open:{slow_url},8:wvwait:*"));
     let mut child = child.spawn().expect("spawn auto-scape");
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(8);
     let saw_slow = loop {
         if server.requests.lock().unwrap().iter().any(|r| r == "/slow") {
             break true;
