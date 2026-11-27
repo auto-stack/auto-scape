@@ -43,6 +43,9 @@ widget App {
         SyncNav(int, str, bool, str, str, bool, bool, bool, str, bool),
         SyncChrome(bool, bool, bool, str, str, str, bool, bool),
         SyncViewport(bool, bool, str, str),
+        RestoreSession,
+        DismissSessionRecovery,
+        SyncRecovery(bool, bool, str),
         WindowMinimize,
         WindowMaximizeToggle,
         WindowClose
@@ -87,6 +90,9 @@ widget App {
         var cmd_arg str = ""
         var cmd_index int = 0
         var focus_seq int = 0
+        var session_recovery_visible bool = false
+        var session_recovery_crashed bool = false
+        var session_recovery_summary str = ""
     }
 
     view {
@@ -222,6 +228,22 @@ widget App {
                         outlet
                     } else if .show_gallery {
                         col (style: "p-5 gap-3") {
+                            if .session_recovery_visible {
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
+                                    col (style: "gap-0.5") {
+                                        if .session_recovery_crashed {
+                                            text "上次浏览意外退出，是否恢复之前的页签？" { style: "text-sm font-medium text-foreground" }
+                                        } else {
+                                            text "可恢复上次关闭时的浏览页签" { style: "text-sm font-medium text-foreground" }
+                                        }
+                                        text .session_recovery_summary { style: "text-xs text-muted-foreground" }
+                                    }
+                                    row (style: "gap-2") {
+                                        button "恢复上次会话" { onclick: .RestoreSession, style: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
+                                        button "放弃" { onclick: .DismissSessionRecovery, style: "px-2.5 py-1.5 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    }
+                                }
+                            }
                             row (style: "w-full items-center justify-between") {
                                 text "Gallery" { style: "text-lg font-semibold text-foreground" }
                                 text "本地应用目录" { style: "text-xs text-muted-foreground" }
@@ -564,6 +586,19 @@ widget App {
             if !.address_dirty && .address_text == "" {
                 .address_text = address_fallback
             }
+        }
+        .RestoreSession -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "restore_session"
+        }
+        .DismissSessionRecovery -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "dismiss_session_recovery"
+        }
+        .SyncRecovery(visible bool, crashed bool, summary str) -> {
+            .session_recovery_visible = visible
+            .session_recovery_crashed = crashed
+            .session_recovery_summary = summary
         }
     }
 }

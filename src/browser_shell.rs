@@ -510,6 +510,7 @@ pub struct NavFailure {
     pub address: String,
     pub message: String,
     pub generation: u64,
+    pub is_crash: bool,
 }
 
 /// 一个页签（轻量元数据；与实际驻留会话分离）。
@@ -521,6 +522,11 @@ pub struct ShellTab {
     pub pending: Option<PendingNav>,
     pub failure: Option<NavFailure>,
     pub nav_generation: u64,
+    /// PLAN-013：惰性恢复目标（后台页签首次选中时才装载）。
+    pub deferred_restore: Option<crate::session_store::SavedTab>,
+    /// PLAN-013：WebView2 渲染进程或共享浏览器进程故障标记。
+    pub webview_crashed: bool,
+    pub webview_env_gen: u64,
     /// PLAN-1128：目录页上的教程/源码预览（非 guest；不改变已提交地址与
     /// 历史）。导航离开目录时清空。
     pub preview: Option<Preview>,
@@ -544,6 +550,9 @@ impl ShellTab {
             pending: None,
             failure: None,
             nav_generation: 0,
+            deferred_restore: None,
+            webview_crashed: false,
+            webview_env_gen: 0,
             preview: None,
             preview_error: None,
             webview_can_go_back: false,
@@ -556,6 +565,9 @@ impl ShellTab {
 
     /// 页签标题（提交地址的显示名；无提交 = Gallery）。
     pub fn title(&self) -> &str {
+        if let Some(saved) = self.deferred_restore.as_ref() {
+            return &saved.title;
+        }
         if let Some(title) = self.webview_title.as_deref().filter(|t| !t.is_empty()) {
             if self
                 .committed
@@ -662,6 +674,12 @@ pub enum ShellAction {
         width: i32,
         height: i32,
     },
+    /// PLAN-013：会话恢复与故障重试脚本动作。
+    RestoreSession,
+    DismissSessionRecovery,
+    RetryFailed,
+    WebViewCrashRenderer,
+    WebViewCrashBrowser,
 }
 
 /// AutoScape 浏览器宿主：冻结登记表 + 页签表 + 导航状态机 + 收藏 +
@@ -721,6 +739,19 @@ pub struct AutoscapeHost {
     /// 脚本收口要求关窗：下一个 tick 在主线程执行 `close_all`（资源终态）。
     shutdown_requested: bool,
     shutdown_result: Option<Result<(), String>>,
+    /// PLAN-013：会话快照持久化与恢复状态。
+    session_store: crate::session_store::SessionStore,
+    session_lock: Option<crate::session_store::SessionLock>,
+    is_session_writer: bool,
+    recovery_candidate: Option<crate::session_store::SessionRecoveryCandidate>,
+    has_user_browsed: bool,
+    session_load_state: String,
+    session_last_save_error: Option<String>,
+    session_writes_count: u64,
+    session_restored_count: u64,
+    session_dismissed: bool,
+    session_write_error_override: Option<String>,
+    last_crashed_env_gen: u64,
 }
 
 impl AutoscapeHost {
@@ -752,12 +783,58 @@ impl AutoscapeHost {
                 }
             }
         }
-        let store = BookmarkStore::new(config_root);
+        let store = BookmarkStore::new(config_root.clone());
         let bookmarks = match store.load() {
             BookmarkLoad::Loaded(list) | BookmarkLoad::Missing(list) => list,
             BookmarkLoad::Corrupt { message, fallback } => {
                 errors.push(format!("bookmarks: {message}; starting from empty list"));
                 fallback
+            }
+        };
+        let session_store = crate::session_store::SessionStore::new(config_root.clone());
+        let (session_lock, is_session_writer) =
+            match crate::session_store::SessionLock::try_acquire(&config_root) {
+                Ok(Some(lock)) => (Some(lock), true),
+                Ok(None) => (None, false),
+                Err(error) => {
+                    errors.push(format!("session lock: {error}"));
+                    (None, false)
+                }
+            };
+        let mut recovery_candidate = None;
+        let session_load_state = if !is_session_writer {
+            "secondary_read_only".to_string()
+        } else {
+            match session_store.load() {
+                crate::session_store::SessionLoad::Missing => "missing".to_string(),
+                crate::session_store::SessionLoad::Corrupt(message) => {
+                    errors.push(format!("session: {message}"));
+                    "corrupt".to_string()
+                }
+                crate::session_store::SessionLoad::UnsupportedVersion { version, message } => {
+                    errors.push(format!("session: {message}"));
+                    format!("unsupported_version_{version}")
+                }
+                crate::session_store::SessionLoad::Loaded(snap) => {
+                    let crashed = !snap.clean_shutdown;
+                    let recoverable = !snap.tabs.is_empty()
+                        && (snap.tabs.len() > 1 || snap.tabs[0].address != "app://auto.gallery/");
+                    if recoverable {
+                        recovery_candidate = Some(
+                            crate::session_store::SessionRecoveryCandidate {
+                                snapshot: snap,
+                                crashed,
+                            },
+                        );
+                        if crashed {
+                            "loaded_crashed".to_string()
+                        } else {
+                            "loaded_clean".to_string()
+                        }
+                    } else {
+                        "loaded_empty".to_string()
+                    }
+                }
             }
         };
         let mut sessions = AseSessionHost::new(session_apps.clone());
@@ -814,6 +891,18 @@ impl AutoscapeHost {
             tick_no: 0,
             shutdown_requested: false,
             shutdown_result: None,
+            session_store,
+            session_lock,
+            is_session_writer,
+            recovery_candidate,
+            has_user_browsed: false,
+            session_load_state,
+            session_last_save_error: None,
+            session_writes_count: 0,
+            session_restored_count: 0,
+            session_dismissed: false,
+            session_write_error_override: None,
+            last_crashed_env_gen: 0,
         };
         shell.new_gallery_tab();
         shell
@@ -1293,6 +1382,7 @@ impl AutoscapeHost {
         // 新页签成为活动页签（无 guest 会话 → 会话层选中态清空由
         // commit/select 语义维护；此处显式落位）。
         self.activate_tab_index(self.tabs.len() - 1);
+        self.mark_user_browsed_and_checkpoint();
         id
     }
 
@@ -1307,6 +1397,7 @@ impl AutoscapeHost {
         }
         if index != self.active {
             self.activate_tab_index(index);
+            self.mark_user_browsed_and_checkpoint();
         }
         Ok(())
     }
@@ -1316,6 +1407,21 @@ impl AutoscapeHost {
         self.open_menu = None;
         self.hover_hint = None;
         self.address_editing = None;
+        if let Some(saved) = self.tabs[index].deferred_restore.take() {
+            let _ = self.sessions.deselect();
+            let webview_override = match saved.route {
+                HistoryRoute::WebView => Some(true),
+                HistoryRoute::AutowebLegacy => Some(false),
+                HistoryRoute::App | HistoryRoute::AddDoc => None,
+            };
+            let _ = self.navigate_with_mode_and_webview(
+                &saved.address,
+                NavMode::New,
+                None,
+                webview_override,
+            );
+            return;
+        }
         let session = self.tabs[index].committed.as_ref().and_then(|p| p.session);
         match session {
             Some(session) => {
@@ -1379,6 +1485,7 @@ impl AutoscapeHost {
             self.activate_tab_index(target);
         }
         self.request_address_focus();
+        self.mark_user_browsed_and_checkpoint();
         Ok(())
     }
 
@@ -1415,6 +1522,7 @@ impl AutoscapeHost {
                     address: input.trim().to_string(),
                     message: message.clone(),
                     generation: self.tabs[self.active].nav_generation,
+                    is_crash: false,
                 });
                 self.log("navigate", input, format!("refused: {message}"));
                 return Err(message);
@@ -1459,6 +1567,8 @@ impl AutoscapeHost {
             });
         }
         self.tabs[self.active].failure = None;
+        self.tabs[self.active].deferred_restore = None;
+        self.tabs[self.active].webview_crashed = false;
         // 目录预览与导航互斥：任何新导航离开目录索引（含重开同页）。
         self.tabs[self.active].preview = None;
         self.tabs[self.active].preview_error = None;
@@ -1492,6 +1602,7 @@ impl AutoscapeHost {
                                 address: target.canonical.clone(),
                                 message: error.clone(),
                                 generation,
+                                is_crash: false,
                             });
                             self.log("navigate", &target.canonical, format!("refused: {error}"));
                             self.errors
@@ -1506,6 +1617,7 @@ impl AutoscapeHost {
                         address: target.canonical.clone(),
                         message: error.clone(),
                         generation,
+                        is_crash: false,
                     });
                     self.log("navigate", &target.canonical, format!("refused: {error}"));
                     self.errors
@@ -1610,6 +1722,7 @@ impl AutoscapeHost {
                         address: target.canonical.clone(),
                         message: error.clone(),
                         generation,
+                        is_crash: false,
                     });
                     self.log("commit", &target.canonical, format!("refused: {error}"));
                     self.errors
@@ -1669,6 +1782,7 @@ impl AutoscapeHost {
             address: target.canonical.clone(),
             outcome: format!("committed (session {:?})", mounted_session),
         });
+        self.mark_user_browsed_and_checkpoint();
     }
 
     /// 后退：游标前移；目标历史页未驻留（会话已释放/未持有）→ 按原地址
@@ -1847,14 +1961,18 @@ impl AutoscapeHost {
         Ok(())
     }
 
-    /// 重试最近一次失败请求（同一地址新代次）。
+    /// 重试最近一次失败请求（同一地址新代次；进程故障重试保持原历史游标）。
     pub fn retry_failed(&mut self) -> Result<(), String> {
-        let address = self.tabs[self.active]
+        let failure = self.tabs[self.active]
             .failure
             .as_ref()
-            .map(|f| f.address.clone());
-        match address {
-            Some(address) => self.navigate(&address),
+            .map(|f| (f.address.clone(), f.is_crash));
+        match failure {
+            Some((address, true)) => {
+                self.tabs[self.active].webview_crashed = false;
+                self.navigate_with_mode(&address, NavMode::Refresh)
+            }
+            Some((address, false)) => self.navigate(&address),
             None => {
                 let message = "retry refused: no failed request".to_string();
                 self.log("retry", "", message.clone());
@@ -2034,7 +2152,7 @@ impl AutoscapeHost {
         match action {
             ShellAction::WebViewWait(substr) => {
                 let tab = self.active_tab();
-                if tab.pending.is_some() {
+                if tab.pending.is_some() || tab.webview_crashed || tab.failure.is_some() {
                     return false;
                 }
                 if substr == "*" {
@@ -2193,6 +2311,29 @@ impl AutoscapeHost {
                 }
                 Ok(())
             }
+            ShellAction::RestoreSession => self.restore_session(),
+            ShellAction::DismissSessionRecovery => self.dismiss_session_recovery(),
+            ShellAction::RetryFailed => self.retry_failed(),
+            ShellAction::WebViewCrashRenderer => {
+                #[cfg(windows)]
+                if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                    let tab_id = self.tabs[self.active].id;
+                    self.webview_commands.push(
+                        crate::webview_probe::WebViewCommand::CrashRenderer { tab_id },
+                    );
+                    return Ok(());
+                }
+                Err("webview crash simulation refused outside --webview-probe".to_string())
+            }
+            ShellAction::WebViewCrashBrowser => {
+                #[cfg(windows)]
+                if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                    self.webview_commands
+                        .push(crate::webview_probe::WebViewCommand::CrashBrowser);
+                    return Ok(());
+                }
+                Err("webview crash simulation refused outside --webview-probe".to_string())
+            }
         }
     }
 
@@ -2323,12 +2464,14 @@ impl AutoscapeHost {
                             outcome.request_count, outcome.cache_reused
                         ),
                     });
+                    self.mark_user_browsed_and_checkpoint();
                 }
                 Err(message) => {
                     self.tabs[index].failure = Some(NavFailure {
                         address: address.clone(),
                         message: message.clone(),
                         generation,
+                        is_crash: false,
                     });
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
@@ -2466,12 +2609,14 @@ impl AutoscapeHost {
                             outcome.request_count, outcome.cache_reused, outcome.vary_accept
                         ),
                     });
+                    self.mark_user_browsed_and_checkpoint();
                 }
                 Err(message) => {
                     self.tabs[index].failure = Some(NavFailure {
                         address: address.clone(),
                         message: message.clone(),
                         generation,
+                        is_crash: false,
                     });
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
@@ -2546,7 +2691,8 @@ impl AutoscapeHost {
             .committed
             .as_ref()
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
-            && active_tab.preview.is_none();
+            && active_tab.preview.is_none()
+            && !active_tab.webview_crashed;
         if self.webview_commands.is_empty() && !active_is_webview && self.webview_evidence.is_none()
         {
             return;
@@ -2656,6 +2802,7 @@ impl AutoscapeHost {
                             entry.route = HistoryRoute::WebView;
                         }
                         tab.failure = None;
+                        tab.webview_crashed = false;
                         tab.webview_can_go_back = can_go_back;
                         tab.webview_can_go_forward = can_go_forward;
                         tab.webview_segment_synced = true;
@@ -2669,6 +2816,7 @@ impl AutoscapeHost {
                             address: url,
                             outcome: "committed".to_string(),
                         });
+                        self.mark_user_browsed_and_checkpoint();
                     } else if in_page_matches {
                         let tab = &mut self.tabs[index];
                         if let Some(committed) = tab.committed.as_mut() {
@@ -2783,6 +2931,7 @@ impl AutoscapeHost {
                             address: url.clone(),
                             message: message.clone(),
                             generation,
+                            is_crash: false,
                         });
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
@@ -2995,9 +3144,124 @@ impl AutoscapeHost {
                 crate::webview_probe::WebViewOutcome::MenuDismissed => {
                     self.close_menu();
                 }
+                other @ (crate::webview_probe::WebViewOutcome::ProcessFailed { .. }
+                | crate::webview_probe::WebViewOutcome::BrowserProcessExited { .. }) => {
+                    self.apply_webview_outcome(other);
+                }
             }
         }
         self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
+    }
+
+    #[cfg(windows)]
+    pub fn apply_webview_outcome(&mut self, outcome: crate::webview_probe::WebViewOutcome) {
+        match outcome {
+            crate::webview_probe::WebViewOutcome::ProcessFailed {
+                tab_id,
+                env_generation,
+                controller_generation: _,
+                kind,
+                reason,
+            } => {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation: 0,
+                        action: "webview-process-failed",
+                        address: String::new(),
+                        outcome: "late process failure dropped (tab already closed)".to_string(),
+                    });
+                    return;
+                };
+                if env_generation < self.last_crashed_env_gen || env_generation < tab.webview_env_gen
+                {
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation: tab.nav_generation,
+                        action: "webview-process-failed",
+                        address: tab.committed_address().unwrap_or_default().to_string(),
+                        outcome: "stale process failure dropped".to_string(),
+                    });
+                    return;
+                }
+                tab.pending.take();
+                tab.webview_crashed = true;
+                tab.webview_env_gen = env_generation;
+                let addr = tab.committed_address().unwrap_or_default().to_string();
+                let gen = tab.nav_generation;
+                tab.failure = Some(NavFailure {
+                    address: addr.clone(),
+                    message: format!("网页进程异常退出 (kind={kind}): {reason}"),
+                    generation: gen,
+                    is_crash: true,
+                });
+                self.nav_log.push(NavEvent {
+                    tick: self.tick_no,
+                    tab: tab_id,
+                    generation: gen,
+                    action: "webview-process-failed",
+                    address: addr,
+                    outcome: format!("isolated tab failure (env_gen={env_generation}, kind={kind})"),
+                });
+            }
+            crate::webview_probe::WebViewOutcome::BrowserProcessExited {
+                env_generation,
+                affected_tab_ids,
+                process_id,
+                kind,
+                reason,
+            } => {
+                if env_generation <= self.last_crashed_env_gen {
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: 0,
+                        generation: env_generation,
+                        action: "webview-browser-exited",
+                        address: String::new(),
+                        outcome: "duplicate or stale browser exit dropped".to_string(),
+                    });
+                    return;
+                }
+                self.last_crashed_env_gen = env_generation;
+                let mut marked = 0usize;
+                for tab in &mut self.tabs {
+                    let is_wv = affected_tab_ids.contains(&tab.id)
+                        || tab
+                            .committed
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+                        || tab.pending.as_ref().is_some_and(|p| p.is_webview);
+                    if is_wv {
+                        tab.pending.take();
+                        tab.webview_crashed = true;
+                        tab.webview_env_gen = env_generation;
+                        let addr = tab.committed_address().unwrap_or_default().to_string();
+                        tab.failure = Some(NavFailure {
+                            address: addr,
+                            message: format!(
+                                "共享浏览器进程异常退出 (pid={process_id}, kind={kind}): {reason}"
+                            ),
+                            generation: tab.nav_generation,
+                            is_crash: true,
+                        });
+                        marked += 1;
+                    }
+                }
+                self.nav_log.push(NavEvent {
+                    tick: self.tick_no,
+                    tab: 0,
+                    generation: env_generation,
+                    action: "webview-browser-exited",
+                    address: String::new(),
+                    outcome: format!(
+                        "marked {marked} webview tab(s) (pid={process_id}, env_gen={env_generation})"
+                    ),
+                });
+            }
+            _ => {}
+        }
     }
 
     /// 请求脚本收口关窗（观察线程只置位；真实清理只在窗口 tick 主线程）。
@@ -3017,6 +3281,9 @@ impl AutoscapeHost {
     /// 关窗收口：释放全部 guest 会话（引擎 owner + 状态根）；网络请求
     /// 全部置位取消（worker 在通道关闭后随宿主退出）。
     pub fn close_all(&mut self) -> Result<(), String> {
+        if self.is_session_writer && self.has_user_browsed && self.recovery_candidate.is_none() {
+            self.publish_session_checkpoint(true);
+        }
         for tab in &mut self.tabs {
             if let Some(pending) = tab.pending.take() {
                 if let Some(cancel) = &pending.web {
@@ -3030,7 +3297,151 @@ impl AutoscapeHost {
             crate::webview_probe::close_all_on_ui_thread();
             self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
         }
-        self.sessions.close_all()
+        let res = self.sessions.close_all();
+        self.session_lock.take();
+        res
+    }
+
+    // ----- PLAN-013 会话恢复与持久化 -----
+
+    pub fn is_session_writer(&self) -> bool {
+        self.is_session_writer
+    }
+
+    pub fn recovery_candidate(&self) -> Option<&crate::session_store::SessionRecoveryCandidate> {
+        self.recovery_candidate.as_ref()
+    }
+
+    pub fn session_recovery_summary(&self) -> String {
+        let Some(cand) = self.recovery_candidate.as_ref() else {
+            return String::new();
+        };
+        let kind = if cand.crashed { "上次异常退出" } else { "上次正常关闭" };
+        format!("{} · {} 个页签可恢复", kind, cand.snapshot.tabs.len())
+    }
+
+    pub fn set_session_write_error_override(&mut self, msg: Option<String>) {
+        self.session_write_error_override = msg;
+    }
+
+    fn saved_tab_for(tab: &ShellTab) -> Option<crate::session_store::SavedTab> {
+        if let Some(saved) = tab.deferred_restore.as_ref() {
+            return Some(saved.clone());
+        }
+        let page = tab.committed.as_ref()?;
+        let route = tab
+            .history
+            .get(tab.cursor)
+            .map(|e| e.route)
+            .unwrap_or_else(|| match page.target.kind {
+                ShellAppKind::WebView => HistoryRoute::WebView,
+                ShellAppKind::WebDoc if page.target.add.is_some() => HistoryRoute::AddDoc,
+                ShellAppKind::WebDoc => HistoryRoute::AutowebLegacy,
+                ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::Node { .. } => {
+                    HistoryRoute::App
+                }
+            });
+        Some(crate::session_store::SavedTab {
+            address: page.target.canonical.clone(),
+            title: tab.title().to_string(),
+            route,
+        })
+    }
+
+    fn publish_session_checkpoint(&mut self, clean_shutdown: bool) {
+        if !self.is_session_writer {
+            return;
+        }
+        if let Some(err) = self.session_write_error_override.clone() {
+            let msg = format!("session save failed (disk keeps last valid write): {err}");
+            self.session_last_save_error = Some(msg.clone());
+            self.errors.push(msg);
+            return;
+        }
+        let tabs: Vec<crate::session_store::SavedTab> =
+            self.tabs.iter().filter_map(Self::saved_tab_for).collect();
+        let snap = crate::session_store::SessionSnapshot {
+            version: crate::session_store::SESSION_SCHEMA_VERSION,
+            clean_shutdown,
+            active_index: self.active.min(tabs.len().saturating_sub(1)),
+            tabs,
+        };
+        match self.session_store.save(&snap) {
+            Ok(()) => {
+                self.session_writes_count += 1;
+                self.session_last_save_error = None;
+            }
+            Err(error) => {
+                let msg = format!("session save failed (disk keeps last valid write): {error}");
+                self.session_last_save_error = Some(msg.clone());
+                self.errors.push(msg);
+            }
+        }
+    }
+
+    fn mark_user_browsed_and_checkpoint(&mut self) {
+        self.has_user_browsed = true;
+        self.recovery_candidate = None;
+        self.publish_session_checkpoint(false);
+    }
+
+    pub fn restore_session(&mut self) -> Result<(), String> {
+        let Some(candidate) = self.recovery_candidate.take() else {
+            return Err("restore refused: no session recovery candidate".to_string());
+        };
+        self.has_user_browsed = true;
+        self.session_restored_count += 1;
+        for tab in std::mem::take(&mut self.tabs) {
+            if let Some(pending) = tab.pending {
+                if let Some(cancel) = &pending.web {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                drop(pending.ticket);
+            }
+            if let Some(session) = tab.committed.and_then(|page| page.session) {
+                if let Err(error) = self.sessions.close_session(session) {
+                    self.errors.push(format!("restore close old session: {error}"));
+                }
+            }
+            #[cfg(windows)]
+            if self.webview_probe_enabled() {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::CloseTab { tab_id: tab.id });
+            }
+        }
+        for saved in candidate.snapshot.tabs {
+            let mut tab = ShellTab::new_gallery(self.next_tab_id);
+            self.next_tab_id += 1;
+            tab.deferred_restore = Some(saved);
+            self.tabs.push(tab);
+        }
+        if self.tabs.is_empty() {
+            self.new_gallery_tab();
+        } else {
+            let target_active = candidate
+                .snapshot
+                .active_index
+                .min(self.tabs.len().saturating_sub(1));
+            self.activate_tab_index(target_active);
+        }
+        self.publish_session_checkpoint(false);
+        self.log(
+            "session",
+            "",
+            format!("restored {} tab(s) (active {})", self.tabs.len(), self.active),
+        );
+        Ok(())
+    }
+
+    pub fn dismiss_session_recovery(&mut self) -> Result<(), String> {
+        if self.recovery_candidate.take().is_none() {
+            return Err("dismiss refused: no session recovery candidate".to_string());
+        }
+        self.has_user_browsed = true;
+        self.session_dismissed = true;
+        self.publish_session_checkpoint(false);
+        self.log("session", "", "dismissed recovery candidate".to_string());
+        Ok(())
     }
 
     // ----- 证据 -----
@@ -3051,6 +3462,10 @@ impl AutoscapeHost {
                     "id": tab.id,
                     "title": tab.title(),
                     "committed_address": tab.committed_address(),
+                    "deferred_restore": tab.deferred_restore.as_ref().map(|d| serde_json::json!({
+                        "address": d.address, "title": d.title, "route": d.route,
+                    })),
+                    "webview_crashed": tab.webview_crashed,
                     "committed_session": tab.committed.as_ref().and_then(|p| p.session),
                     "pending": tab.pending.as_ref().map(|p| serde_json::json!({
                         "generation": p.generation,
@@ -3141,6 +3556,18 @@ impl AutoscapeHost {
                 "action": e.action, "address": e.address, "outcome": e.outcome,
             })).collect::<Vec<_>>(),
             "webview_probe": self.webview_evidence_json(),
+            "session_recovery": {
+                "is_writer": self.is_session_writer,
+                "load_state": self.session_load_state,
+                "has_candidate": self.recovery_candidate.is_some(),
+                "crashed": self.recovery_candidate.as_ref().is_some_and(|c| c.crashed),
+                "candidate_tabs": self.recovery_candidate.as_ref().map_or(0, |c| c.snapshot.tabs.len()),
+                "has_user_browsed": self.has_user_browsed,
+                "writes_count": self.session_writes_count,
+                "restored_count": self.session_restored_count,
+                "dismissed": self.session_dismissed,
+                "last_save_error": self.session_last_save_error,
+            },
             "errors": self.errors,
         })
     }

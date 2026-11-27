@@ -4,5 +4,6 @@ pub mod add_doc;
 pub mod auto_shell;
 pub mod browser_shell;
 pub mod remote_app;
+pub mod session_store;
 #[cfg(windows)]
 pub mod webview_probe;

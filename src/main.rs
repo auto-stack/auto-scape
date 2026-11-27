@@ -493,6 +493,17 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
             "focusaddr" => ShellAction::FocusAddressBar,
             "focusweb" => ShellAction::FocusWebView,
             "menu" => ShellAction::ToggleWindowMenu,
+            "restoresession" => ShellAction::RestoreSession,
+            "dismissrecovery" => ShellAction::DismissSessionRecovery,
+            "retry" => ShellAction::RetryFailed,
+            "wvcrash" => match rest.first().copied() {
+                Some("renderer") => ShellAction::WebViewCrashRenderer,
+                Some("browser") => ShellAction::WebViewCrashBrowser,
+                _ => {
+                    eprintln!("auto-scape: wvcrash needs `renderer` or `browser`: {part}");
+                    std::process::exit(2);
+                }
+            },
             "resize" => {
                 let dims = rest.join(":");
                 let Some((w, h)) = dims.split_once('x') else {

@@ -20,22 +20,28 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment8,
-    ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions, ICoreWebView2_11, ICoreWebView2_2,
-    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment5,
+    ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2_11, ICoreWebView2_2, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
-    HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
+    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
+    ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
     WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
     FillRect, FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
@@ -126,6 +132,10 @@ pub enum WebViewCommand {
     WindowMinimize,
     WindowMaximizeToggle,
     WindowClose,
+    CrashRenderer {
+        tab_id: usize,
+    },
+    CrashBrowser,
 }
 
 #[derive(Clone, Debug)]
@@ -182,6 +192,20 @@ pub enum WebViewOutcome {
     },
     MenuCommand(String),
     MenuDismissed,
+    ProcessFailed {
+        tab_id: usize,
+        env_generation: u64,
+        controller_generation: u64,
+        kind: i32,
+        reason: String,
+    },
+    BrowserProcessExited {
+        env_generation: u64,
+        affected_tab_ids: Vec<usize>,
+        process_id: u32,
+        kind: i32,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -207,6 +231,7 @@ struct TabNavState {
     can_go_forward: bool,
     closed: bool,
     controller_pending: bool,
+    controller_generation: u64,
     in_flight_nav: bool,
     blocked_schemes_count: usize,
     top_nav_urls: Vec<String>,
@@ -224,6 +249,7 @@ impl TabNavState {
             can_go_forward: false,
             closed: false,
             controller_pending: false,
+            controller_generation: 0,
             in_flight_nav: false,
             blocked_schemes_count: 0,
             top_nav_urls: vec![url],
@@ -265,6 +291,7 @@ struct ProbeReport {
     host_objects_allowed: Option<bool>,
     web_message_enabled: Option<bool>,
     last_menu_command: Option<String>,
+    fault_events: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -285,6 +312,12 @@ struct ProbeState {
     com_initialized: bool,
     env: Option<ICoreWebView2Environment>,
     env_creating: bool,
+    env_generation: u64,
+    crashed_env_gens: Vec<u64>,
+    /// 渲染进程故障后已无存活页签而退役的环境代次：其浏览器进程随后的退出是拆除，不是新故障。
+    retired_env_gens: Vec<u64>,
+    closing_all: bool,
+    pending_crash_renderer: bool,
     env_failed: Option<String>,
     env_started_at: Option<Instant>,
     tabs: BTreeMap<usize, TabNavState>,
@@ -311,6 +344,11 @@ impl ProbeState {
             com_initialized: false,
             env: None,
             env_creating: false,
+            env_generation: 0,
+            crashed_env_gens: Vec::new(),
+            retired_env_gens: Vec::new(),
+            closing_all: false,
+            pending_crash_renderer: false,
             env_failed: None,
             env_started_at: None,
             tabs: BTreeMap::new(),
@@ -654,6 +692,40 @@ fn compute_bounds(hwnd: HWND, layout: &WebViewLayout) -> (RECT, f64, i32, i32) {
     (rect, scale, client.right, client.bottom)
 }
 
+fn terminate_webview_process_by_kind(
+    env: &ICoreWebView2Environment,
+    target_kind: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_KIND,
+) -> bool {
+    let Ok(env8) = env.cast::<ICoreWebView2Environment8>() else {
+        return false;
+    };
+    let Ok(infos) = (unsafe { env8.GetProcessInfos() }) else {
+        return false;
+    };
+    let mut len = 0u32;
+    if unsafe { infos.Count(&mut len) }.is_err() {
+        return false;
+    }
+    for i in 0..len {
+        let Ok(info) = (unsafe { infos.GetValueAtIndex(i) }) else {
+            continue;
+        };
+        let mut kind = Default::default();
+        let mut pid = 0i32;
+        if unsafe { info.Kind(&mut kind) }.is_err() || unsafe { info.ProcessId(&mut pid) }.is_err() {
+            continue;
+        }
+        if kind == target_kind && pid > 0 {
+            if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid as u32) } {
+                let _ = unsafe { TerminateProcess(handle, 1) };
+                let _ = unsafe { CloseHandle(handle) };
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn collect_process_snapshot(env: Option<&ICoreWebView2Environment>, webview_created: bool, phase: &str) -> serde_json::Value {
     let mut count = 0usize;
     let mut kinds = Vec::new();
@@ -786,12 +858,13 @@ fn maybe_start_environment() {
 
         let _ = std::fs::create_dir_all(&state.options.profile_dir);
         state.env_creating = true;
+        state.env_generation += 1;
         state.report.init_phase = "environment_creating".to_string();
-        Some(state.options.clone())
+        Some((state.options.clone(), state.env_generation))
     })
     .flatten();
 
-    let Some(options) = prep else {
+    let Some((options, env_gen)) = prep else {
         return;
     };
 
@@ -825,7 +898,7 @@ fn maybe_start_environment() {
 
     let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
         move |error_code, environment| {
-            on_environment_created(error_code, environment);
+            on_environment_created(env_gen, error_code, environment);
             Ok(())
         },
     ));
@@ -850,7 +923,78 @@ fn maybe_start_environment() {
     }
 }
 
+fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str) {
+    let result = with_probe(|state| {
+        if state.closing_all || env_gen != state.env_generation {
+            state.report.dropped_late_callbacks += 1;
+            return None;
+        }
+        if state.retired_env_gens.contains(&env_gen) {
+            state.report.dropped_late_callbacks += 1;
+            state.report.fault_events.push(json!({
+                "event": "BrowserProcessExited",
+                "env_generation": env_gen,
+                "pid": pid,
+                "kind": kind,
+                "outcome": "expected teardown of retired environment dropped",
+            }));
+            return None;
+        }
+        if state.crashed_env_gens.contains(&env_gen) {
+            state.report.dropped_late_callbacks += 1;
+            return None;
+        }
+        state.crashed_env_gens.push(env_gen);
+        state.env = None;
+        state.env_creating = false;
+        state.env_failed = None;
+        let coms = std::mem::take(&mut state.com_tabs);
+        let mut affected_tab_ids = Vec::new();
+        for (&id, tab) in &mut state.tabs {
+            if !tab.closed
+                && (coms.contains_key(&id)
+                    || tab.pending_url.is_some()
+                    || !tab.current_url.is_empty())
+            {
+                tab.pending_url = None;
+                tab.controller_pending = false;
+                tab.in_flight_nav = false;
+                affected_tab_ids.push(id);
+            }
+        }
+        let reason = format!("{source} (pid={pid}, kind={kind})");
+        state.report.fault_events.push(json!({
+            "event": source,
+            "env_generation": env_gen,
+            "pid": pid,
+            "kind": kind,
+            "affected_tab_ids": affected_tab_ids,
+        }));
+        state.outcomes.push_back(WebViewOutcome::BrowserProcessExited {
+            env_generation: env_gen,
+            affected_tab_ids,
+            process_id: pid,
+            kind,
+            reason,
+        });
+        Some((coms, state.webview_host_hwnd))
+    })
+    .flatten();
+
+    if let Some((coms, wv_host)) = result {
+        if let Some(hwnd) = wv_host {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        for (_, com) in coms {
+            let _ = unsafe { com.controller.Close() };
+        }
+    }
+}
+
 fn on_environment_created(
+    env_gen: u64,
     error_code: windows::core::Result<()>,
     environment: Option<ICoreWebView2Environment>,
 ) {
@@ -861,26 +1005,53 @@ fn on_environment_created(
         .as_ref()
         .map(|env| collect_process_snapshot(Some(env), true, "after_env_ready"));
 
-    with_probe(|state| {
+    let subscribed_env = with_probe(|state| {
         state.env_creating = false;
+        if state.closing_all || env_gen != state.env_generation {
+            state.report.dropped_late_callbacks += 1;
+            return None;
+        }
         let Some(env) = env_opt else {
             let msg = "WebView2 environment creation failed".to_string();
             state.env_failed = Some(msg.clone());
             state.report.runtime_error = Some(msg.clone());
             state.report.init_phase = "environment_failed".to_string();
             fail_all_pending_tabs(state, &msg, 0);
-            return;
+            return None;
         };
         state.report.webview_created = true;
         state.report.init_phase = "environment_ready".to_string();
         if let Some(started) = state.env_started_at {
             state.report.init_ms = Some(started.elapsed().as_millis() as u64);
         }
-        state.env = Some(env);
+        state.env = Some(env.clone());
         if let Some(s) = snap {
             state.report.process_snapshots.push(s);
         }
-    });
+        Some(env)
+    })
+    .flatten();
+
+    if let Some(env) = subscribed_env {
+        if let Ok(env5) = env.cast::<ICoreWebView2Environment5>() {
+            let mut token = 0i64;
+            let _ = unsafe {
+                env5.add_BrowserProcessExited(
+                    &BrowserProcessExitedEventHandler::create(Box::new(move |_sender, args| {
+                        let mut kind = Default::default();
+                        let mut pid = 0u32;
+                        if let Some(a) = args.as_ref() {
+                            let _ = a.BrowserProcessExitKind(&mut kind);
+                            let _ = a.BrowserProcessId(&mut pid);
+                        }
+                        handle_browser_process_exited(env_gen, pid, kind.0, "BrowserProcessExited");
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+            };
+        }
+    }
     drive_pending_controllers();
 }
 
@@ -987,9 +1158,18 @@ fn drive_pending_controllers() {
     };
 
     for tab_id in waiting {
+        let ctrl_gen = with_probe(|state| {
+            let tab = state.tabs.get_mut(&tab_id)?;
+            tab.controller_generation += 1;
+            Some((state.env_generation, tab.controller_generation))
+        })
+        .flatten();
+        let Some((env_gen, ctrl_gen)) = ctrl_gen else {
+            continue;
+        };
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |error_code, controller| {
-                on_controller_created(tab_id, error_code, controller);
+                on_controller_created(tab_id, env_gen, ctrl_gen, error_code, controller);
                 Ok(())
             },
         ));
@@ -1014,6 +1194,8 @@ fn drive_pending_controllers() {
 
 fn on_controller_created(
     tab_id: usize,
+    env_gen: u64,
+    ctrl_gen: u64,
     error_code: windows::core::Result<()>,
     controller: Option<ICoreWebView2Controller>,
 ) {
@@ -1044,7 +1226,12 @@ fn on_controller_created(
         if let Some(tab) = state.tabs.get_mut(&tab_id) {
             tab.controller_pending = false;
         }
-        state.tabs.get(&tab_id).is_some_and(|t| !t.closed)
+        !state.closing_all
+            && state.env_generation == env_gen
+            && state
+                .tabs
+                .get(&tab_id)
+                .is_some_and(|t| !t.closed && t.controller_generation == ctrl_gen)
     })
     .unwrap_or(false);
 
@@ -1085,7 +1272,7 @@ fn on_controller_created(
     let mut browser_pid = 0u32;
     let got_pid = unsafe { webview.BrowserProcessId(&mut browser_pid) }.is_ok();
 
-    if let Err(err) = unsafe { configure_security_and_handlers(tab_id, &ctrl, &webview) } {
+    if let Err(err) = unsafe { configure_security_and_handlers(tab_id, env_gen, ctrl_gen, &ctrl, &webview) } {
         let _ = unsafe { ctrl.Close() };
         with_probe(|state| {
             if let Some(tab) = state.tabs.get_mut(&tab_id) {
@@ -1149,6 +1336,8 @@ fn on_controller_created(
 
 unsafe fn configure_security_and_handlers(
     tab_id: usize,
+    env_gen: u64,
+    ctrl_gen: u64,
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
 ) -> windows::core::Result<()> {
@@ -1880,6 +2069,85 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     )?;
 
+    webview.add_ProcessFailed(
+        &ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+            let kind = args
+                .as_ref()
+                .and_then(|a| {
+                    let mut k = Default::default();
+                    a.ProcessFailedKind(&mut k).ok().map(|()| k)
+                })
+                .unwrap_or_default();
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                handle_browser_process_exited(env_gen, 0, kind.0, "ProcessFailed_BrowserProcessExited");
+                return Ok(());
+            }
+            let (stale, hide_hwnd, dropped_com) = with_probe(|state| {
+                let stale = state.closing_all
+                    || env_gen != state.env_generation
+                    || state
+                        .tabs
+                        .get(&tab_id)
+                        .is_none_or(|t| t.closed || t.controller_generation != ctrl_gen);
+                if stale {
+                    state.report.dropped_late_callbacks += 1;
+                    return (true, None, None);
+                }
+                let dropped_com = state.com_tabs.remove(&tab_id);
+                if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                    tab.pending_url = None;
+                    tab.controller_pending = false;
+                    tab.in_flight_nav = false;
+                }
+                // 最后一个 WebView 的控制器关闭后，WebView2 会自行收掉浏览器进程；此时
+                // 在同一环境上重试会落到正在拆除的环境上。无其他存活页签即退役该环境，
+                // 让重试新建环境（新代次）；同环境仍有其他网页时保留环境。
+                let env_retired = state.com_tabs.keys().all(|&id| id == tab_id);
+                if env_retired {
+                    state.env = None;
+                    state.env_creating = false;
+                    state.retired_env_gens.push(env_gen);
+                }
+                let reason = format!("WebView2 renderer/child process failed (kind={})", kind.0);
+                state.report.fault_events.push(json!({
+                    "event": "ProcessFailed",
+                    "tab_id": tab_id,
+                    "env_generation": env_gen,
+                    "controller_generation": ctrl_gen,
+                    "kind": kind.0,
+                    "environment_retired": env_retired,
+                }));
+                state.outcomes.push_back(WebViewOutcome::ProcessFailed {
+                    tab_id,
+                    env_generation: env_gen,
+                    controller_generation: ctrl_gen,
+                    kind: kind.0,
+                    reason,
+                });
+                let hide = if state
+                    .last_layout
+                    .is_some_and(|l| l.active_tab_id == tab_id)
+                {
+                    state.webview_host_hwnd
+                } else {
+                    None
+                };
+                (false, hide, dropped_com)
+            })
+            .unwrap_or((true, None, None));
+            if !stale {
+                if let Some(hwnd) = hide_hwnd {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                if let Some(com) = dropped_com {
+                    let _ = com.controller.Close();
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
     Ok(())
 }
 
@@ -2468,6 +2736,8 @@ enum DeferredComAction {
     WindowMinimize(HWND),
     WindowMaximizeToggle(HWND),
     WindowClose(HWND),
+    CrashRenderer(Option<ICoreWebView2Environment>),
+    CrashBrowser(Option<ICoreWebView2Environment>),
 }
 
 /// UI 线程 tick 驱动：执行宿主发出的 WebView2 命令、同步视口几何与菜单叠加观测，并
@@ -2692,6 +2962,21 @@ pub fn sync_on_ui_thread(
                         actions.push(DeferredComAction::WindowClose(hwnd));
                     }
                 }
+                WebViewCommand::CrashRenderer { tab_id: _ } => {
+                    if state.options.probe_mode {
+                        state.pending_crash_renderer = true;
+                    }
+                }
+                WebViewCommand::CrashBrowser => {
+                    if state.options.probe_mode {
+                        actions.push(DeferredComAction::CrashBrowser(state.env.clone()));
+                    }
+                }
+            }
+        }
+        if state.pending_crash_renderer {
+            if let Some(env) = state.env.clone() {
+                actions.push(DeferredComAction::CrashRenderer(Some(env)));
             }
         }
         actions
@@ -2801,6 +3086,20 @@ pub fn sync_on_ui_thread(
             DeferredComAction::WindowClose(hwnd) => {
                 let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
+            DeferredComAction::CrashRenderer(env) => {
+                if let Some(env) = env {
+                    if terminate_webview_process_by_kind(&env, COREWEBVIEW2_PROCESS_KIND_RENDERER) {
+                        with_probe(|state| {
+                            state.pending_crash_renderer = false;
+                        });
+                    }
+                }
+            }
+            DeferredComAction::CrashBrowser(env) => {
+                if let Some(env) = env {
+                    let _ = terminate_webview_process_by_kind(&env, COREWEBVIEW2_PROCESS_KIND_BROWSER);
+                }
+            }
         }
     }
 
@@ -2828,6 +3127,7 @@ pub fn sync_on_ui_thread(
 pub fn close_all_on_ui_thread() {
     uninstall_frameless_titlebar();
     let taken = with_probe(|state| {
+        state.closing_all = true;
         let coms = std::mem::take(&mut state.com_tabs);
         for tab in state.tabs.values_mut() {
             tab.closed = true;
@@ -2884,7 +3184,9 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "profile_dir": r.profile_dir,
             "init_ms": r.init_ms,
             "browser_process_id": r.browser_process_id,
+            "env_generation": state.env_generation,
             "live_controllers": state.com_tabs.len(),
+            "fault_events": r.fault_events,
             "process_snapshots": r.process_snapshots,
             "callbacks": r.callbacks,
             "dropped_late_callbacks": r.dropped_late_callbacks,

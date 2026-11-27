@@ -130,6 +130,13 @@ struct ViewportSyncRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct RecoverySyncRow {
+    visible: bool,
+    crashed: bool,
+    summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncSnapshot {
     tabs: Vec<TabSyncRow>,
     bookmarks: Vec<BookmarkSyncRow>,
@@ -138,6 +145,7 @@ struct SyncSnapshot {
     nav: NavSyncRow,
     chrome: ChromeSyncRow,
     viewport: ViewportSyncRow,
+    recovery: RecoverySyncRow,
 }
 
 pub struct AutoShellRuntime {
@@ -386,6 +394,19 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         address_fallback: committed_addr,
     };
 
+    let recovery = match host.recovery_candidate() {
+        Some(cand) => RecoverySyncRow {
+            visible: true,
+            crashed: cand.crashed,
+            summary: host.session_recovery_summary(),
+        },
+        None => RecoverySyncRow {
+            visible: false,
+            crashed: false,
+            summary: String::new(),
+        },
+    };
+
     SyncSnapshot {
         tabs,
         bookmarks,
@@ -394,6 +415,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         nav,
         chrome,
         viewport,
+        recovery,
     }
 }
 
@@ -597,6 +619,18 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.recovery != snap.recovery) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncRecovery",
+                &[
+                    AceStateValue::Bool(snap.recovery.visible),
+                    AceStateValue::Bool(snap.recovery.crashed),
+                    AceStateValue::Str(snap.recovery.summary.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -784,12 +818,23 @@ impl AutoShellRuntime {
                 "MenuToggle",
                 &[AceStateValue::Str("window".into())],
             ),
+            ShellAction::RestoreSession => {
+                self.dispatch_ui_event(host, narrow, None, "RestoreSession", &[])
+            }
+            ShellAction::DismissSessionRecovery => {
+                self.dispatch_ui_event(host, narrow, None, "DismissSessionRecovery", &[])
+            }
+            ShellAction::RetryFailed => {
+                self.dispatch_ui_event(host, narrow, None, "RetryFailed", &[])
+            }
             ShellAction::WebViewWait(_)
             | ShellAction::WebViewWaitErr(_)
             | ShellAction::WebViewWaitEval(_)
             | ShellAction::WebViewEval { .. }
             | ShellAction::FocusWebView
-            | ShellAction::ResizeWindow { .. } => host.execute_script_action(action),
+            | ShellAction::ResizeWindow { .. }
+            | ShellAction::WebViewCrashRenderer
+            | ShellAction::WebViewCrashBrowser => host.execute_script_action(action),
         }
     }
 
@@ -889,6 +934,8 @@ impl AutoShellRuntime {
                 host.window_close();
                 Ok(())
             }
+            "restore_session" => host.restore_session(),
+            "dismiss_session_recovery" => host.dismiss_session_recovery(),
             other => Err(format!("unknown auto-shell host command `{other}`")),
         }
     }
