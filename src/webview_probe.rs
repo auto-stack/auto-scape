@@ -47,11 +47,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_BORDER,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Clone, Debug)]
@@ -261,6 +261,9 @@ struct MenuPopupState {
 struct ProbeState {
     options: WebViewProbeOptions,
     host_hwnd: Option<HWND>,
+    webview_host_hwnd: Option<HWND>,
+    last_host_screen_rect: Option<[i32; 4]>,
+    last_host_visible: bool,
     menu_popup: Option<MenuPopupState>,
     menu_clicked_dismissed: bool,
     com_initialized: bool,
@@ -284,6 +287,9 @@ impl ProbeState {
         Self {
             options,
             host_hwnd: None,
+            webview_host_hwnd: None,
+            last_host_screen_rect: None,
+            last_host_visible: false,
             menu_popup: None,
             menu_clicked_dismissed: false,
             com_initialized: false,
@@ -695,10 +701,58 @@ fn on_environment_created(
     drive_pending_controllers();
 }
 
+unsafe extern "system" fn webview_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn ensure_webview_host_hwnd(owner: HWND) -> Option<HWND> {
+    static CLASS_INIT: std::sync::Once = std::sync::Once::new();
+    let class_name = HSTRING::from("AutoScapeWebViewHostClass");
+    CLASS_INIT.call_once(|| {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(webview_host_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+    let title = HSTRING::from("AutoScapeWebViewHost");
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            100,
+            100,
+            Some(owner),
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()
+}
+
 fn drive_pending_controllers() {
     let work = with_probe(|state| {
         let env = state.env.clone()?;
         let hwnd = resolve_host_hwnd(state)?;
+        let existing_wv_host = state
+            .webview_host_hwnd
+            .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
         let waiting: Vec<usize> = state
             .tabs
             .iter()
@@ -714,17 +768,39 @@ fn drive_pending_controllers() {
                 }
             })
             .collect();
+        if waiting.is_empty() {
+            return None;
+        }
         for &tab_id in &waiting {
             if let Some(tab) = state.tabs.get_mut(&tab_id) {
                 tab.controller_pending = true;
             }
         }
-        Some((env, hwnd, waiting))
+        Some((env, hwnd, existing_wv_host, waiting))
     })
     .flatten();
 
-    let Some((env, hwnd, waiting)) = work else {
+    let Some((env, hwnd, existing_wv_host, waiting)) = work else {
         return;
+    };
+
+    let wv_host = match existing_wv_host.or_else(|| ensure_webview_host_hwnd(hwnd)) {
+        Some(h) => {
+            with_probe(|state| {
+                state.webview_host_hwnd = Some(h);
+            });
+            h
+        }
+        None => {
+            with_probe(|state| {
+                for tab_id in &waiting {
+                    if let Some(tab) = state.tabs.get_mut(tab_id) {
+                        tab.controller_pending = false;
+                    }
+                }
+            });
+            return;
+        }
     };
 
     for tab_id in waiting {
@@ -734,7 +810,7 @@ fn drive_pending_controllers() {
                 Ok(())
             },
         ));
-        if let Err(err) = unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) } {
+        if let Err(err) = unsafe { env.CreateCoreWebView2Controller(wv_host, &handler) } {
             with_probe(|state| {
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     tab.controller_pending = false;
@@ -1902,24 +1978,96 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             }));
         }
 
+        let mut pt = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut pt);
+        }
+        let w = (rect.right - rect.left).max(1);
+        let h = (rect.bottom - rect.top).max(1);
+        let screen_rect = [pt.x, pt.y, pt.x + w, pt.y + h];
+        let host_visible = layout.active_is_webview
+            && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
+
+        let wv_host = state
+            .webview_host_hwnd
+            .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+        let host_needs_update = state.last_host_screen_rect != Some(screen_rect)
+            || state.last_host_visible != host_visible;
+        if host_needs_update {
+            state.last_host_screen_rect = Some(screen_rect);
+            state.last_host_visible = host_visible;
+        }
+
         let handles: Vec<(usize, ICoreWebView2Controller)> = state
             .com_tabs
             .iter()
             .map(|(&tab_id, com)| (tab_id, com.controller.clone()))
             .collect();
-        Some((hwnd, rect, scale, client_w, handles))
+        Some((
+            hwnd,
+            rect,
+            scale,
+            client_w,
+            wv_host,
+            screen_rect,
+            host_visible,
+            host_needs_update,
+            handles,
+        ))
     })
     .flatten();
 
-    let Some((hwnd, rect, scale, client_w, handles)) = snapshot else {
+    let Some((
+        hwnd,
+        rect,
+        scale,
+        client_w,
+        wv_host,
+        screen_rect,
+        host_visible,
+        host_needs_update,
+        handles,
+    )) = snapshot
+    else {
         return;
+    };
+
+    if let Some(host_popup) = wv_host {
+        if host_visible {
+            if host_needs_update {
+                unsafe {
+                    let _ = SetWindowPos(
+                        host_popup,
+                        Some(HWND_TOP),
+                        screen_rect[0],
+                        screen_rect[1],
+                        (screen_rect[2] - screen_rect[0]).max(1),
+                        (screen_rect[3] - screen_rect[1]).max(1),
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(host_popup, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else if host_needs_update {
+            let _ = unsafe { ShowWindow(host_popup, SW_HIDE) };
+        }
+    }
+
+    let local_rect = RECT {
+        left: 0,
+        top: 0,
+        right: (rect.right - rect.left).max(1),
+        bottom: (rect.bottom - rect.top).max(1),
     };
 
     // 在释放 PROBE 借用后再调用 SetBounds / SetIsVisible，避免 Win32 焦点或大小回调重入。
     for (tab_id, controller) in handles {
         let visible = layout.active_is_webview && tab_id == layout.active_tab_id;
         unsafe {
-            let _ = controller.SetBounds(rect);
+            let _ = controller.SetBounds(local_rect);
             let _ = controller.SetIsVisible(visible);
         }
     }
@@ -2320,11 +2468,14 @@ pub fn close_all_on_ui_thread() {
             tab.pending_url = None;
         }
         let popup = state.menu_popup.take().map(|p| p.hwnd);
+        let wv_host = state.webview_host_hwnd.take();
+        state.last_host_screen_rect = None;
+        state.last_host_visible = false;
         let env = state.env.take();
         let created = state.report.webview_created;
-        (coms, popup, env, created)
+        (coms, popup, wv_host, env, created)
     });
-    let Some((coms, popup, env, created)) = taken else {
+    let Some((coms, popup, wv_host, env, created)) = taken else {
         return;
     };
     if let Some(p_hwnd) = popup {
@@ -2335,6 +2486,11 @@ pub fn close_all_on_ui_thread() {
     for (_, com) in coms {
         let _ = unsafe { com.webview.Stop() };
         let _ = unsafe { com.controller.Close() };
+    }
+    if let Some(h_hwnd) = wv_host {
+        if unsafe { IsWindow(Some(h_hwnd)).as_bool() } {
+            let _ = unsafe { DestroyWindow(h_hwnd) };
+        }
     }
     let snap = collect_process_snapshot(env.as_ref(), created, "after_close_all");
     drop(env);
