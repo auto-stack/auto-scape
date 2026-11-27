@@ -130,6 +130,8 @@ Windows、默认 `.at` 外壳、现有 ACE/AV、AGE/AutoUI 与 WebView2 Evergree
 
 2026-11-27 · stage: goal | plan_id: PLAN-008 | plan_revision: r1 | round: 3 | from: merge | to: done | status: archived | outcome: pass | worktree: D:/autostack/.wt/scape-008/auto-scape | commit: 4bbc27389111a91cdf3e82ec39b1cc494e7e7055 | next: done
 
+2026-11-27 · stage: merge-cleanup | key: PLAN-008:r1 | outcome: pass | checkpoint: cleaned | details: wt-guard.ps1 clean on all 5 scape-008 worktrees; removed D:/autostack/.wt/scape-008/{auto-scape,auto-lang,auto-ui,auto-web,auto-down} and D:/autostack/.wt/scape-008/; deleted branch codex/plan-008-dev; deleted D:/autostack/plan-artifacts/auto-scape/plan-008/; landing check: main checkout clean; stale-artifact note: D:/autostack/auto-scape/target/debug/auto-scape.exe predates 4bbc273 and requires `cargo build --locked` on main before running from main.
+
 ## 10. 待澄清事项
 
 Windows 浮层接法与 WebView 段历史的实际映射由 T-01 在固定依赖上核实。008 的进入条件已齐，AutoOS 外部表面和远程应用都可按各自能力交付推进。
