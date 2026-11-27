@@ -1,6 +1,6 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。
+> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/archived/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。
 
 ## 1. 权责与所有权边界
 
