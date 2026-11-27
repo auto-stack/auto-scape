@@ -235,6 +235,7 @@ fn p010_v03_bare_domain_completion_and_protocol_badges() {
             AceStateValue::Bool(false),
             AceStateValue::Bool(false),
             AceStateValue::Str("https".into()),
+            AceStateValue::Bool(false),
         ],
     )
     .unwrap();
@@ -255,6 +256,7 @@ fn p010_v03_bare_domain_completion_and_protocol_badges() {
             AceStateValue::Bool(false),
             AceStateValue::Bool(false),
             AceStateValue::Str("http".into()),
+            AceStateValue::Bool(false),
         ],
     )
     .unwrap();

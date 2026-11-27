@@ -40,7 +40,7 @@ widget App {
         PushCatalog(str, str, str, str, str, bool),
         ClearSources,
         PushSource(str, int, str),
-        SyncNav(int, str, bool, str, str, bool, bool, bool, str),
+        SyncNav(int, str, bool, str, str, bool, bool, bool, str, bool),
         SyncChrome(bool, bool, bool, str, str, str, bool, bool),
         SyncViewport(bool, bool, str, str),
         WindowMinimize,
@@ -63,6 +63,8 @@ widget App {
         var active_tab int = 0
         var address_text str = "app://auto.gallery/"
         var address_scheme str = "app"
+        var address_focused bool = false
+        var omnibox_style str = "flex-1 h-8 pl-1.5 pr-0 gap-1 items-center rounded-md border bg-muted"
         var address_dirty bool = false
         var pending bool = false
         var failure_text str = ""
@@ -136,7 +138,7 @@ widget App {
                 } else {
                     button "rotate-cw刷新" { onclick: .RefreshOrStop, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
-                row (style: "flex-1 h-8 px-1.5 gap-1 items-center rounded-md border bg-muted") {
+                row (style: .omnibox_style) {
                     if .address_scheme == "https" {
                         button "lock安全网页 (HTTPS)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-emerald-600 dark:text-emerald-400 hover:bg-accent" }
                     } else if .address_scheme == "http" {
@@ -526,7 +528,7 @@ widget App {
                 button_label: button_label
             })
         }
-        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool, can_back bool, can_forward bool, address_scheme str) -> {
+        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool, can_back bool, can_forward bool, address_scheme str, address_focused bool) -> {
             .active_tab = active
             .pending = pending
             .failure_text = failure_text
@@ -534,6 +536,12 @@ widget App {
             .can_go_back = can_back
             .can_go_forward = can_forward
             .address_scheme = address_scheme
+            .address_focused = address_focused
+            if address_focused {
+                .omnibox_style = "flex-1 h-8 pl-1.5 pr-0 gap-1 items-center rounded-md border-2 border-primary bg-background"
+            } else {
+                .omnibox_style = "flex-1 h-8 pl-1.5 pr-0 gap-1 items-center rounded-md border bg-muted"
+            }
             if force_address || !.address_dirty {
                 .address_text = committed_addr
                 .address_dirty = false

@@ -708,6 +708,8 @@ pub struct AutoscapeHost {
     webview_evidence: Option<serde_json::Value>,
     /// PLAN-011：自定义无标题栏模式（独立窗口默认启用；测试可显式覆写）。
     custom_titlebar_override: Option<bool>,
+    /// PLAN-012：地址栏焦点态测试覆写。
+    address_focused_override: Option<bool>,
     /// 待执行的地址栏聚焦（take_focus_request 消费一次）。
     focus_epoch: Arc<AtomicU64>,
     focus_address: bool,
@@ -802,6 +804,7 @@ impl AutoscapeHost {
             #[cfg(windows)]
             webview_evidence: None,
             custom_titlebar_override: None,
+            address_focused_override: None,
             focus_epoch: Arc::new(AtomicU64::new(0)),
             focus_address: false,
             nav_log: Vec::new(),
@@ -854,6 +857,18 @@ impl AutoscapeHost {
     pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
         self.custom_titlebar_override = Some(enabled);
         self
+    }
+
+    pub fn with_address_focused(mut self, focused: bool) -> Self {
+        self.address_focused_override = Some(focused);
+        self
+    }
+
+    pub fn address_focused(&self) -> bool {
+        if let Some(ov) = self.address_focused_override {
+            return ov;
+        }
+        auto_ui_runtime::ui::iced::focus_target::is_input_focused(&address_input_id())
     }
 
     pub fn custom_titlebar_enabled(&self) -> bool {
@@ -1886,11 +1901,14 @@ impl AutoscapeHost {
         }
         self.focus_address = false;
         let expected = self.focus_epoch.load(Ordering::Acquire);
-        Some(FocusRequest::new(
-            address_input_id(),
-            Arc::clone(&self.focus_epoch),
-            expected,
-        ))
+        Some(
+            FocusRequest::new(
+                address_input_id(),
+                Arc::clone(&self.focus_epoch),
+                expected,
+            )
+            .with_select_all(),
+        )
     }
 
     // ----- 菜单/工具/收藏栏 -----

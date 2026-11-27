@@ -106,6 +106,7 @@ struct NavSyncRow {
     can_go_back: bool,
     can_go_forward: bool,
     address_scheme: String,
+    address_focused: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +365,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         can_go_back: tab.cursor > 0,
         can_go_forward: tab.cursor + 1 < tab.history.len(),
         address_scheme,
+        address_focused: host.address_focused(),
     };
 
     let chrome = ChromeSyncRow {
@@ -560,6 +562,7 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(snap.nav.can_go_back),
                     AceStateValue::Bool(snap.nav.can_go_forward),
                     AceStateValue::Str(snap.nav.address_scheme.clone()),
+                    AceStateValue::Bool(snap.nav.address_focused),
                 ],
             )?;
         }
