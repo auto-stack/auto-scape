@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-26 · r16 · 新增 [网络访问首批可行性验证](#43-网络访问首批可行性验证)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2。
+> 2026-11-27 · r17 · [网络访问首批可行性验证](#43-网络访问首批可行性验证)已归档，接续 [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.4。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -117,14 +117,18 @@ flowchart TD
 
 003 已交付的 Auto 外壳作为共同基线。地址语义见 [Design31 §4.1](../31-autoscape-autoweb.md#41-scheme-分工) 和 [网络访问设计](../autoscape/autoweb-service-protocol.md)。`app://` 打开本地或远程应用，远程可交付 Auto 源码包和 ACE 字节码包。`add://` 直接读取 HTTPS 的 AutoDown 正文。普通网页由系统 WebView 显示，确认的 HTTPS AutoDown 响应可由原生视口渲染。历史兼容保留 1119 的证据和旧入口。
 
-| 计划 | 首批范围 | 实施排序与交付依赖 |
+| 计划 | 已归档结论 | 后继 |
 |---|---|---|
-| [004 · Windows 系统 WebView](../../plans/004-system-webview-feasibility.md) | Windows 独立窗嵌入 WebView2 Evergreen，验证真实网页、输入、导航和退出。 | 可先验证，使用既有 Auto 外壳和 Windows 宿主。输出 005 所需的表面生命周期和 006 所需的响应接缝。 |
-| [005 · AutoOS 虚拟桌面合成](../../plans/005-autoos-webview-composition-feasibility.md) | 先查外部表面、裁剪、遮挡、坐标、焦点和关闭；有接缝就做真实网页同窗验证。 | 接口盘点可与 004 并行。真实合成需要 004 的结果及 AutoOS/AutoUI 可消费的表面接口。以 [AutoOS 075](../../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md) 的实际共享合成交付核对差额。 |
-| [006 · ADD 直读 AutoDown](../../plans/006-add-autodown-document-feasibility.md) | 直接文档、MIME 区分、原生渲染和旧收藏。 | `add://` 独立链路复用 1119 与现有 AGE/AutoUI 接缝，可先行。普通 HTTPS 与 WebView 的内容转交依赖 004，文档链路无需 005。 |
-| [007 · 远程应用包](../../plans/007-remote-app-package-feasibility.md) | 受信测试发布来源上的源码包和真实 ACE 字节码包接纳，验证现有应用会话与安全前置。 | 先查当前固定依赖。源码复用 ACE/AV 与 AGE 原生视口。二进制实证需适用的 ACE 公开制品生产、验证、装载及 AGE 兼容接口，按实际交付进入。无需 004、005 或整个 ACE/AGE M2 收尾。 |
+| [004 · Windows 系统 WebView](../../plans/archived/004-system-webview-feasibility.md) | 独立窗 WebView2 Evergreen 已通过网页、输入、导航和退出探针。普通网页仍需探针开关，网页子 HWND 会遮挡重叠的菜单。 | 008 推进默认路径，解决普通 URL、菜单和混合历史。 |
+| [005 · AutoOS 虚拟桌面合成](../../plans/archived/005-autoos-webview-composition-feasibility.md) | 已通过代理表面探针。真实网页同窗在当前 AutoOS/AutoUI 公共接口上受阻，缺外部表面、层级裁剪、输入和收口接缝。 | 按归档 G-01–G-04 与 [AutoOS 075](../../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md) 的实际交付明确共享合成接口。在 AutoOS/AutoUI 分线并行推进。 |
+| [006 · ADD 直读 AutoDown](../../plans/archived/006-add-autodown-document-feasibility.md) | `add://` 一次 HTTPS 请求后原生渲染，WebView2 探针能将普通 HTTPS 的同一次 AutoDown 响应交原生视图，旧收藏兼容已验。 | 008 将单响应转交、直接文档及旧收藏接入默认浏览和混合历史。 |
+| [007 · 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md) | 受信回环 TLS 的源码包可打开真实交互会话。ACE 字节码下载与验证已验，装载 AGE 会话仍受阻。 | 源码分发、ACE/AGE 字节码装载和公网准入各按其接口推进。 |
 
-四项目前均为草案。正式启用虚拟桌面内的 WebView 以 005 的真实同窗结果为准。若需增加通用外部表面接口，005 应交给 AutoOS/AutoUI owner 形成独立任务。独立窗浏览和原生文档可按照各自证据继续排程。远程公网应用在 007 证明制品接纳路径后，还需后继发行和网络执行准入。
+### 4.4 Windows 独立窗口浏览 MVP
+
+[008 · Windows 独立窗口浏览 MVP](../../plans/008-windows-standalone-browser-mvp.md) 为下一项 AutoScape 产品计划，当前为草案。使用 004 的 WebView2 直连接缝、006 的文档转交与旧收藏路由，以及 003 的 `.at` 外壳。默认启动可打开普通网页，首次打开网页时才创建 WebView。修复普通 URL 查询被改写与页面覆盖三点菜单的问题，验证 `app://`、`add://` 与网页在同一页签内双向历史、刷新、收藏和取消。
+
+AutoOS/AutoUI 的外部表面、裁剪与输入可与 008 并行推进，真实同窗还需外部表面接口和真网页验收。独立窗首版使用现有 Windows 宿主。远程 `app://` 源码分发、ACE 字节码装载和公网准入独立排程，首版以已交本地应用作为 `app://` 验收样本。
 
 ## 5. 接口准入与研究截止点
 
@@ -171,3 +175,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-11-26 r15 [AutoScape 003](../../plans/archived/003-native-shell-visual-design.md) 交付并归档：冷蓝灰页签带、靛蓝活动标记、Lucide 线性工具栏、分组浮层、卡片内源码入口与贴底状态栏落地；浅深主题、常规/窄窗独立窗口和 AutoOS 桌面协议已验。规范见 [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)。
 
 2026-11-26 r16 确认本地及远程 `app://`、`add://` 文档和普通网页三类路径。新增 004–007 可行性计划，登记 AutoOS 075 的实际接口依赖。当前仅更新设计和路线，计划均待启动。
+
+2026-11-27 r17 记录 004–007 归档与实际能力边界，登记 [008](../../plans/008-windows-standalone-browser-mvp.md) 草案及 AutoOS 同窗、远程应用的并行依赖。本轮只更新文档与计划。

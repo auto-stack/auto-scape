@@ -125,7 +125,7 @@ URI scheme；不再通过 Host 合并子 App 源码/合并后端实现嵌入。
 `vendor.app` 形式，唯一性最终结合签名发布者身份解决。`app://auto.settings/display` 中
 `auto.settings` 是 App Identity，`/display` 是 App Route。
 
-Resolver 保留显式本地身份及路由，远程按明确的发布地址或登记取得 HTTPS 来源。`app://apps.example.org/converter/` 是候选远程地址形状，authority 与应用路由的判定由 [007](../plans/007-remote-app-package-feasibility.md) 验证。未登记本地身份直接报错，避免把本地拼写错误变成网络访问。页面与应用的来源分别按各自的授权和数据根隔离。
+Resolver 保留显式本地身份及路由，远程按明确的发布地址或登记取得 HTTPS 来源。`app://apps.example.org/converter/` 是候选远程地址形状，authority 与应用路由的判定由 [007](../plans/archived/007-remote-app-package-feasibility.md) 验证。未登记本地身份直接报错，避免把本地拼写错误变成网络访问。页面与应用的来源分别按各自的授权和数据根隔离。
 
 ### 4.2 URI 是名词，Intent 是动词
 
@@ -351,9 +351,9 @@ Typed RPC 由编译器自动生成序列化、版本校验、错误模型与 a2r
 
 ### 9.5 网页内容选择与系统 WebView
 
-普通 `http://`、`https://` 交系统 WebView。收到已确认的顶层 HTTPS `text/vnd.autodown` 表示时，转交原生只读 AutoDown 视口。服务器可以在同一 HTTPS URL 用 `Accept` 和 `Content-Type` 提供 HTML 或 AutoDown，并用 `Vary: Accept` 分开缓存。AutoScape 的普通网页请求和切换 handler 的实际接缝由 [004](../plans/004-system-webview-feasibility.md) 与 [006](../plans/006-add-autodown-document-feasibility.md) 一起验证。
+普通 `http://`、`https://` 交系统 WebView。收到已确认的顶层 HTTPS `text/vnd.autodown` 表示时，转交原生只读 AutoDown 视口。服务器可以在同一 HTTPS URL 用 `Accept` 和 `Content-Type` 提供 HTML 或 AutoDown，并用 `Vary: Accept` 分开缓存。AutoScape 的普通网页请求和切换 handler 的实际接缝由 [004](../plans/archived/004-system-webview-feasibility.md) 与 [006](../plans/archived/006-add-autodown-document-feasibility.md) 一起验证。
 
-Windows 首先用 WebView2 验独立窗口。AutoOS 虚拟桌面的网页表面另由 [005](../plans/005-autoos-webview-composition-feasibility.md) 核实合成、层级、焦点和资源释放。共享合成与窗口生命周期归 AutoOS/AutoUI，应用及 AutoDown 原生视口消费现有 AGE 接缝。
+Windows 独立窗的 WebView2 已通过 004 原型验证，[008](../plans/008-windows-standalone-browser-mvp.md) 将其接进默认入口。[005](../plans/archived/005-autoos-webview-composition-feasibility.md) 确认 AutoOS 虚拟桌面仍缺外部网页表面，接口与真实同窗验证可并行推进。共享合成与窗口生命周期归 AutoOS/AutoUI，应用及 AutoDown 原生视口消费现有 AGE 接缝。
 
 ## 10. 远程 AutoOS 演进方向（语义远程桌面）
 

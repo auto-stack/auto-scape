@@ -13,7 +13,7 @@
 
 AutoScape 的地址栏、页签、历史、收藏与菜单由 Auto 外壳统一管理。ASE Provider 打开本地或下载后的远程 `app://` 应用。原生文档视口读 `add://` 返回的 AutoDown 正文。普通网页落在系统 WebView 内容区，Windows 首验 WebView2 Evergreen。HTTPS 顶层响应确认是 AutoDown 时走原生文档视口。具体地址、媒体类型与来源规则见 [网络访问设计](autoweb-service-protocol.md)。
 
-应用和文档继续复用已有 AGE 原生视口。Windows 独立窗口先核系统 WebView 子视图的真实输入、回调与层级。AutoOS 桌面模式目前由 broker 合成 DisplayList v2，网页表面需另验层级、裁剪、DPI、焦点与关窗。独立窗口的成功可作为对照。默认虚拟桌面的正式 Web 入口取决于 [005 的真实合成证据](../../plans/005-autoos-webview-composition-feasibility.md)。委派给 WebView 的网页权限与 ASE 应用能力各自隔离。
+应用和文档继续复用已有 AGE 原生视口。Windows 独立窗口先核系统 WebView 子视图的真实输入、回调与层级。AutoOS 桌面模式目前由 broker 合成 DisplayList v2，网页表面需另验层级、裁剪、DPI、焦点与关窗。独立窗口的成功可作为对照。[005](../../plans/archived/005-autoos-webview-composition-feasibility.md) 已确认表面接口缺口。虚拟桌面接入可与 [008 独立窗口浏览 MVP](../../plans/008-windows-standalone-browser-mvp.md) 并行，正式同窗需外部表面接口及真网页验收。委派给 WebView 的网页权限与 ASE 应用能力各自隔离。
 
 ## 1118 之前的验证窗口
 

@@ -25,7 +25,7 @@
 
 ### 2.2 应用包与部署描述
 
-远程 `app://` 的候选发布地址提供应用制品，可附部署描述供选择和校验。描述可以声明应用身份、发布者、版本、制品地址及摘要、ACE profile/ABI、AGE Schema、所需能力和逻辑服务。正式制品格式、表述和候选选择规则在 [007](../../plans/007-remote-app-package-feasibility.md) 绑定实际 ACE/AGE 公共入口。
+远程 `app://` 的候选发布地址提供应用制品，可附部署描述供选择和校验。描述可以声明应用身份、发布者、版本、制品地址及摘要、ACE profile/ABI、AGE Schema、所需能力和逻辑服务。正式制品格式、表述和候选选择规则在 [007](../../plans/archived/007-remote-app-package-feasibility.md) 绑定实际 ACE/AGE 公共入口。
 
 | 制品 | 接纳链 |
 |---|---|
@@ -57,9 +57,9 @@ HTTP 框架和服务端路由归 auto-web；语言类型和制品验证归 ACE�
 
 | 验证切片 | 首批要回答的问题 |
 |---|---|
-| [004 · Windows 系统 WebView](../../plans/004-system-webview-feasibility.md) | 普通 HTTP/HTTPS 在独立窗口内能否与 Auto 工具栏、输入、历史和页签共存。 |
-| [005 · AutoOS 合成](../../plans/005-autoos-webview-composition-feasibility.md) | 网页表面是否能服从虚拟桌面的层级、裁剪、焦点与关闭。可先盘点接口，真实合成需 004 的表面证据。 |
-| [006 · ADD 直读](../../plans/006-add-autodown-document-feasibility.md) | 原生渲染直接返回的 AutoDown 正文，以及普通 HTTPS MIME 转交和旧书签兼容。直读可独立验证，普通 HTTPS 联验依赖 004。 |
-| [007 · 远程应用包](../../plans/007-remote-app-package-feasibility.md) | 源码包与真实 ACE 字节码包从下载到受检接纳和真实会话的公开路径及缺口。 |
+| [004 · Windows 系统 WebView](../../plans/archived/004-system-webview-feasibility.md) | 普通 HTTP/HTTPS 在独立窗口内能否与 Auto 工具栏、输入、历史和页签共存。 |
+| [005 · AutoOS 合成](../../plans/archived/005-autoos-webview-composition-feasibility.md) | 网页表面是否能服从虚拟桌面的层级、裁剪、焦点与关闭。可先盘点接口，真实合成需 004 的表面证据。 |
+| [006 · ADD 直读](../../plans/archived/006-add-autodown-document-feasibility.md) | 原生渲染直接返回的 AutoDown 正文，以及普通 HTTPS MIME 转交和旧书签兼容。直读可独立验证，普通 HTTPS 联验依赖 004。 |
+| [007 · 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md) | 源码包与真实 ACE 字节码包从下载到受检接纳和真实会话的公开路径及缺口。 |
 
 1111 的本地服务继续按原合同运行。首批计划验证网页与应用的接缝，全量远程发行或业务服务待公用接口和接纳条件明确后再规划。
