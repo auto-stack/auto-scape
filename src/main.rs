@@ -498,9 +498,10 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
             "retry" => ShellAction::RetryFailed,
             "wvcrash" => match rest.first().copied() {
                 Some("renderer") => ShellAction::WebViewCrashRenderer,
+                Some("gpu") => ShellAction::WebViewCrashGpu,
                 Some("browser") => ShellAction::WebViewCrashBrowser,
                 _ => {
-                    eprintln!("auto-scape: wvcrash needs `renderer` or `browser`: {part}");
+                    eprintln!("auto-scape: wvcrash needs `renderer`, `gpu` or `browser`: {part}");
                     std::process::exit(2);
                 }
             },

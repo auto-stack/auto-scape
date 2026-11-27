@@ -580,11 +580,10 @@ fn p013_v04_renderer_process_fault_and_retry() {
     let page1_url = format!("http://127.0.0.1:{}/page1", server.port);
     let page2_url = format!("http://localhost:{}/page2", server.port);
 
-    // 1) 真窗 + 隔离 WebView2 profile：打开 Counter（原生正控）与 page1，
-    // 触发真实渲染进程退出后重试并恢复交互
-    let _ = page2_url;
+    // 1) 真窗 + 隔离 WebView2 profile：打开 Counter（原生正控）与 page1；先真实终止
+    // GPU 进程（非内容进程：页签必须保持可交互），再触发真实渲染进程退出后重试。
     let script = format!(
-        "2:open:app://auto.demo.counter/,4:click:2,6:newtab,8:open:{page1_url},10:wvwait:Session Page 1,12:wvcrash:renderer,14:wvwaiterr:进程,20:retry,22:wvwait:Session Page 1,24:wveval:after_retry:document.title,25:wvwaiteval:after_retry"
+        "2:open:app://auto.demo.counter/,6:newtab,8:open:{page1_url},10:wvwait:Session Page 1,12:wvcrash:gpu,22:wveval:after_gpu:document.title,23:wvwaiteval:after_gpu,26:wvcrash:renderer,28:wvwaiterr:进程,34:retry,36:wvwait:Session Page 1,38:wveval:after_retry:document.title,39:wvwaiteval:after_retry"
     );
     let j = run_autoscape_script(&cfg, tmp.path(), &ev, &script, true, 9000);
     assert_eq!(j["script_completed"], true);
@@ -596,12 +595,73 @@ fn p013_v04_renderer_process_fault_and_retry() {
         j["before_window_close"]["nav_log"]
     );
     let fault_events = j["webview_probe"]["fault_events"].as_array().unwrap();
-    assert!(!fault_events.is_empty(), "real ProcessFailed/BrowserProcessExited event must be recorded");
+    assert!(
+        fault_events.iter().any(|f| f["event"] == "ProcessFailed"
+            && f["outcome"] == "non-content process; tab kept"),
+        "GPU process failure must be recorded without isolating the tab: {fault_events:?}"
+    );
+    assert!(
+        fault_events
+            .iter()
+            .any(|f| f["event"] == "ProcessFailed" && f.get("environment_retired").is_some()),
+        "real renderer ProcessFailed must be recorded: {fault_events:?}"
+    );
+    assert_eq!(
+        j["webview_probe"]["script_results"]["after_gpu"],
+        serde_json::json!("Session Page 1"),
+        "tab must stay interactive after the GPU process is killed"
+    );
+    let isolated: Vec<&serde_json::Value> = j["before_window_close"]["nav_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "webview-process-failed")
+        .collect();
+    assert_eq!(isolated.len(), 1, "only the renderer failure may isolate the tab");
     assert_eq!(
         j["webview_probe"]["script_results"]["after_retry"],
         serde_json::json!("Session Page 1")
     );
     assert_eq!(j["shutdown"]["done"], true);
+
+    // 2) 正控（经事件）：单个页签的渲染进程故障不波及同环境另一网页页签与原生页签。
+    {
+        let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().join("iso-cfg"))
+            .with_webview_probe(WebViewProbeOptions {
+                enabled: true,
+                desktop_mode: true,
+                probe_mode: false,
+                profile_dir: tmp.path().join("wv-iso"),
+                runtime_dir: None,
+                spki_pin: None,
+            });
+        host.new_tab();
+        host.navigate(&page1_url).expect("stage page1");
+        let failed_id = host.active_tab().id;
+        host.new_tab();
+        host.navigate(&page2_url).expect("stage page2");
+        let other_id = host.active_tab().id;
+        let gallery_session = host.tabs()[0].committed.as_ref().and_then(|p| p.session);
+        host.apply_webview_outcome(WebViewOutcome::ProcessFailed {
+            tab_id: failed_id,
+            env_generation: 1,
+            controller_generation: 1,
+            kind: 1,
+            reason: "injected renderer failure".into(),
+        });
+        let failed = host.tabs().iter().find(|t| t.id == failed_id).unwrap();
+        assert!(failed.webview_crashed && failed.failure.as_ref().is_some_and(|f| f.is_crash));
+        let other = host.tabs().iter().find(|t| t.id == other_id).unwrap();
+        assert!(!other.webview_crashed, "sibling WebView tab must not be isolated");
+        assert!(other.failure.is_none() && other.pending.is_some(), "sibling keeps its navigation");
+        assert_eq!(
+            host.tabs()[0].committed.as_ref().and_then(|p| p.session),
+            gallery_session,
+            "native tab must be untouched"
+        );
+        assert_eq!(host.tabs()[0].webview_crashed, false);
+        host.close_all().expect("close iso host");
+    }
 
     let elapsed = started.elapsed().as_secs_f64();
     println!("TIMING p013_v04_renderer_process_fault_and_retry: {elapsed:.3}s");

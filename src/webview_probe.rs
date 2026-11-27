@@ -24,6 +24,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
     ICoreWebView2_11, ICoreWebView2_2, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
@@ -135,6 +137,8 @@ pub enum WebViewCommand {
     CrashRenderer {
         tab_id: usize,
     },
+    /// 仅探针：终止 GPU 进程，验证非内容进程故障不隔离页签。
+    CrashGpu,
     CrashBrowser,
 }
 
@@ -2082,6 +2086,35 @@ unsafe fn configure_security_and_handlers(
                 handle_browser_process_exited(env_gen, 0, kind.0, "ProcessFailed_BrowserProcessExited");
                 return Ok(());
             }
+            // GPU / 工具 / PPAPI 进程退出不使该页签内容失效（WebView2 会自行重启这些
+            // 进程），只留证据；只有渲染类与沙箱辅助进程退出才隔离页签。
+            if matches!(
+                kind,
+                COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED
+                    | COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED
+            ) {
+                with_probe(|state| {
+                    let stale = state.closing_all
+                        || env_gen != state.env_generation
+                        || state
+                            .tabs
+                            .get(&tab_id)
+                            .is_none_or(|t| t.closed || t.controller_generation != ctrl_gen);
+                    if !stale {
+                        state.report.fault_events.push(json!({
+                            "event": "ProcessFailed",
+                            "tab_id": tab_id,
+                            "env_generation": env_gen,
+                            "controller_generation": ctrl_gen,
+                            "kind": kind.0,
+                            "outcome": "non-content process; tab kept",
+                        }));
+                    }
+                });
+                return Ok(());
+            }
             let (stale, hide_hwnd, dropped_com) = with_probe(|state| {
                 let stale = state.closing_all
                     || env_gen != state.env_generation
@@ -2737,6 +2770,7 @@ enum DeferredComAction {
     WindowMaximizeToggle(HWND),
     WindowClose(HWND),
     CrashRenderer(Option<ICoreWebView2Environment>),
+    CrashGpu(Option<ICoreWebView2Environment>),
     CrashBrowser(Option<ICoreWebView2Environment>),
 }
 
@@ -2967,6 +3001,11 @@ pub fn sync_on_ui_thread(
                         state.pending_crash_renderer = true;
                     }
                 }
+                WebViewCommand::CrashGpu => {
+                    if state.options.probe_mode {
+                        actions.push(DeferredComAction::CrashGpu(state.env.clone()));
+                    }
+                }
                 WebViewCommand::CrashBrowser => {
                     if state.options.probe_mode {
                         actions.push(DeferredComAction::CrashBrowser(state.env.clone()));
@@ -3093,6 +3132,14 @@ pub fn sync_on_ui_thread(
                             state.pending_crash_renderer = false;
                         });
                     }
+                }
+            }
+            DeferredComAction::CrashGpu(env) => {
+                if let Some(env) = env {
+                    let _ = terminate_webview_process_by_kind(
+                        &env,
+                        webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_KIND_GPU,
+                    );
                 }
             }
             DeferredComAction::CrashBrowser(env) => {

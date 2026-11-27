@@ -834,6 +834,7 @@ impl AutoShellRuntime {
             | ShellAction::FocusWebView
             | ShellAction::ResizeWindow { .. }
             | ShellAction::WebViewCrashRenderer
+            | ShellAction::WebViewCrashGpu
             | ShellAction::WebViewCrashBrowser => host.execute_script_action(action),
         }
     }

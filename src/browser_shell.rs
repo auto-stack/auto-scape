@@ -679,6 +679,7 @@ pub enum ShellAction {
     DismissSessionRecovery,
     RetryFailed,
     WebViewCrashRenderer,
+    WebViewCrashGpu,
     WebViewCrashBrowser,
 }
 
@@ -2321,6 +2322,15 @@ impl AutoscapeHost {
                     self.webview_commands.push(
                         crate::webview_probe::WebViewCommand::CrashRenderer { tab_id },
                     );
+                    return Ok(());
+                }
+                Err("webview crash simulation refused outside --webview-probe".to_string())
+            }
+            ShellAction::WebViewCrashGpu => {
+                #[cfg(windows)]
+                if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                    self.webview_commands
+                        .push(crate::webview_probe::WebViewCommand::CrashGpu);
                     return Ok(());
                 }
                 Err("webview crash simulation refused outside --webview-probe".to_string())
