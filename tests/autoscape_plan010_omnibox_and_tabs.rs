@@ -140,7 +140,12 @@ fn p010_v02_active_tab_equal_height_style() {
         .children
         .iter()
         .filter_map(|item| match item {
-            WidgetViewItem::Element(el) if el.tag == "row" => Some(el),
+            WidgetViewItem::Element(el)
+                if el.tag == "row"
+                    && prop_value(el, "style").is_some_and(|s| s.contains("rounded-md")) =>
+            {
+                Some(el)
+            }
             _ => None,
         })
         .collect();

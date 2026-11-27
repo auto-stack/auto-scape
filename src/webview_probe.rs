@@ -16,6 +16,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
@@ -48,12 +49,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, RegisterClassW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOP, IDC_ARROW, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_BORDER,
-    WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect,
+    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP,
+    IDC_ARROW, MA_NOACTIVATE, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WNDCLASSW, WNDPROC,
+    WS_BORDER, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 #[derive(Clone, Debug)]
@@ -117,6 +123,9 @@ pub enum WebViewCommand {
         width: i32,
         height: i32,
     },
+    WindowMinimize,
+    WindowMaximizeToggle,
+    WindowClose,
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +194,7 @@ pub struct WebViewLayout {
     pub open_menu: bool,
     pub has_failure_banner: bool,
     pub has_pending_banner: bool,
+    pub tab_strip_drag_left_dip: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +398,173 @@ fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
         15 => "REDIRECT_FAILED",
         16 => "UNEXPECTED_ERROR",
         _ => "OTHER",
+    }
+}
+
+static FRAMELESS_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static FRAMELESS_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static FRAMELESS_DRAG_LEFT_DIP_BITS: AtomicU32 = AtomicU32::new(0);
+const TAB_STRIP_HEIGHT_DIP: f64 = 40.0;
+const WINDOW_CONTROLS_WIDTH_DIP: f64 = 118.0;
+
+pub fn classify_frameless_hit(
+    rx: i32,
+    ry: i32,
+    win_w: i32,
+    win_h: i32,
+    scale: f64,
+    maximized: bool,
+    drag_left_dip: f32,
+) -> Option<isize> {
+    if !maximized {
+        let border = (6.0 * scale).round().max(4.0) as i32;
+        let on_left = rx >= 0 && rx < border;
+        let on_right = rx <= win_w && rx >= win_w - border;
+        let on_top = ry >= 0 && ry < border;
+        let on_bottom = ry <= win_h && ry >= win_h - border;
+        if on_top && on_left {
+            return Some(HTTOPLEFT as isize);
+        }
+        if on_top && on_right {
+            return Some(HTTOPRIGHT as isize);
+        }
+        if on_bottom && on_left {
+            return Some(HTBOTTOMLEFT as isize);
+        }
+        if on_bottom && on_right {
+            return Some(HTBOTTOMRIGHT as isize);
+        }
+        if on_left {
+            return Some(HTLEFT as isize);
+        }
+        if on_right {
+            return Some(HTRIGHT as isize);
+        }
+        if on_top {
+            return Some(HTTOP as isize);
+        }
+        if on_bottom {
+            return Some(HTBOTTOM as isize);
+        }
+    }
+    let strip_h = (TAB_STRIP_HEIGHT_DIP * scale).round() as i32;
+    if ry >= 0 && ry < strip_h {
+        let controls_left = win_w - (WINDOW_CONTROLS_WIDTH_DIP * scale).round() as i32;
+        let drag_left = ((drag_left_dip as f64) * scale).round() as i32;
+        if rx >= drag_left && rx < controls_left {
+            return Some(HTCAPTION as isize);
+        }
+        return Some(HTCLIENT as isize);
+    }
+    None
+}
+
+unsafe extern "system" fn frameless_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCALCSIZE && wparam.0 != 0 {
+        let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+        if IsZoomed(hwnd).as_bool() {
+            let cx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            let cy = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            params.rgrc[0].left += cx;
+            params.rgrc[0].top += cy;
+            params.rgrc[0].right -= cx;
+            params.rgrc[0].bottom -= cy;
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_NCHITTEST {
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = dpi as f64 / 96.0;
+            let maximized = IsZoomed(hwnd).as_bool();
+            let drag_left_dip = f32::from_bits(FRAMELESS_DRAG_LEFT_DIP_BITS.load(Ordering::Relaxed));
+            if let Some(ht) = classify_frameless_hit(
+                sx - rect.left,
+                sy - rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                scale,
+                maximized,
+                drag_left_dip,
+            ) {
+                return LRESULT(ht);
+            }
+        }
+    }
+    let orig = FRAMELESS_ORIG_WNDPROC.load(Ordering::Acquire);
+    if orig != 0 {
+        let proc_fn: WNDPROC = Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(orig));
+        CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn ensure_frameless_titlebar(hwnd: HWND, desktop_mode: bool) {
+    if desktop_mode {
+        return;
+    }
+    let raw = hwnd.0 as isize;
+    if FRAMELESS_HOST_HWND.load(Ordering::Acquire) == raw {
+        return;
+    }
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, frameless_wndproc as *const () as isize) };
+    if prev != 0 {
+        FRAMELESS_ORIG_WNDPROC.store(prev, Ordering::Release);
+        FRAMELESS_HOST_HWND.store(raw, Ordering::Release);
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
+    }
+}
+
+fn uninstall_frameless_titlebar() {
+    let raw = FRAMELESS_HOST_HWND.swap(0, Ordering::AcqRel);
+    let orig = FRAMELESS_ORIG_WNDPROC.swap(0, Ordering::AcqRel);
+    if raw != 0 && orig != 0 {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            let _ = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig) };
+        }
+    }
+}
+
+pub fn is_host_maximized() -> bool {
+    let raw = FRAMELESS_HOST_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsZoomed(hwnd).as_bool() }
+}
+
+pub fn host_frameless_installed() -> bool {
+    FRAMELESS_HOST_HWND.load(Ordering::Acquire) != 0
+}
+
+/// 在不初始化 WebView2 `PROBE` 状态的前提下，为独立窗口安装无标题栏子类并更新拖拽边界。
+pub fn sync_frameless_titlebar_on_ui_thread(desktop_mode: bool, drag_left_dip: f32) {
+    FRAMELESS_DRAG_LEFT_DIP_BITS.store(drag_left_dip.to_bits(), Ordering::Relaxed);
+    if !desktop_mode && !host_frameless_installed() {
+        if let Some(hwnd) = find_autoscape_hwnd() {
+            ensure_frameless_titlebar(hwnd, false);
+        }
     }
 }
 
@@ -2288,6 +2465,9 @@ enum DeferredComAction {
         width: i32,
         height: i32,
     },
+    WindowMinimize(HWND),
+    WindowMaximizeToggle(HWND),
+    WindowClose(HWND),
 }
 
 /// UI 线程 tick 驱动：执行宿主发出的 WebView2 命令、同步视口几何与菜单叠加观测，并
@@ -2497,6 +2677,21 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::WindowMinimize => {
+                    if let Some(hwnd) = resolve_host_hwnd(state) {
+                        actions.push(DeferredComAction::WindowMinimize(hwnd));
+                    }
+                }
+                WebViewCommand::WindowMaximizeToggle => {
+                    if let Some(hwnd) = resolve_host_hwnd(state) {
+                        actions.push(DeferredComAction::WindowMaximizeToggle(hwnd));
+                    }
+                }
+                WebViewCommand::WindowClose => {
+                    if let Some(hwnd) = resolve_host_hwnd(state) {
+                        actions.push(DeferredComAction::WindowClose(hwnd));
+                    }
+                }
             }
         }
         actions
@@ -2592,6 +2787,27 @@ pub fn sync_on_ui_thread(
                     )
                 };
             }
+            DeferredComAction::WindowMinimize(hwnd) => {
+                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            }
+            DeferredComAction::WindowMaximizeToggle(hwnd) => {
+                let cmd = if unsafe { IsZoomed(hwnd).as_bool() } {
+                    SW_RESTORE
+                } else {
+                    SW_MAXIMIZE
+                };
+                let _ = unsafe { ShowWindow(hwnd, cmd) };
+            }
+            DeferredComAction::WindowClose(hwnd) => {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
+    FRAMELESS_DRAG_LEFT_DIP_BITS.store(layout.tab_strip_drag_left_dip.to_bits(), Ordering::Relaxed);
+    if !options.desktop_mode {
+        if let Some(hwnd) = with_probe(resolve_host_hwnd).flatten() {
+            ensure_frameless_titlebar(hwnd, options.desktop_mode);
         }
     }
 
@@ -2610,6 +2826,7 @@ pub fn sync_on_ui_thread(
 }
 
 pub fn close_all_on_ui_thread() {
+    uninstall_frameless_titlebar();
     let taken = with_probe(|state| {
         let coms = std::mem::take(&mut state.com_tabs);
         for tab in state.tabs.values_mut() {
@@ -2643,6 +2860,7 @@ pub fn close_all_on_ui_thread() {
     }
     let snap = collect_process_snapshot(env.as_ref(), created, "after_close_all");
     drop(env);
+    uninstall_frameless_titlebar();
     with_probe(|state| {
         state.report.closed_cleanly = true;
         state.report.process_snapshots.push(snap);

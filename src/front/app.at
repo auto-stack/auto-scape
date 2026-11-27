@@ -41,8 +41,11 @@ widget App {
         ClearSources,
         PushSource(str, int, str),
         SyncNav(int, str, bool, str, str, bool, bool, bool, str),
-        SyncChrome(bool, bool, bool, str, str, str),
-        SyncViewport(bool, bool, str, str)
+        SyncChrome(bool, bool, bool, str, str, str, bool, bool),
+        SyncViewport(bool, bool, str, str),
+        WindowMinimize,
+        WindowMaximizeToggle,
+        WindowClose
     }
 
     bind {
@@ -69,6 +72,8 @@ widget App {
         var show_gallery bool = true
         var catalog_filter str = ""
         var preview_error str = ""
+        var custom_titlebar bool = false
+        var window_maximized bool = false
         var can_go_back bool = false
         var can_go_forward bool = false
         var tabs List<TabItem> = []
@@ -100,6 +105,18 @@ widget App {
                     }
                 }
                 button "plus新建页签" { onclick: .NewTab, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                row (style: "flex-1 h-8") {}
+                if .custom_titlebar {
+                    row (style: "h-8 gap-0.5 items-center") {
+                        button "minus最小化" { onclick: .WindowMinimize, style: "h-8 w-9 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                        if .window_maximized {
+                            button "copy还原" { onclick: .WindowMaximizeToggle, style: "h-8 w-9 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                        } else {
+                            button "square最大化" { onclick: .WindowMaximizeToggle, style: "h-8 w-9 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                        }
+                        button "x关闭窗口" { onclick: .WindowClose, style: "h-8 w-9 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-destructive hover:text-destructive-foreground" }
+                    }
+                }
             }
 
             // ── Region 2: Navigation toolbar ──
@@ -451,6 +468,18 @@ widget App {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "close_preview"
         }
+        .WindowMinimize -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "window_minimize"
+        }
+        .WindowMaximizeToggle -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "window_maximize_toggle"
+        }
+        .WindowClose -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "window_close"
+        }
         .ClearTabs -> {
             .tabs = []
         }
@@ -510,13 +539,15 @@ widget App {
                 .address_dirty = false
             }
         }
-        .SyncChrome(narrow bool, show_bar bool, panel_open bool, open_menu str, hover_hint str, preview_error str) -> {
+        .SyncChrome(narrow bool, show_bar bool, panel_open bool, open_menu str, hover_hint str, preview_error str, custom_titlebar bool, window_maximized bool) -> {
             .narrow = narrow
             .show_favorites_bar = show_bar
             .favorites_panel_open = panel_open
             .open_menu = open_menu
             .hover_hint = hover_hint
             .preview_error = preview_error
+            .custom_titlebar = custom_titlebar
+            .window_maximized = window_maximized
         }
         .SyncViewport(show_outlet bool, show_gallery bool, catalog_filter str, address_fallback str) -> {
             .show_outlet = show_outlet

@@ -706,6 +706,8 @@ pub struct AutoscapeHost {
     webview_commands: Vec<crate::webview_probe::WebViewCommand>,
     #[cfg(windows)]
     webview_evidence: Option<serde_json::Value>,
+    /// PLAN-011：自定义无标题栏模式（独立窗口默认启用；测试可显式覆写）。
+    custom_titlebar_override: Option<bool>,
     /// 待执行的地址栏聚焦（take_focus_request 消费一次）。
     focus_epoch: Arc<AtomicU64>,
     focus_address: bool,
@@ -799,6 +801,7 @@ impl AutoscapeHost {
             webview_commands: Vec::new(),
             #[cfg(windows)]
             webview_evidence: None,
+            custom_titlebar_override: None,
             focus_epoch: Arc::new(AtomicU64::new(0)),
             focus_address: false,
             nav_log: Vec::new(),
@@ -846,6 +849,89 @@ impl AutoscapeHost {
         {
             false
         }
+    }
+
+    pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
+        self.custom_titlebar_override = Some(enabled);
+        self
+    }
+
+    pub fn custom_titlebar_enabled(&self) -> bool {
+        if let Some(ov) = self.custom_titlebar_override {
+            return ov;
+        }
+        #[cfg(windows)]
+        {
+            self.webview_options
+                .as_ref()
+                .is_some_and(|o| o.enabled && !o.desktop_mode)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn window_maximized(&self) -> bool {
+        #[cfg(windows)]
+        {
+            crate::webview_probe::is_host_maximized()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    pub fn window_minimize(&mut self) {
+        #[cfg(windows)]
+        if self.webview_options.as_ref().is_some_and(|o| o.enabled && !o.desktop_mode) {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::WindowMinimize);
+        }
+        self.log("window", "", "minimize".to_string());
+    }
+
+    pub fn window_maximize_toggle(&mut self) {
+        #[cfg(windows)]
+        if self.webview_options.as_ref().is_some_and(|o| o.enabled && !o.desktop_mode) {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::WindowMaximizeToggle);
+        }
+        self.log("window", "", "maximize_toggle".to_string());
+    }
+
+    pub fn window_close(&mut self) {
+        #[cfg(windows)]
+        if self.webview_options.as_ref().is_some_and(|o| o.enabled && !o.desktop_mode) {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::WindowClose);
+        }
+        self.log("window", "", "close".to_string());
+    }
+
+    /// 估算页签行左侧（全部页签 + `+` 按钮）占用的逻辑宽度（dip），用于无标题栏拖拽命中测试。
+    pub fn estimate_tab_strip_drag_left_dip(&self, narrow: bool) -> f32 {
+        let mut x = 8.0_f32; // px-2
+        for tab in &self.tabs {
+            let title = tab.title();
+            let chars = if narrow {
+                title.chars().count().min(6) + if title.chars().count() > 6 { 1 } else { 0 }
+            } else {
+                title.chars().count()
+            };
+            let title_w: f32 = if narrow {
+                (chars as f32) * 11.0 + 16.0
+            } else {
+                let cjk = title.chars().filter(|c| !c.is_ascii()).count() as f32;
+                let ascii = (chars as f32 - cjk).max(0.0);
+                cjk * 14.0 + ascii * 8.0 + 16.0
+            };
+            // px-1.5 (12) + gap-1 (4) + close (20) + border (2) + strip gap-1 (4)
+            x += title_w + 42.0;
+        }
+        // `+` 按钮 (32) + 安全缓冲 (12)
+        x + 44.0
     }
 
     /// PLAN-1128：登记原 Gallery 013 工程（轻量：目录条目 + 会话层台账）。
@@ -2435,6 +2521,8 @@ impl AutoscapeHost {
         let Some(opts) = self.webview_options.clone() else {
             return;
         };
+        let drag_left_dip = self.estimate_tab_strip_drag_left_dip(narrow);
+        crate::webview_probe::sync_frameless_titlebar_on_ui_thread(opts.desktop_mode, drag_left_dip);
         let active_tab = &self.tabs[self.active];
         let active_is_webview = active_tab
             .committed
@@ -2455,6 +2543,7 @@ impl AutoscapeHost {
             open_menu: self.open_menu.is_some(),
             has_failure_banner: active_tab.failure.is_some(),
             has_pending_banner: active_tab.pending.is_some(),
+            tab_strip_drag_left_dip: drag_left_dip,
         };
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         for outcome in outcomes {

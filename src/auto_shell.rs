@@ -116,6 +116,8 @@ struct ChromeSyncRow {
     open_menu: String,
     hover_hint: String,
     preview_error: String,
+    custom_titlebar: bool,
+    window_maximized: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -371,6 +373,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         open_menu: menu_to_key(host.open_menu()),
         hover_hint: host.hover_hint().unwrap_or_default().to_string(),
         preview_error: tab.preview_error.clone().unwrap_or_default(),
+        custom_titlebar: host.custom_titlebar_enabled(),
+        window_maximized: host.window_maximized(),
     };
 
     let viewport = ViewportSyncRow {
@@ -571,6 +575,8 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.chrome.open_menu.clone()),
                     AceStateValue::Str(snap.chrome.hover_hint.clone()),
                     AceStateValue::Str(snap.chrome.preview_error.clone()),
+                    AceStateValue::Bool(snap.chrome.custom_titlebar),
+                    AceStateValue::Bool(snap.chrome.window_maximized),
                 ],
             )?;
         }
@@ -866,6 +872,18 @@ impl AutoShellRuntime {
             "preview_source" => host.open_preview(arg, PreviewKind::Source(index)),
             "close_preview" => {
                 host.close_preview();
+                Ok(())
+            }
+            "window_minimize" => {
+                host.window_minimize();
+                Ok(())
+            }
+            "window_maximize_toggle" => {
+                host.window_maximize_toggle();
+                Ok(())
+            }
+            "window_close" => {
+                host.window_close();
                 Ok(())
             }
             other => Err(format!("unknown auto-shell host command `{other}`")),
