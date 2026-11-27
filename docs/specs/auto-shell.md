@@ -1,6 +1,6 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/archived/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。[PLAN-009](../plans/archived/009-webview-new-tab-and-context-menu.md) 交付 WebView2 新窗口请求转新页签与链接右键菜单“在新标签页中打开链接”。
+> 2026-11-27 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/archived/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/archived/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。[PLAN-009](../plans/archived/009-webview-new-tab-and-context-menu.md) 交付 WebView2 新窗口请求转新页签与链接右键菜单“在新标签页中打开链接”。[PLAN-010](../plans/archived/010-blank-new-tab-tab-height-and-omnibox.md) 交付首签 Gallery + 新建页签 `about:blank`、等高页签修复与 Chrome 风格地址栏协议图标/裸域名 HTTPS-First 补全。
 
 ## 1. 权责与所有权边界
 
@@ -14,8 +14,8 @@
 ## 2. 七区与交互合同
 
 `.at` 外壳在同一原生窗口内定义全部七区：
-1. **标题和页签行**：保留原生窗口标题栏的产品名，内容第一行为连续冷蓝灰页签带（`bg-muted`，底部细线）。活动页签使用浅靛蓝底色、深靛蓝文字与左侧 3px 靛蓝选中条，圆角只保留右侧；未选中页签使用中性前景，悬停提亮。新建与关闭使用 Lucide 线性图标。窗口宽度 `< 720px` 时标题截断为 6 字符 + `…`。
-2. **导航工具栏**：第二行使用页面底色。左侧依次为后退、前进和刷新/停止，同一视觉重量的 Lucide 线性图标（`arrow-left` / `arrow-right` / `rotate-cw` / `x`）。历史边界按钮带 `disabled` 并以减弱前景显示，点击不改变已提交地址。中间为可伸缩的浅填充、细边线、轻圆角地址输入；编辑草稿留在 `.at`，回车提交进入 `AutoscapeHost`，失败保留已提交地址与历史。右侧依次为收藏当前页（`star`）、收藏面板（`bookmark`）与三点菜单（`more-vertical`）。
+1. **标题和页签行**：保留原生窗口标题栏的产品名，内容第一行为连续冷蓝灰页签带（`bg-muted`，底部细线）。活动页签与未选中页签保持完全一致的 `h-8 rounded-md` 高度与圆角，活动态仅以浅靛蓝底色与深靛蓝文字区分，不再使用左侧加高边框。启动首签默认打开 `app://auto.gallery/`（`Gallery`），后续新建页签（`+` / `Ctrl+T` / 菜单 / 关末页签兜底）默认打开 `about:blank`（零 guest、零 WebView2、自动聚焦地址栏）。新建与关闭使用 Lucide 线性图标。窗口宽度 `< 720px` 时标题截断为 6 字符 + `…`。
+2. **导航工具栏**：第二行使用页面底色。左侧依次为后退、前进和刷新/停止，同一视觉重量的 Lucide 线性图标（`arrow-left` / `arrow-right` / `rotate-cw` / `x`）。历史边界按钮带 `disabled` 并以减弱前景显示，点击不改变已提交地址。中间为 Chrome 风格 Omnibox 容器：左侧按当前已提交页面的协议/路由显示 Lucide 徽章（`https` → `lock`、`http` → `alert-triangle`、`add`/AutoDown → `file-text`、`app` → `box`、`about:blank` → `globe`，附悬停提示并支持点击聚焦），右侧为可伸缩地址输入；启用 WebView2 时裸域名/主机（如 `bilibili.com`、`localhost:8080`）按 HTTPS-First 自动补全 `https://`（本地已登记应用名与身份优先走 `app://`）。编辑草稿留在 `.at`，回车提交进入 `AutoscapeHost`，失败保留已提交地址与历史。右侧依次为收藏当前页（`star`）、收藏面板（`bookmark`）与三点菜单（`more-vertical`）。
 3. **图标与提示协议**：图标按钮的标签内嵌 U+EE01 `<lucide-name>` U+EE02 `<visible-text>` U+EE03 `<tooltip>`，由原生渲染器解析为线性图标与悬停提示，操作名称可辨认。
 4. **三点菜单**：右边缘与 ⋮ 对齐，锚在导航行下沿（`top-[89px]`），绝对定位覆盖在内容之上，打开时内容区位置不变。菜单使用独立 `bg-popover` 表面、细描边与轻阴影，展开时 ⋮ 显示选中底色。项目统一左对齐，按页签（新建/关闭）、导航（后退/前进/刷新/停止）与收藏（收藏栏/添加收藏/收藏面板）三组排列，组间以细线分隔；执行动作后收起。在 Windows 独立窗口显示真实 WebView2 网页时，由宿主拥有的 Win32 弹出窗口（`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`）在同一几何位置与项目顺序呈现在子 HWND 之上并处理点击，保留 WebView2 尺寸与页面状态，收起后网页恢复焦点与交互。
 5. **收藏栏**：导航工具栏下方以细线分隔的窄条，`if .show_favorites_bar && !.narrow` 时显示真实收藏标题与删除图标。窄窗收起收藏栏，收藏相关动作仍可从菜单访问。

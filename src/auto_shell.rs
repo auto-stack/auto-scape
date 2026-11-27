@@ -105,6 +105,7 @@ struct NavSyncRow {
     status_line: String,
     can_go_back: bool,
     can_go_forward: bool,
+    address_scheme: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,7 +330,24 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView));
     let has_preview = tab.preview.is_some();
     let show_outlet = has_web || has_webview || has_preview || committed_is_guest;
-    let show_gallery = !show_outlet && tab.committed.is_some();
+    let show_gallery = !show_outlet
+        && tab
+            .committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Gallery));
+    let address_scheme = match tab.committed.as_ref().map(|p| &p.target.kind) {
+        Some(ShellAppKind::WebView) => {
+            if committed_addr.starts_with("http://") {
+                "http"
+            } else {
+                "https"
+            }
+        }
+        Some(ShellAppKind::WebDoc) => "add",
+        Some(ShellAppKind::Gallery | ShellAppKind::Node { .. }) => "app",
+        Some(ShellAppKind::Blank) | None => "blank",
+    }
+    .to_string();
 
     let nav = NavSyncRow {
         active_tab: active as i32,
@@ -343,6 +361,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         status_line: host.status_line(),
         can_go_back: tab.cursor > 0,
         can_go_forward: tab.cursor + 1 < tab.history.len(),
+        address_scheme,
     };
 
     let chrome = ChromeSyncRow {
@@ -536,6 +555,7 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(tab_switched),
                     AceStateValue::Bool(snap.nav.can_go_back),
                     AceStateValue::Bool(snap.nav.can_go_forward),
+                    AceStateValue::Str(snap.nav.address_scheme.clone()),
                 ],
             )?;
         }

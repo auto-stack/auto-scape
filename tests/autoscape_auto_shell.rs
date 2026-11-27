@@ -439,9 +439,14 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
         })
         .collect();
     assert_eq!(
-        controls[3].tag, "input",
-        "three nav controls precede the address"
+        controls[3].tag, "row",
+        "three nav controls precede the omnibox row"
     );
+    let omnibox_has_input = controls[3]
+        .children
+        .iter()
+        .any(|item| matches!(item, WidgetViewItem::Element(el) if el.tag == "input"));
+    assert!(omnibox_has_input, "omnibox row contains the address input");
     assert_eq!(controls.last().unwrap().label.as_deref(), Some(ICON_MENU));
 
     // History boundaries are visibly disabled and a click cannot move the committed address.

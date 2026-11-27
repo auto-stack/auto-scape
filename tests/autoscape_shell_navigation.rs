@@ -460,11 +460,11 @@ fn p1118_v03_close_tab_invalidates_pending() {
     host.navigate("Counter").expect("stage counter");
     assert!(host.tabs()[0].pending.is_some());
     host.close_tab(0).expect("close the staging tab");
-    assert!(host.tabs().len() == 1, "a fresh gallery tab takes over");
+    assert!(host.tabs().len() == 1, "a fresh blank tab takes over");
     host.step();
     assert_eq!(
         active_address(&host).as_deref(),
-        Some("app://auto.gallery/"),
+        Some("about:blank"),
         "late completion of the closed tab never mounts"
     );
     assert_eq!(host.session_host().live_ids().len(), 0);
@@ -1007,12 +1007,12 @@ fn p1118_v03_mount_capacity_refusal_keeps_committed() {
     );
     assert_eq!(host.session_host().live_ids().len(), 2);
 
-    // tab2 后提交：mount 权威复检 live=2 → 具名拒，已提交 Gallery 保留。
+    // tab2 后提交：mount 权威复检 live=2 → 具名拒，已提交空白页保留。
     host.select_tab(2).expect("activate tab2");
     host.step();
     assert_eq!(
         host.tabs()[2].committed_address(),
-        Some("app://auto.gallery/"),
+        Some("about:blank"),
         "the second staged commit is refused; committed page retained"
     );
     let failure = host.tabs()[2]

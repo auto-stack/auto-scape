@@ -54,6 +54,8 @@ pub const SHELL_IDENTITY_COUNTER: &str = "auto.demo.counter";
 pub const SHELL_IDENTITY_CLOCK: &str = "auto.demo.clock";
 /// 冻结的内建 Gallery 目录身份（元数据页，零 guest）。
 pub const SHELL_IDENTITY_GALLERY: &str = "auto.gallery";
+/// PLAN-010：空白新页签规范地址。
+pub const SHELL_ADDRESS_BLANK: &str = "about:blank";
 /// 冻结的 Todo 演示身份（PLAN-1128；原 Gallery 013，经 1111/1112 本地绑定）。
 pub use auto_ui_runtime::ui::ase_gallery::TODO_IDENTITY as SHELL_IDENTITY_TODO;
 
@@ -93,6 +95,8 @@ pub enum ShellAppKind {
     WebDoc,
     /// PLAN-004：Windows 系统 WebView2 网页页签（仅 `--webview-probe` 模式启用）。
     WebView,
+    /// PLAN-010：空白页签（`about:blank`，零 guest / 零 WebView2）。
+    Blank,
 }
 
 impl ShellApp {
@@ -134,8 +138,62 @@ pub fn resolve_address(input: &str, apps: &[ShellApp]) -> Result<ResolvedTarget,
     resolve_address_with_webview(input, apps, false)
 }
 
-/// PLAN-004：`webview_enabled == true` 时将 `http://` 与 `https://` 路由到
-/// 系统 WebView2 探针；`false` 时保持默认 PLAN-1119 路由语义不变。
+fn parse_webview_url(input: &str) -> Result<ResolvedTarget, ResolveRefusal> {
+    let Some((_, rest)) = input.split_once("://") else {
+        return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
+    };
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
+    }
+    let url = reqwest::Url::parse(input)
+        .map_err(|e| ResolveRefusal(format!("resolve: invalid web URL {input:?}: {e}")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
+        return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return Err(ResolveRefusal(format!("resolve: web URL missing host {input:?}")));
+    };
+    Ok(ResolvedTarget {
+        identity: format!("webview:{host}"),
+        display: host.to_string(),
+        canonical: url.as_str().to_string(),
+        kind: ShellAppKind::WebView,
+        web: None,
+        add: None,
+    })
+}
+
+fn looks_like_bare_web_host(input: &str) -> bool {
+    if input.is_empty()
+        || input.contains("://")
+        || input.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let authority = input.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, port)) if !h.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+}
+
+/// PLAN-004 / PLAN-010：`webview_enabled == true` 时将 `http://` 与 `https://`
+/// 路由到系统 WebView2，并对裸域名/主机（如 `bilibili.com`、`localhost:8080`）
+/// 默认按 HTTPS-First 补全 `https://`；`false` 时保持默认 PLAN-1119 路由语义不变。
 pub fn resolve_address_with_webview(
     input: &str,
     apps: &[ShellApp],
@@ -144,6 +202,16 @@ pub fn resolve_address_with_webview(
     let input = input.trim();
     if input.is_empty() {
         return Err(ResolveRefusal("empty address".to_string()));
+    }
+    if input.eq_ignore_ascii_case(SHELL_ADDRESS_BLANK) {
+        return Ok(ResolvedTarget {
+            identity: "about.blank".to_string(),
+            display: "新标签页".to_string(),
+            canonical: SHELL_ADDRESS_BLANK.to_string(),
+            kind: ShellAppKind::Blank,
+            web: None,
+            add: None,
+        });
     }
     if let Some((scheme, _)) = input.split_once("://") {
         if scheme.eq_ignore_ascii_case("add") {
@@ -159,31 +227,10 @@ pub fn resolve_address_with_webview(
         }
     }
     if webview_enabled {
-        if let Some((scheme, rest)) = input.split_once("://") {
+        if let Some((scheme, _)) = input.split_once("://") {
             let scheme_lower = scheme.to_ascii_lowercase();
             if matches!(scheme_lower.as_str(), "http" | "https") {
-                if rest.is_empty()
-                    || rest.starts_with('/')
-                    || input.chars().any(|c| c.is_whitespace() || c.is_control())
-                {
-                    return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
-                }
-                let url = reqwest::Url::parse(input)
-                    .map_err(|e| ResolveRefusal(format!("resolve: invalid web URL {input:?}: {e}")))?;
-                if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() {
-                    return Err(ResolveRefusal(format!("resolve: invalid web URL {input:?}")));
-                }
-                let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
-                    return Err(ResolveRefusal(format!("resolve: web URL missing host {input:?}")));
-                };
-                return Ok(ResolvedTarget {
-                    identity: format!("webview:{host}"),
-                    display: host.to_string(),
-                    canonical: url.as_str().to_string(),
-                    kind: ShellAppKind::WebView,
-                    web: None,
-                    add: None,
-                });
+                return parse_webview_url(input);
             }
         }
     }
@@ -214,8 +261,13 @@ pub fn resolve_address_with_webview(
             }
             _ => input.to_string(),
         }
-    } else if let Some(app) = apps.iter().find(|a| a.display.eq_ignore_ascii_case(input)) {
+    } else if let Some(app) = apps
+        .iter()
+        .find(|a| a.display.eq_ignore_ascii_case(input) || a.identity.eq_ignore_ascii_case(input))
+    {
         app.canonical()
+    } else if webview_enabled && looks_like_bare_web_host(input) {
+        return parse_webview_url(&format!("https://{input}"));
     } else {
         format!("app://{input}/")
     };
@@ -678,7 +730,10 @@ impl AutoscapeHost {
                     key: app.identity.clone(),
                     path: path.clone(),
                 }),
-                ShellAppKind::Gallery | ShellAppKind::WebDoc | ShellAppKind::WebView => None,
+                ShellAppKind::Gallery
+                | ShellAppKind::WebDoc
+                | ShellAppKind::WebView
+                | ShellAppKind::Blank => None,
             })
             .collect();
         let mut errors = Vec::new();
@@ -754,7 +809,7 @@ impl AutoscapeHost {
             shutdown_requested: false,
             shutdown_result: None,
         };
-        shell.new_tab();
+        shell.new_gallery_tab();
         shell
     }
 
@@ -1055,6 +1110,7 @@ impl AutoscapeHost {
                         format!("安全网页 {}", page.target.canonical)
                     }
                 }
+                ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
             })
             .unwrap_or_else(|| "就绪".to_string())
     }
@@ -1074,8 +1130,8 @@ impl AutoscapeHost {
 
     // ----- 页签 -----
 
-    /// 新建页签（初始提交 Gallery 目录；元数据零装载）。
-    pub fn new_tab(&mut self) -> usize {
+    /// 新建初始 Gallery 目录页签（启动首签使用；元数据零装载）。
+    pub fn new_gallery_tab(&mut self) -> usize {
         let mut tab = ShellTab::new_gallery(self.next_tab_id);
         self.next_tab_id += 1;
         let gallery = self
@@ -1103,6 +1159,34 @@ impl AutoscapeHost {
             });
             tab.cursor = 0;
         }
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.activate_tab_index(self.tabs.len() - 1);
+        id
+    }
+
+    /// 新建页签（PLAN-010：默认打开 `about:blank` 空白页；零 guest / 零 WebView2）。
+    pub fn new_tab(&mut self) -> usize {
+        let mut tab = ShellTab::new_gallery(self.next_tab_id);
+        self.next_tab_id += 1;
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: "about.blank".to_string(),
+                display: "新标签页".to_string(),
+                canonical: SHELL_ADDRESS_BLANK.to_string(),
+                kind: ShellAppKind::Blank,
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: None,
+        });
+        tab.history.push(HistoryEntry {
+            address: SHELL_ADDRESS_BLANK.to_string(),
+            title: "新标签页".to_string(),
+            route: HistoryRoute::App,
+        });
+        tab.cursor = 0;
         let id = tab.id;
         self.tabs.push(tab);
         // 新页签成为活动页签（无 guest 会话 → 会话层选中态清空由
@@ -1328,7 +1412,7 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
-            ShellAppKind::Gallery => (None, None, false),
+            ShellAppKind::Gallery | ShellAppKind::Blank => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
                     let worker = self
@@ -1775,6 +1859,11 @@ impl AutoscapeHost {
                 page.target.display.clone(),
             ),
             ShellAppKind::Node { .. } | ShellAppKind::Gallery => (None, page.target.display.clone()),
+            ShellAppKind::Blank => {
+                let message = "favorite refused: cannot bookmark about:blank".to_string();
+                self.log("favorite", SHELL_ADDRESS_BLANK, message.clone());
+                return Err(message);
+            }
         };
         let bookmark = Bookmark {
             title,
@@ -2900,6 +2989,7 @@ impl AutoscapeHost {
                     ShellAppKind::Gallery => serde_json::json!("gallery"),
                     ShellAppKind::WebDoc => serde_json::json!("webdoc"),
                     ShellAppKind::WebView => serde_json::json!("webview"),
+                    ShellAppKind::Blank => serde_json::json!("blank"),
                 },
             })).collect::<Vec<_>>(),
             "web_in_flight": self.web_in_flight(),

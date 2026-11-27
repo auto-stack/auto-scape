@@ -40,7 +40,7 @@ widget App {
         PushCatalog(str, str, str, str, str, bool),
         ClearSources,
         PushSource(str, int, str),
-        SyncNav(int, str, bool, str, str, bool, bool, bool),
+        SyncNav(int, str, bool, str, str, bool, bool, bool, str),
         SyncChrome(bool, bool, bool, str, str, str),
         SyncViewport(bool, bool, str, str)
     }
@@ -59,6 +59,7 @@ widget App {
         var open_menu str = ""
         var active_tab int = 0
         var address_text str = "app://auto.gallery/"
+        var address_scheme str = "app"
         var address_dirty bool = false
         var pending bool = false
         var failure_text str = ""
@@ -87,7 +88,7 @@ widget App {
             row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
                 for tab in .tabs {
                     if tab.active {
-                        row (style: "h-8 gap-0.5 items-center rounded-r-md border-l-3 border-primary bg-indigo-50 dark:bg-indigo-950") {
+                        row (style: "h-8 gap-0.5 items-center rounded-md bg-indigo-50 dark:bg-indigo-950") {
                             button tab.display_title { onclick: .SelectTab(tab.index), style: "h-7 px-2 rounded-md bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-100 dark:hover:bg-indigo-900" }
                             button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-7 w-6 p-0 rounded-md bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900" }
                         }
@@ -118,12 +119,25 @@ widget App {
                 } else {
                     button "rotate-cw刷新" { onclick: .RefreshOrStop, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
-                input {
-                    value: .address_text
-                    placeholder: "地址"
-                    oninput: .EditAddress
-                    onenter: .SubmitAddress
-                    style: "w-full h-8 px-3 rounded-md border bg-muted text-foreground text-sm"
+                row (style: "flex-1 h-8 px-1.5 gap-1 items-center rounded-md border bg-muted") {
+                    if .address_scheme == "https" {
+                        button "lock安全网页 (HTTPS)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-emerald-600 dark:text-emerald-400 hover:bg-accent" }
+                    } else if .address_scheme == "http" {
+                        button "alert-triangle不安全连接 (HTTP)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-amber-600 dark:text-amber-400 hover:bg-accent" }
+                    } else if .address_scheme == "add" {
+                        button "file-textAutoDown 原生文档" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-indigo-600 dark:text-indigo-400 hover:bg-accent" }
+                    } else if .address_scheme == "app" {
+                        button "boxAuto 原生应用" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-primary hover:bg-accent" }
+                    } else {
+                        button "globe空白页 (about:blank)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-accent" }
+                    }
+                    input {
+                        value: .address_text
+                        placeholder: "地址"
+                        oninput: .EditAddress
+                        onenter: .SubmitAddress
+                        style: "w-full h-7 px-1 rounded-md bg-transparent text-foreground text-sm"
+                    }
                 }
                 button "star收藏当前页" { onclick: .FavoriteAdd, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 if !.narrow {
@@ -262,9 +276,7 @@ widget App {
                             }
                         }
                     } else {
-                        col (style: "p-5") {
-                            text "新页签" { style: "text-sm text-muted-foreground" }
-                        }
+                        col (style: "w-full h-full bg-background") {}
                     }
                 }
 
@@ -312,6 +324,8 @@ widget App {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "new_tab"
             .address_dirty = false
+            .focus_seq = .focus_seq + 1
+            ui.focus("#address-input")
         }
         .SelectTab(index int) -> {
             .cmd_seq = .cmd_seq + 1
@@ -483,13 +497,14 @@ widget App {
                 button_label: button_label
             })
         }
-        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool, can_back bool, can_forward bool) -> {
+        .SyncNav(active int, committed_addr str, pending bool, failure_text str, status_line str, force_address bool, can_back bool, can_forward bool, address_scheme str) -> {
             .active_tab = active
             .pending = pending
             .failure_text = failure_text
             .status_line = status_line
             .can_go_back = can_back
             .can_go_forward = can_forward
+            .address_scheme = address_scheme
             if force_address || !.address_dirty {
                 .address_text = committed_addr
                 .address_dirty = false
