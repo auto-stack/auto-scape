@@ -2737,6 +2737,32 @@ impl AutoscapeHost {
                 crate::webview_probe::WebViewOutcome::FocusAddressBarRequested => {
                     self.request_address_focus();
                 }
+                crate::webview_probe::WebViewOutcome::OpenNewTab { opener_tab_id, url } => {
+                    if self.tabs.iter().any(|t| t.id == opener_tab_id) {
+                        let new_id = self.new_tab();
+                        let res = self.navigate(&url);
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: new_id,
+                            generation: self.tabs[self.active].nav_generation,
+                            action: "webview-new-tab",
+                            address: url,
+                            outcome: match res {
+                                Ok(()) => format!("opened from tab {opener_tab_id}"),
+                                Err(e) => format!("refused from tab {opener_tab_id}: {e}"),
+                            },
+                        });
+                    } else {
+                        self.nav_log.push(NavEvent {
+                            tick: self.tick_no,
+                            tab: opener_tab_id,
+                            generation: 0,
+                            action: "webview-new-tab",
+                            address: url,
+                            outcome: "dropped (opener tab already closed)".to_string(),
+                        });
+                    }
+                }
                 crate::webview_probe::WebViewOutcome::MenuCommand(cmd) => {
                     self.close_menu();
                     match cmd.as_str() {

@@ -20,16 +20,18 @@ use std::time::Instant;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment8,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2_2, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions, ICoreWebView2_11, ICoreWebView2_2,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler, ContextMenuRequestedEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, CustomItemSelectedEventHandler,
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
     HistoryChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    SourceChangedEventHandler, WebResourceResponseReceivedEventHandler,
-    WebResourceResponseViewGetContentCompletedHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler,
+    WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -165,6 +167,10 @@ pub enum WebViewOutcome {
         vary: Option<String>,
     },
     FocusAddressBarRequested,
+    OpenNewTab {
+        opener_tab_id: usize,
+        url: String,
+    },
     MenuCommand(String),
     MenuDismissed,
 }
@@ -1503,6 +1509,149 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     )?;
 
+    webview.add_NewWindowRequested(
+        &NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut uri_pw = PWSTR::null();
+            args.Uri(&mut uri_pw)?;
+            let uri = take_pwstr(uri_pw);
+            args.SetHandled(true)?;
+            let scheme = uri
+                .split_once(':')
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let allowed = matches!(scheme.as_str(), "http" | "https");
+            with_probe(|state| {
+                let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                if allowed {
+                    state.report.callbacks.push(json!({
+                        "event": "NewWindowRequested",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "uri": uri,
+                        "handled_as": "new_tab",
+                    }));
+                    state.outcomes.push_back(WebViewOutcome::OpenNewTab {
+                        opener_tab_id: tab_id,
+                        url: uri,
+                    });
+                } else {
+                    if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                        tab.blocked_schemes_count += 1;
+                    }
+                    state.report.blocked_schemes.push(json!({
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "uri": uri,
+                        "scheme": scheme,
+                        "cancelled_in": "NewWindowRequested",
+                        "host_objects_allowed": false,
+                        "web_message_enabled": false,
+                    }));
+                    state.outcomes.push_back(WebViewOutcome::SchemeBlocked {
+                        tab_id,
+                        generation,
+                        uri,
+                        scheme,
+                    });
+                }
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    if let Ok(webview11) = webview.cast::<ICoreWebView2_11>() {
+        webview11.add_ContextMenuRequested(
+            &ContextMenuRequestedEventHandler::create(Box::new(move |_sender, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let target = args.ContextMenuTarget()?;
+                let mut has_link = BOOL(0);
+                target.HasLinkUri(&mut has_link)?;
+                if !has_link.as_bool() {
+                    return Ok(());
+                }
+                let mut uri_pw = PWSTR::null();
+                target.LinkUri(&mut uri_pw)?;
+                let link_uri = take_pwstr(uri_pw);
+                let scheme = link_uri
+                    .split_once(':')
+                    .map(|(s, _)| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !matches!(scheme.as_str(), "http" | "https") {
+                    return Ok(());
+                }
+                let Some(env) = with_probe(|state| state.env.clone()).flatten() else {
+                    return Ok(());
+                };
+                let Ok(env9) = env.cast::<ICoreWebView2Environment9>() else {
+                    return Ok(());
+                };
+                let label = HSTRING::from("在新标签页中打开链接");
+                let Ok(item) = env9.CreateContextMenuItem(
+                    PCWSTR::from_raw(label.as_ptr()),
+                    None::<&IStream>,
+                    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                ) else {
+                    return Ok(());
+                };
+                let link_for_click = link_uri.clone();
+                let mut item_token = 0i64;
+                item.add_CustomItemSelected(
+                    &CustomItemSelectedEventHandler::create(Box::new(move |_s, _a| {
+                        let url = link_for_click.clone();
+                        with_probe(|state| {
+                            let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                            state.report.callbacks.push(json!({
+                                "event": "ContextMenuOpenNewTab",
+                                "tab_id": tab_id,
+                                "generation": generation,
+                                "uri": url,
+                            }));
+                            state.outcomes.push_back(WebViewOutcome::OpenNewTab {
+                                opener_tab_id: tab_id,
+                                url,
+                            });
+                        });
+                        Ok(())
+                    })),
+                    &mut item_token,
+                )?;
+                let items = args.MenuItems()?;
+                let mut count = 0u32;
+                items.Count(&mut count)?;
+                for idx in (0..count).rev() {
+                    if let Ok(existing) = items.GetValueAtIndex(idx) {
+                        let mut name_pw = PWSTR::null();
+                        if existing.Name(&mut name_pw).is_ok() {
+                            let name = take_pwstr(name_pw);
+                            if name == "openLinkInNewWindow" {
+                                let _ = items.RemoveValueAtIndex(idx);
+                            }
+                        }
+                    }
+                }
+                items.InsertValueAtIndex(0, &item)?;
+                with_probe(|state| {
+                    let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    state.report.callbacks.push(json!({
+                        "event": "ContextMenuRequested",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "link_uri": link_uri,
+                        "injected_open_new_tab": true,
+                    }));
+                });
+                Ok(())
+            })),
+            &mut token,
+        )?;
+    }
+
     controller.add_GotFocus(
         &FocusChangedEventHandler::create(Box::new(move |_sender, _args| {
             with_probe(|state| {
@@ -2586,6 +2735,23 @@ pub fn preset_probe_script(preset: &str) -> String {
             var a = document.getElementById('next-link');
             if (a) a.click();
             return { clicked: !!a, href: a ? a.getAttribute('href') : null };
+        })()"#
+            .to_string(),
+        "click_blank_link" => r#"(function(){
+            var a = document.getElementById('blank-link');
+            if (a) a.click();
+            return { clicked: !!a, href: a ? a.getAttribute('href') : null };
+        })()"#
+            .to_string(),
+        "click_window_open" => r#"(function(){
+            var b = document.getElementById('open-btn');
+            if (b) b.click();
+            return { clicked: !!b };
+        })()"#
+            .to_string(),
+        "trigger_new_window_app_scheme" => r#"(function(){
+            try { window.open('app://auto.demo.counter/', '_blank'); } catch (e) {}
+            return { triggered: 'app://auto.demo.counter/' };
         })()"#
             .to_string(),
         "trigger_app_scheme" => r#"(function(){

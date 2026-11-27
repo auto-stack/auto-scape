@@ -1,6 +1,6 @@
 # AutoScape `.at` 七区浏览器外壳（`auto-shell`）
 
-> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/archived/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。
+> 2026-11-26 · [PLAN-001](../plans/archived/001-autoscape-auto-shell.md) 交付 Auto 外壳。[PLAN-002](../plans/archived/002-browser-toolbar-layout.md) 更新顶部布局。[PLAN-003](../plans/003-native-shell-visual-design.md) 完成原生视觉适配。[PLAN-008](../plans/archived/008-windows-standalone-browser-mvp.md) 交付 Windows 独立窗口浏览 MVP（默认惰性 WebView2、标准 URL、宿主弹出菜单与统一混合历史）。[PLAN-009](../plans/archived/009-webview-new-tab-and-context-menu.md) 交付 WebView2 新窗口请求转新页签与链接右键菜单“在新标签页中打开链接”。
 
 ## 1. 权责与所有权边界
 
@@ -9,7 +9,7 @@
 | `.at` 浏览器外壳 | [src/front/app.at](../../src/front/app.at)、[src/front/types.at](../../src/front/types.at) | 七区视图树、地址输入草稿（`address_text` / `address_dirty`）、菜单展开态、目录筛选输入、悬停提示展示、快捷键声明（`bind`）、聚焦意图（`ui.focus`）与类型化动作发射（`cmd_seq` / `cmd_kind` / `cmd_arg` / `cmd_index`）。 |
 | 运行时桥接 | [src/auto_shell.rs](../../src/auto_shell.rs)（`AutoShellRuntime`、`AutoscapeAutoWindow`、`project_auto_view`） | 编译与挂载 `.at` 包、指纹门控投影同步（`sync_from_host`，含宿主历史游标派生的 `can_go_back` / `can_go_forward`）、帧代次校核与 ACE/AV 事件派发（`dispatch_ui_event`）、将 `PackageFrame::view()` 投影为 `View<ShellAutoMsg>` 并把真实内容视口接入 `<outlet>`。 |
 | ASE 浏览器宿主 | [src/browser_shell.rs](../../src/browser_shell.rs)（`AutoscapeHost`） | 地址归一化与 `ase-m0` / `reqwest::Url` 标准 HTTP(S) 解析、每页签 `nav_generation` 与提交状态机、统一跨内容类型历史游标（`HistoryRoute`：`App` / `AddDoc` / `WebView` / `AutowebLegacy`）、收藏路由与 JSON 原子持久化、guest `AseSessionHost` 会话上限（2 活）与释放、AutoWeb HTTPS 只读 worker 与 `add://` 直读 worker。 |
-| 原生窗口与桌面宿主 | [src/main.rs](../../src/main.rs)、[src/webview_probe.rs](../../src/webview_probe.rs)、`auto_ui_runtime` | Windows 独立窗口（`run_app_with_title`）默认且惰性启用系统 WebView2（仅首次 `http://`/`https://` 导航创建环境与控制器，默认禁用探针求值与 SPKI 绕过）、宿主拥有的 Win32 弹出三点菜单（`AutoScapePopupMenuClass`）、AutoOS 桌面协议（`run_native_client` / `ClientTarget::Desktop`）与 `FocusRequest` 一次性聚焦（`address_input_id()` = `auto_input_地址_0_false`）。 |
+| 原生窗口与桌面宿主 | [src/main.rs](../../src/main.rs)、[src/webview_probe.rs](../../src/webview_probe.rs)、`auto_ui_runtime` | Windows 独立窗口（`run_app_with_title`）默认且惰性启用系统 WebView2（仅首次 `http://`/`https://` 导航创建环境与控制器，默认禁用探针求值与 SPKI 绕过；拦截 `NewWindowRequested` 与链接 `ContextMenuRequested` 并转为宿主新页签）、宿主拥有的 Win32 弹出三点菜单（`AutoScapePopupMenuClass`）与容器弹窗（`AutoScapeWebViewHostClass`）、AutoOS 桌面协议（`run_native_client` / `ClientTarget::Desktop`）与 `FocusRequest` 一次性聚焦（`address_input_id()` = `auto_input_地址_0_false`）。 |
 
 ## 2. 七区与交互合同
 
