@@ -353,7 +353,7 @@ Typed RPC 由编译器自动生成序列化、版本校验、错误模型与 a2r
 
 普通 `http://`、`https://` 交系统 WebView。收到已确认的顶层 HTTPS `text/vnd.autodown` 表示时，转交原生只读 AutoDown 视口。服务器可以在同一 HTTPS URL 用 `Accept` 和 `Content-Type` 提供 HTML 或 AutoDown，并用 `Vary: Accept` 分开缓存。AutoScape 的普通网页请求和切换 handler 的实际接缝由 [004](../plans/archived/004-system-webview-feasibility.md) 与 [006](../plans/archived/006-add-autodown-document-feasibility.md) 一起验证。
 
-Windows 独立窗的 WebView2 已通过 004 原型验证，[008](../plans/008-windows-standalone-browser-mvp.md) 将其接进默认入口。[005](../plans/archived/005-autoos-webview-composition-feasibility.md) 确认 AutoOS 虚拟桌面仍缺外部网页表面，接口与真实同窗验证可并行推进。共享合成与窗口生命周期归 AutoOS/AutoUI，应用及 AutoDown 原生视口消费现有 AGE 接缝。
+Windows 独立窗的 WebView2 已通过 004 原型验证，[008](../plans/archived/008-windows-standalone-browser-mvp.md) 将其接进默认入口。[005](../plans/archived/005-autoos-webview-composition-feasibility.md) 确认 AutoOS 虚拟桌面仍缺外部网页表面，接口与真实同窗验证可并行推进。共享合成与窗口生命周期归 AutoOS/AutoUI，应用及 AutoDown 原生视口消费现有 AGE 接缝。
 
 ## 10. 远程 AutoOS 演进方向（语义远程桌面）
 

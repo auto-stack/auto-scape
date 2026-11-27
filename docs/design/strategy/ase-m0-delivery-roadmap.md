@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-27 · r17 · [网络访问首批可行性验证](#43-网络访问首批可行性验证)已归档，接续 [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.4。
+> 2026-11-27 · r18 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.5。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -126,9 +126,20 @@ flowchart TD
 
 ### 4.4 Windows 独立窗口浏览 MVP
 
-[008 · Windows 独立窗口浏览 MVP](../../plans/008-windows-standalone-browser-mvp.md) 为下一项 AutoScape 产品计划，当前为草案。使用 004 的 WebView2 直连接缝、006 的文档转交与旧收藏路由，以及 003 的 `.at` 外壳。默认启动可打开普通网页，首次打开网页时才创建 WebView。修复普通 URL 查询被改写与页面覆盖三点菜单的问题，验证 `app://`、`add://` 与网页在同一页签内双向历史、刷新、收藏和取消。
+| 计划 | 交付结果 |
+|---|---|
+| [008 · Windows 独立窗口浏览 MVP](../../plans/archived/008-windows-standalone-browser-mvp.md) | 默认惰性 WebView2、标准 URL 解析、菜单覆盖与应用、文档和网站的混合历史均已交付。 |
+| [009 · 网页新页签](../../plans/archived/009-webview-new-tab-and-context-menu.md) | 网页新窗口请求和链接右键动作进入 AutoScape 新页签。 |
+| [010 · 新页签及地址栏](../../plans/archived/010-blank-new-tab-tab-height-and-omnibox.md) | 首签 Gallery、新页签 `about:blank`、协议图标和裸域名补全。 |
+| [011 · 独立窗口控制](../../plans/archived/011-frameless-titlebar-and-window-controls.md) | Windows 一体化标题栏、窗口按钮、拖拽与缩放。 |
+| [012 · 地址栏聚焦与输入](../../plans/archived/012-omnibox-focus-select-all-and-auto-input-shift.md) | 地址栏聚焦与 `Ctrl+L` 全选，修复 CUAS Shift 切换。 |
+| [013 · Windows 浏览会话恢复与故障隔离](../../plans/archived/013-browser-session-recovery.md) | 会话快照与单写入者锁、显式恢复/放弃、后台页签惰性装载；WebView2 进程故障隔离、重试与环境重建。 |
 
-AutoOS/AutoUI 的外部表面、裁剪与输入可与 008 并行推进，真实同窗还需外部表面接口和真网页验收。独立窗首版使用现有 Windows 宿主。远程 `app://` 源码分发、ACE 字节码装载和公网准入独立排程，首版以已交本地应用作为 `app://` 验收样本。
+### 4.5 Windows 日用浏览与并行依赖
+
+[013 · Windows 浏览会话恢复与故障隔离](../../plans/archived/013-browser-session-recovery.md) 已交付：正常与异常重启后的页签快照、Gallery 上的显式恢复/放弃、后台页签惰性装载，以及 WebView2 渲染进程或共享浏览器进程失效后的页签级隔离与重试。013 直接使用当前锁定依赖。下载、站点权限及 Windows 可安装预览版在本阶段后续排程。
+
+AutoOS/AutoUI 的外部表面、裁剪与输入继续并行，真实同窗需消费 005 所列的公开接缝并验收。远程 `app://` 的源码分发、ACE 字节码装载和公网准入按 007 的接口分工推进，两条线均不阻塞 Windows 独立窗口。
 
 ## 5. 接口准入与研究截止点
 
@@ -176,4 +187,6 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 
 2026-11-26 r16 确认本地及远程 `app://`、`add://` 文档和普通网页三类路径。新增 004–007 可行性计划，登记 AutoOS 075 的实际接口依赖。当前仅更新设计和路线，计划均待启动。
 
-2026-11-27 r17 记录 004–007 归档与实际能力边界，登记 [008](../../plans/008-windows-standalone-browser-mvp.md) 草案及 AutoOS 同窗、远程应用的并行依赖。本轮只更新文档与计划。
+2026-11-27 r17 记录 004–007 归档与实际能力边界，登记 [008](../../plans/archived/008-windows-standalone-browser-mvp.md) 草案及 AutoOS 同窗、远程应用的并行依赖。本轮只更新文档与计划。
+
+2026-11-27 r18 补记 008–012 的归档交付，登记 [013](../../plans/archived/013-browser-session-recovery.md) 草案与后续排程。2026-11-27 补记 013 归档交付。
