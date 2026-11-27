@@ -629,6 +629,24 @@ fn p013_v05_browser_process_exit_isolation_and_cleanup() {
     assert_eq!(j["webview_probe"]["live_controllers"], 0, "close_all must release all controllers");
     assert_eq!(j["webview_probe"]["closed_cleanly"], true);
     assert_eq!(j["shutdown"]["done"], true);
+    let exits: Vec<&str> = j["before_window_close"]["nav_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "webview-browser-exited")
+        .map(|e| e["outcome"].as_str().unwrap_or(""))
+        .collect();
+    let markings: Vec<&str> = exits
+        .iter()
+        .copied()
+        .filter(|o| o.starts_with("marked "))
+        .collect();
+    assert_eq!(
+        markings.len(),
+        1,
+        "both WebView tabs in the shared environment must be marked exactly once: {exits:?}"
+    );
+    assert!(markings[0].starts_with("marked 2 webview tab(s)"), "{markings:?}");
 
     // 2) 回调边界：重复 BrowserProcessExited 与旧代次 ProcessFailed 均被丢弃不污染新环境
     let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().join("cb-cfg"));
