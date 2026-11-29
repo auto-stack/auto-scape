@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -46,6 +46,17 @@ widget App {
         RestoreSession,
         DismissSessionRecovery,
         SyncRecovery(bool, bool, str),
+        OpenHistory,
+        HistorySearch(str),
+        HistoryOpen(int),
+        HistoryDelete(int),
+        HistoryLoadMore,
+        HistoryClearAll,
+        HistoryClearConfirm,
+        HistoryClearCancel,
+        ClearHistoryItems,
+        PushHistoryItem(int, str, str, str, str),
+        SyncHistory(bool, str, bool, bool),
         WindowMinimize,
         WindowMaximizeToggle,
         WindowClose
@@ -56,6 +67,7 @@ widget App {
         "Ctrl+W" -> .CloseActiveTab
         "Ctrl+D" -> .FavoriteAdd
         "Ctrl+L" -> .FocusAddress
+        "Ctrl+H" -> .OpenHistory
     }
 
     model {
@@ -93,6 +105,11 @@ widget App {
         var session_recovery_visible bool = false
         var session_recovery_crashed bool = false
         var session_recovery_summary str = ""
+        var show_history bool = false
+        var history_filter str = ""
+        var history_has_more bool = false
+        var history_clear_confirm bool = false
+        var history_items List<HistoryItem> = []
     }
 
     view {
@@ -185,6 +202,8 @@ widget App {
                     button "刷新" { onclick: .Refresh, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
+                    button "浏览历史" { onclick: .OpenHistory, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    row (style: "w-full my-1 border-t border-border") {}
                     button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
@@ -224,7 +243,49 @@ widget App {
                             button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                         }
                     }
-                    if .show_outlet {
+                    if .show_history {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "浏览历史" { style: "text-lg font-semibold text-foreground" }
+                                button "清空全部" { onclick: .HistoryClearAll, style: "px-2 py-1 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                            }
+                            if .history_clear_confirm {
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
+                                    text "确认清空全部浏览历史？此操作不可撤销。" { style: "text-sm text-foreground" }
+                                    row (style: "gap-2") {
+                                        button "确认清空" { onclick: .HistoryClearConfirm, style: "px-3 py-1.5 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90" }
+                                        button "取消" { onclick: .HistoryClearCancel, style: "px-2.5 py-1.5 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    }
+                                }
+                            }
+                            input {
+                                value: .history_filter
+                                placeholder: "搜索标题或地址"
+                                oninput: .HistorySearch
+                                style: "w-64 h-8 px-3 rounded-md border bg-background text-sm text-foreground"
+                            }
+                            if .history_items.len() == 0 {
+                                text "无匹配记录" { style: "text-sm text-muted-foreground" }
+                            }
+                            for item in .history_items {
+                                row (style: "w-full p-2 gap-2 items-center rounded-md border bg-card") {
+                                    col (style: "flex-1 gap-0.5") {
+                                        text item.title { style: "text-sm font-medium text-foreground" }
+                                        text item.address { style: "text-xs text-muted-foreground" }
+                                        row (style: "gap-2") {
+                                            text item.visited { style: "text-xs text-muted-foreground" }
+                                            text item.display { style: "text-xs text-muted-foreground" }
+                                        }
+                                    }
+                                    button "打开" { onclick: .HistoryOpen(item.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
+                                    button "删除" { onclick: .HistoryDelete(item.id), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                }
+                            }
+                            if .history_has_more {
+                                button "加载更早记录" { onclick: .HistoryLoadMore, style: "px-3 py-1.5 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
+                            }
+                        }
+                    } else if .show_outlet {
                         outlet
                     } else if .show_gallery {
                         col (style: "p-5 gap-3") {
@@ -599,6 +660,61 @@ widget App {
             .session_recovery_visible = visible
             .session_recovery_crashed = crashed
             .session_recovery_summary = summary
+        }
+        .OpenHistory -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_history"
+        }
+        .HistorySearch(text str) -> {
+            .history_filter = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_search"
+            .cmd_arg = text
+        }
+        .HistoryOpen(id int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_open"
+            .cmd_index = id
+            .address_dirty = false
+        }
+        .HistoryDelete(id int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_delete"
+            .cmd_index = id
+        }
+        .HistoryLoadMore -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_load_more"
+        }
+        .HistoryClearAll -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_clear_all"
+        }
+        .HistoryClearConfirm -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_clear_confirm"
+        }
+        .HistoryClearCancel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_clear_cancel"
+        }
+        .ClearHistoryItems -> {
+            .history_items = []
+        }
+        .PushHistoryItem(id int, title str, address str, display str, visited str) -> {
+            .history_items.push(HistoryItem {
+                id: id,
+                title: title,
+                address: address,
+                display: display,
+                visited: visited
+            })
+        }
+        .SyncHistory(visible bool, filter str, has_more bool, clear_confirm bool) -> {
+            .show_history = visible
+            .history_filter = filter
+            .history_has_more = has_more
+            .history_clear_confirm = clear_confirm
         }
     }
 }

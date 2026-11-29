@@ -56,6 +56,9 @@ pub const SHELL_IDENTITY_CLOCK: &str = "auto.demo.clock";
 pub const SHELL_IDENTITY_GALLERY: &str = "auto.gallery";
 /// PLAN-010：空白新页签规范地址。
 pub const SHELL_ADDRESS_BLANK: &str = "about:blank";
+
+/// PLAN-014：浏览历史页地址（Auto 原生内部视图）。
+pub const SHELL_ADDRESS_HISTORY: &str = "app://auto.history/";
 /// 冻结的 Todo 演示身份（PLAN-1128；原 Gallery 013，经 1111/1112 本地绑定）。
 pub use auto_ui_runtime::ui::ase_gallery::TODO_IDENTITY as SHELL_IDENTITY_TODO;
 
@@ -97,6 +100,9 @@ pub enum ShellAppKind {
     WebView,
     /// PLAN-010：空白页签（`about:blank`，零 guest / 零 WebView2）。
     Blank,
+    /// PLAN-014：浏览历史页（`app://auto.history/`，Auto 原生内部视图，
+    /// 零 guest / 零 WebView2；不生成访问记录）。
+    History,
 }
 
 impl ShellApp {
@@ -209,6 +215,16 @@ pub fn resolve_address_with_webview(
             display: "新标签页".to_string(),
             canonical: SHELL_ADDRESS_BLANK.to_string(),
             kind: ShellAppKind::Blank,
+            web: None,
+            add: None,
+        });
+    }
+    if input.eq_ignore_ascii_case(SHELL_ADDRESS_HISTORY) {
+        return Ok(ResolvedTarget {
+            identity: "auto.history".to_string(),
+            display: "浏览历史".to_string(),
+            canonical: SHELL_ADDRESS_HISTORY.to_string(),
+            kind: ShellAppKind::History,
             web: None,
             add: None,
         });
@@ -502,6 +518,9 @@ pub struct PendingNav {
     pub web: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// PLAN-004：系统 WebView2 进行中请求标记。
     pub is_webview: bool,
+    /// PLAN-014：成功提交时是否计入全局浏览历史（会话/故障恢复等
+    /// 非用户主动访问置 false）。
+    pub visit: bool,
 }
 
 /// 最近一次失败请求（独立展示 + 重试入口；不动已提交页面）。
@@ -753,6 +772,20 @@ pub struct AutoscapeHost {
     session_dismissed: bool,
     session_write_error_override: Option<String>,
     last_crashed_env_gen: u64,
+    /// PLAN-014：全局浏览历史（独立 `history.json`；单写入者复用 SessionLock）。
+    history_store: crate::history_store::HistoryStore,
+    history: crate::history_store::HistoryData,
+    history_dirty: bool,
+    history_dirty_since: Option<std::time::Instant>,
+    history_load_state: String,
+    history_last_save_error: Option<String>,
+    history_writes_count: u64,
+    history_save_error_override: Option<String>,
+    /// PLAN-014：历史页查询状态（过滤器、已加载页、清空确认）。
+    history_filter: String,
+    history_view_records: Vec<crate::history_store::HistoryRecord>,
+    history_view_has_more: bool,
+    history_clear_confirm: bool,
 }
 
 impl AutoscapeHost {
@@ -769,6 +802,7 @@ impl AutoscapeHost {
                 ShellAppKind::Gallery
                 | ShellAppKind::WebDoc
                 | ShellAppKind::WebView
+                | ShellAppKind::History
                 | ShellAppKind::Blank => None,
             })
             .collect();
@@ -852,6 +886,35 @@ impl AutoscapeHost {
                 }
             }
         }
+        let history_store = crate::history_store::HistoryStore::new(config_root.clone());
+        let (history, history_load_state) = match history_store.load() {
+            crate::history_store::HistoryLoad::Loaded(data) => {
+                let state = if is_session_writer {
+                    "loaded".to_string()
+                } else {
+                    "loaded_secondary_read_only".to_string()
+                };
+                (data, state)
+            }
+            crate::history_store::HistoryLoad::Missing => (
+                crate::history_store::HistoryData::default(),
+                "missing".to_string(),
+            ),
+            crate::history_store::HistoryLoad::Corrupt(message) => {
+                errors.push(format!("history: {message}; starting from empty history"));
+                (
+                    crate::history_store::HistoryData::default(),
+                    "corrupt".to_string(),
+                )
+            }
+            crate::history_store::HistoryLoad::UnsupportedVersion { version, message } => {
+                errors.push(format!("history: {message}"));
+                (
+                    crate::history_store::HistoryData::default(),
+                    format!("unsupported_version_{version}"),
+                )
+            }
+        };
         let mut shell = AutoscapeHost {
             apps,
             fixture_root: fixture_root.clone(),
@@ -904,6 +967,18 @@ impl AutoscapeHost {
             session_dismissed: false,
             session_write_error_override: None,
             last_crashed_env_gen: 0,
+            history_store,
+            history,
+            history_dirty: false,
+            history_dirty_since: None,
+            history_load_state,
+            history_last_save_error: None,
+            history_writes_count: 0,
+            history_save_error_override: None,
+            history_filter: String::new(),
+            history_view_records: Vec::new(),
+            history_view_has_more: false,
+            history_clear_confirm: false,
         };
         shell.new_gallery_tab();
         shell
@@ -1302,6 +1377,7 @@ impl AutoscapeHost {
                     }
                 }
                 ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
+                ShellAppKind::History => format!("浏览历史 {}", page.target.canonical),
             })
             .unwrap_or_else(|| "就绪".to_string())
     }
@@ -1421,6 +1497,10 @@ impl AutoscapeHost {
                 None,
                 webview_override,
             );
+            // PLAN-014：会话恢复重开不计入全局浏览历史。
+            if let Some(pending) = self.tabs[index].pending.as_mut() {
+                pending.visit = false;
+            }
             return;
         }
         let session = self.tabs[index].committed.as_ref().and_then(|p| p.session);
@@ -1626,7 +1706,7 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
-            ShellAppKind::Gallery | ShellAppKind::Blank => (None, None, false),
+            ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
                     let worker = self
@@ -1673,6 +1753,7 @@ impl AutoscapeHost {
             ticket,
             web: web_cancel,
             is_webview,
+            visit: true,
         });
         self.address_editing = None;
         Ok(())
@@ -1696,6 +1777,7 @@ impl AutoscapeHost {
         let tab_id = tab.id;
         let generation = pending.generation;
         let mode = pending.mode;
+        let visit = pending.visit;
         let target = pending.target.clone();
         if generation != tab.nav_generation {
             drop(pending.ticket);
@@ -1751,6 +1833,7 @@ impl AutoscapeHost {
         });
         // 历史语义：New 且地址与游标记录不同 → 截断前进并追加；
         // Reopen → 提交时落位 target_cursor；Refresh 不动历史。
+        let mut visit_record: Option<(&'static str, String, String)> = None;
         let tab = &mut self.tabs[self.active];
         tab.webview_segment_synced = false;
         if mode == NavMode::New {
@@ -1763,6 +1846,17 @@ impl AutoscapeHost {
                     route: HistoryRoute::App,
                 });
                 tab.cursor = tab.history.len() - 1;
+                // PLAN-014：本地应用/Gallery 成功访问计入全局历史；
+                // about:blank 与历史页本身不生成记录。
+                if visit && !matches!(target.kind, ShellAppKind::Blank | ShellAppKind::History) {
+                    let display = if matches!(target.kind, ShellAppKind::Gallery) {
+                        "gallery"
+                    } else {
+                        "app"
+                    };
+                    visit_record =
+                        Some((display, target.display.clone(), target.canonical.clone()));
+                }
             }
         } else if mode == NavMode::Reopen {
             if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len()) {
@@ -1775,6 +1869,9 @@ impl AutoscapeHost {
             }
         }
         tab.failure = None;
+        if let Some((display, record_title, record_address)) = visit_record {
+            self.record_visit(HistoryRoute::App, display, &record_title, &record_address);
+        }
         self.nav_log.push(NavEvent {
             tick: self.tick_no,
             tab: tab_id,
@@ -1852,6 +1949,7 @@ impl AutoscapeHost {
                 ticket: None,
                 web: None,
                 is_webview: true,
+                visit: false,
             });
             self.tabs[self.active].failure = None;
             let cmd = if delta < 0 {
@@ -2085,6 +2183,11 @@ impl AutoscapeHost {
             ShellAppKind::Blank => {
                 let message = "favorite refused: cannot bookmark about:blank".to_string();
                 self.log("favorite", SHELL_ADDRESS_BLANK, message.clone());
+                return Err(message);
+            }
+            ShellAppKind::History => {
+                let message = "favorite refused: cannot bookmark the history page".to_string();
+                self.log("favorite", SHELL_ADDRESS_HISTORY, message.clone());
                 return Err(message);
             }
         };
@@ -2402,6 +2505,7 @@ impl AutoscapeHost {
                 .take()
                 .expect("fresh implies pending");
             let mode = pending.mode;
+            let visit = pending.visit;
             let target = pending.target.clone();
             match result {
                 Ok(outcome) => {
@@ -2430,6 +2534,8 @@ impl AutoscapeHost {
                         session: None,
                         web: Some(page),
                     });
+                    let mut visit_record: Option<(&'static str, String, String, HistoryRoute)> =
+                        None;
                     let tab = &mut self.tabs[index];
                     tab.webview_segment_synced = false;
                     let route = if target.add.is_some() {
@@ -2441,6 +2547,15 @@ impl AutoscapeHost {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
                             tab.history.truncate(tab.cursor + 1);
+                            // PLAN-014：`add://`/AutoWeb 文档成功访问计入全局历史。
+                            if visit {
+                                visit_record = Some((
+                                    if target.add.is_some() { "adddoc" } else { "webdoc" },
+                                    title.clone(),
+                                    target.canonical.clone(),
+                                    route,
+                                ));
+                            }
                             tab.history.push(HistoryEntry {
                                 address: target.canonical.clone(),
                                 title,
@@ -2463,6 +2578,11 @@ impl AutoscapeHost {
                         entry.route = route;
                     }
                     tab.failure = None;
+                    if let Some((display, record_title, record_address, record_route)) =
+                        visit_record
+                    {
+                        self.record_visit(record_route, display, &record_title, &record_address);
+                    }
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
                         tab: tab_id,
@@ -2547,6 +2667,7 @@ impl AutoscapeHost {
                 .take()
                 .expect("fresh implies pending");
             let mode = pending.mode;
+            let visit = pending.visit;
             let mut target = pending.target.clone();
             match result {
                 Ok(outcome) => {
@@ -2575,6 +2696,8 @@ impl AutoscapeHost {
                         session: None,
                         web: Some(page),
                     });
+                    let mut visit_record: Option<(&'static str, String, String, HistoryRoute)> =
+                        None;
                     let tab = &mut self.tabs[index];
                     tab.webview_segment_synced = false;
                     let route = if target.add.is_some() {
@@ -2586,6 +2709,15 @@ impl AutoscapeHost {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(target.canonical.as_str()) {
                             tab.history.truncate(tab.cursor + 1);
+                            // PLAN-014：`add://`/AutoWeb 文档成功访问计入全局历史。
+                            if visit {
+                                visit_record = Some((
+                                    if target.add.is_some() { "adddoc" } else { "webdoc" },
+                                    title.clone(),
+                                    target.canonical.clone(),
+                                    route,
+                                ));
+                            }
                             tab.history.push(HistoryEntry {
                                 address: target.canonical.clone(),
                                 title,
@@ -2608,6 +2740,11 @@ impl AutoscapeHost {
                         entry.route = route;
                     }
                     tab.failure = None;
+                    if let Some((display, record_title, record_address, record_route)) =
+                        visit_record
+                    {
+                        self.record_visit(record_route, display, &record_title, &record_address);
+                    }
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
                         tab: tab_id,
@@ -2680,6 +2817,7 @@ impl AutoscapeHost {
             self.sync_webview_probe(narrow);
         }
         self.commit_active_pending();
+        self.flush_history(false);
         let outcome = self.sessions.step_selected();
         // 脚本收口（PLAN-1128）：要求关窗时在主线程执行一次真实 close_all，
         // 记录资源终态；重复 tick 不再执行。
@@ -2721,6 +2859,15 @@ impl AutoscapeHost {
         };
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         for outcome in outcomes {
+            self.handle_webview_outcome(outcome);
+        }
+        self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
+    }
+
+    /// 单个 WebView2 事件裁决（UI 线程 sync 与 CPU 测试注入同一边界；PLAN-014）。
+    #[cfg(windows)]
+    fn handle_webview_outcome(&mut self, outcome: crate::webview_probe::WebViewOutcome) {
+        {
             match outcome {
                 crate::webview_probe::WebViewOutcome::Started {
                     tab_id,
@@ -2743,6 +2890,7 @@ impl AutoscapeHost {
                     title,
                     can_go_back,
                     can_go_forward,
+                    nav_kind,
                 } => {
                     let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
                         self.nav_log.push(NavEvent {
@@ -2753,7 +2901,7 @@ impl AutoscapeHost {
                             address: url,
                             outcome: "late completion dropped (tab already closed)".to_string(),
                         });
-                        continue;
+                        return;
                     };
                     let pending_matches = self.tabs[index]
                         .pending
@@ -2767,6 +2915,7 @@ impl AutoscapeHost {
                             .is_some_and(|c| matches!(c.target.kind, ShellAppKind::WebView));
                     if pending_matches {
                         let pending = self.tabs[index].pending.take().unwrap();
+                        let visit = pending.visit;
                         let old_session = self.tabs[index]
                             .committed
                             .take()
@@ -2784,6 +2933,7 @@ impl AutoscapeHost {
                             session: None,
                             web: None,
                         });
+                        let mut visit_record: Option<(String, String)> = None;
                         let tab = &mut self.tabs[index];
                         if pending.mode == NavMode::New {
                             let current = tab.history.get(tab.cursor);
@@ -2795,6 +2945,9 @@ impl AutoscapeHost {
                                     route: HistoryRoute::WebView,
                                 });
                                 tab.cursor = tab.history.len() - 1;
+                                if visit {
+                                    visit_record = Some((title.clone(), url.clone()));
+                                }
                             }
                         } else if pending.mode == NavMode::Reopen {
                             if let Some(tc) = pending.target_cursor.filter(|&i| i < tab.history.len())
@@ -2818,6 +2971,14 @@ impl AutoscapeHost {
                         tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
+                        if let Some((record_title, record_address)) = visit_record {
+                            self.record_visit(
+                                HistoryRoute::WebView,
+                                "webview",
+                                &record_title,
+                                &record_address,
+                            );
+                        }
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
                             tab: tab_id,
@@ -2828,6 +2989,14 @@ impl AutoscapeHost {
                         });
                         self.mark_user_browsed_and_checkpoint();
                     } else if in_page_matches {
+                        // PLAN-014：页内发起的新文档导航（真实链接点击、重定向
+                        // 终点）计入全局历史；WebView2 段内遍历/刷新不生成记录。
+                        let recordable = !matches!(
+                            nav_kind,
+                            crate::webview_probe::NAV_KIND_BACK_OR_FORWARD
+                                | crate::webview_probe::NAV_KIND_RELOAD
+                        );
+                        let mut visit_record: Option<(String, String)> = None;
                         let tab = &mut self.tabs[index];
                         if let Some(committed) = tab.committed.as_mut() {
                             committed.target.canonical = url.clone();
@@ -2843,6 +3012,9 @@ impl AutoscapeHost {
                                 route: HistoryRoute::WebView,
                             });
                             tab.cursor = tab.history.len() - 1;
+                            if recordable {
+                                visit_record = Some((title.clone(), url.clone()));
+                            }
                         } else if let Some(entry) = tab.history.get_mut(tab.cursor) {
                             entry.title = title.clone();
                             entry.route = HistoryRoute::WebView;
@@ -2852,6 +3024,14 @@ impl AutoscapeHost {
                         tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
+                        if let Some((record_title, record_address)) = visit_record {
+                            self.record_visit(
+                                HistoryRoute::WebView,
+                                "webview",
+                                &record_title,
+                                &record_address,
+                            );
+                        }
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
                             tab: tab_id,
@@ -2929,7 +3109,7 @@ impl AutoscapeHost {
                             address: url,
                             outcome: "late failure dropped (tab already closed)".to_string(),
                         });
-                        continue;
+                        return;
                     };
                     let fresh = self.tabs[index]
                         .pending
@@ -2998,7 +3178,7 @@ impl AutoscapeHost {
                             address: url,
                             outcome: "late handoff dropped (tab already closed)".to_string(),
                         });
-                        continue;
+                        return;
                     };
                     let pending_matches = self.tabs[index]
                         .pending
@@ -3013,9 +3193,10 @@ impl AutoscapeHost {
                             address: url,
                             outcome: "stale handoff dropped".to_string(),
                         });
-                        continue;
+                        return;
                     }
                     let pending = self.tabs[index].pending.take().unwrap();
+                    let visit = pending.visit;
                     let old_session = self.tabs[index]
                         .committed
                         .take()
@@ -3045,12 +3226,16 @@ impl AutoscapeHost {
                         session: None,
                         web: Some(page),
                     });
+                    let mut visit_record: Option<(String, String)> = None;
                     let tab = &mut self.tabs[index];
                     tab.webview_segment_synced = false;
                     if pending.mode == NavMode::New {
                         let current = tab.history.get(tab.cursor);
                         if current.map(|e| e.address.as_str()) != Some(url.as_str()) {
                             tab.history.truncate(tab.cursor + 1);
+                            if visit {
+                                visit_record = Some((title.clone(), url.clone()));
+                            }
                             tab.history.push(HistoryEntry {
                                 address: url.clone(),
                                 title,
@@ -3077,6 +3262,14 @@ impl AutoscapeHost {
                     tab.webview_can_go_forward = false;
                     tab.webview_title = None;
                     tab.webview_url = None;
+                    if let Some((record_title, record_address)) = visit_record {
+                        self.record_visit(
+                            HistoryRoute::WebView,
+                            "webdoc",
+                            &record_title,
+                            &record_address,
+                        );
+                    }
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
                         tab: tab_id,
@@ -3148,6 +3341,9 @@ impl AutoscapeHost {
                         "toggle_panel" => {
                             self.toggle_favorites_panel();
                         }
+                        "open_history" => {
+                            self.open_history();
+                        }
                         _ => {}
                     }
                 }
@@ -3160,7 +3356,6 @@ impl AutoscapeHost {
                 }
             }
         }
-        self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
     }
 
     #[cfg(windows)]
@@ -3270,6 +3465,12 @@ impl AutoscapeHost {
                     ),
                 });
             }
+            other @ (crate::webview_probe::WebViewOutcome::Committed { .. }
+            | crate::webview_probe::WebViewOutcome::StateUpdated { .. }
+            | crate::webview_probe::WebViewOutcome::Failed { .. }
+            | crate::webview_probe::WebViewOutcome::AutoDownHandoff { .. }) => {
+                self.handle_webview_outcome(other);
+            }
             _ => {}
         }
     }
@@ -3294,6 +3495,7 @@ impl AutoscapeHost {
         if self.is_session_writer && self.has_user_browsed && self.recovery_candidate.is_none() {
             self.publish_session_checkpoint(true);
         }
+        self.flush_history(true);
         for tab in &mut self.tabs {
             if let Some(pending) = tab.pending.take() {
                 if let Some(cancel) = &pending.web {
@@ -3347,9 +3549,10 @@ impl AutoscapeHost {
                 ShellAppKind::WebView => HistoryRoute::WebView,
                 ShellAppKind::WebDoc if page.target.add.is_some() => HistoryRoute::AddDoc,
                 ShellAppKind::WebDoc => HistoryRoute::AutowebLegacy,
-                ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::Node { .. } => {
-                    HistoryRoute::App
-                }
+                ShellAppKind::Gallery
+                | ShellAppKind::Blank
+                | ShellAppKind::History
+                | ShellAppKind::Node { .. } => HistoryRoute::App,
             });
         Some(crate::session_store::SavedTab {
             address: page.target.canonical.clone(),
@@ -3393,6 +3596,255 @@ impl AutoscapeHost {
         self.has_user_browsed = true;
         self.recovery_candidate = None;
         self.publish_session_checkpoint(false);
+    }
+
+    // ----- PLAN-014 浏览历史 -----
+
+    pub fn history_records(&self) -> &[crate::history_store::HistoryRecord] {
+        &self.history.entries
+    }
+
+    pub fn history_load_state(&self) -> &str {
+        &self.history_load_state
+    }
+
+    pub fn history_writes_count(&self) -> u64 {
+        self.history_writes_count
+    }
+
+    pub fn history_last_save_error(&self) -> Option<&str> {
+        self.history_last_save_error.as_deref()
+    }
+
+    pub fn set_history_save_error_override(&mut self, msg: Option<String>) {
+        self.history_save_error_override = msg;
+    }
+
+    /// 历史页查询：`(visited_ms, id)` 倒序 + 标题/地址过滤 + 游标分页。
+    pub fn history_page(
+        &self,
+        filter: &str,
+        before: Option<(u64, u64)>,
+        limit: usize,
+    ) -> (Vec<crate::history_store::HistoryRecord>, bool) {
+        self.history.page(filter, before, limit)
+    }
+
+    /// 记录一次成功提交的顶层访问（调用点负责区分访问与非访问事件）。
+    /// 追加只落内存并置 dirty；落盘由 `flush_history` 节流合并。
+    pub fn record_visit(
+        &mut self,
+        route: HistoryRoute,
+        display: &str,
+        title: &str,
+        address: &str,
+    ) {
+        let visited_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let id = self.history.next_id;
+        self.history.next_id += 1;
+        self.history.push(crate::history_store::HistoryRecord {
+            id,
+            visited_ms,
+            title: title.to_string(),
+            address: address.to_string(),
+            route,
+            display: display.to_string(),
+        });
+        self.history_dirty = true;
+        if self.history_dirty_since.is_none() {
+            self.history_dirty_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 删除单条（稳定行 id）；与追加按同一内存提交顺序生效。
+    pub fn history_delete(&mut self, id: u64) -> bool {
+        let before = self.history.entries.len();
+        self.history.entries.retain(|e| e.id != id);
+        let removed = self.history.entries.len() != before;
+        if removed {
+            self.history_dirty = true;
+            if self.history_dirty_since.is_none() {
+                self.history_dirty_since = Some(std::time::Instant::now());
+            }
+        }
+        removed
+    }
+
+    /// 清空全部（当前配置的全局访问记录）；收藏/页签导航栈/会话快照不动。
+    pub fn history_clear(&mut self) {
+        if self.history.entries.is_empty() {
+            return;
+        }
+        self.history.entries.clear();
+        self.history_dirty = true;
+        if self.history_dirty_since.is_none() {
+            self.history_dirty_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 节流合并落盘：`force`（正常关停）立即写；否则 dirty 满 2s 才写，
+    /// 磁盘写入不阻塞网页交互。第二实例（非 SessionLock 持有者）不写。
+    /// 写失败保留 dirty 与盘上最后有效内容，具名错误可诊断。
+    fn flush_history(&mut self, force: bool) {        if !self.history_dirty || !self.is_session_writer {
+            return;
+        }
+        if !force {
+            let due = self
+                .history_dirty_since
+                .is_some_and(|since| since.elapsed() >= std::time::Duration::from_secs(2));
+            if !due {
+                return;
+            }
+        }
+        if let Some(err) = self.history_save_error_override.clone() {
+            let msg = format!("history save failed (disk keeps last valid write): {err}");
+            self.history_last_save_error = Some(msg.clone());
+            self.errors.push(msg);
+            return;
+        }
+        match self.history_store.save(&self.history) {
+            Ok(()) => {
+                self.history_dirty = false;
+                self.history_dirty_since = None;
+                self.history_writes_count += 1;
+                self.history_last_save_error = None;
+            }
+            Err(error) => {
+                let msg = format!("history save failed (disk keeps last valid write): {error}");
+                self.history_last_save_error = Some(msg.clone());
+                self.errors.push(msg);
+            }
+        }
+    }
+
+    // ----- PLAN-014 历史页（Auto 原生内部视图） -----
+
+    pub fn history_filter(&self) -> &str {
+        &self.history_filter
+    }
+
+    pub fn history_view_records(&self) -> &[crate::history_store::HistoryRecord] {
+        &self.history_view_records
+    }
+
+    pub fn history_view_has_more(&self) -> bool {
+        self.history_view_has_more
+    }
+
+    pub fn history_clear_confirm(&self) -> bool {
+        self.history_clear_confirm
+    }
+
+    pub fn tab_is_history(tab: &ShellTab) -> bool {
+        tab.committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::History))
+    }
+
+    /// 打开历史页：已有历史页签时聚焦该页签，否则新页签打开；
+    /// 重复打开保留查询状态（可继续查询）。
+    pub fn open_history(&mut self) {
+        if let Some(index) = self.tabs.iter().position(Self::tab_is_history) {
+            let _ = self.select_tab(index);
+        } else {
+            let mut tab = ShellTab::new_gallery(self.next_tab_id);
+            self.next_tab_id += 1;
+            tab.committed = Some(CommittedPage {
+                target: ResolvedTarget {
+                    identity: "auto.history".to_string(),
+                    display: "浏览历史".to_string(),
+                    canonical: SHELL_ADDRESS_HISTORY.to_string(),
+                    kind: ShellAppKind::History,
+                    web: None,
+                    add: None,
+                },
+                session: None,
+                web: None,
+            });
+            tab.history.push(HistoryEntry {
+                address: SHELL_ADDRESS_HISTORY.to_string(),
+                title: "浏览历史".to_string(),
+                route: HistoryRoute::App,
+            });
+            tab.cursor = 0;
+            self.tabs.push(tab);
+            self.activate_tab_index(self.tabs.len() - 1);
+            self.mark_user_browsed_and_checkpoint();
+        }
+        self.history_clear_confirm = false;
+        self.reload_history_view();
+    }
+
+    fn reload_history_view(&mut self) {
+        let (page, has_more) = self.history.page(
+            &self.history_filter,
+            None,
+            crate::history_store::HISTORY_PAGE_SIZE,
+        );
+        self.history_view_records = page;
+        self.history_view_has_more = has_more;
+    }
+
+    /// 标题/地址搜索（小写包含）；重置到最近一页。
+    pub fn history_search(&mut self, filter: String) {
+        self.history_filter = filter;
+        self.reload_history_view();
+    }
+
+    /// 继续查看较早记录（游标分页）。
+    pub fn history_load_more(&mut self) {
+        let Some(last) = self.history_view_records.last() else {
+            return;
+        };
+        let cursor = (last.visited_ms, last.id);
+        let (mut page, has_more) = self.history.page(
+            &self.history_filter,
+            Some(cursor),
+            crate::history_store::HISTORY_PAGE_SIZE,
+        );
+        self.history_view_records.append(&mut page);
+        self.history_view_has_more = has_more;
+    }
+
+    /// 打开记录：新页签按原路由重开（计为新访问）；历史页保持可继续查询。
+    pub fn history_open_record(&mut self, id: u64) -> Result<(), String> {
+        let Some(record) = self.history.entries.iter().find(|e| e.id == id).cloned() else {
+            return Err(format!("history open refused: no record {id}"));
+        };
+        self.new_tab();
+        let webview_override = match record.route {
+            HistoryRoute::WebView => Some(true),
+            HistoryRoute::AutowebLegacy => Some(false),
+            HistoryRoute::App | HistoryRoute::AddDoc => None,
+        };
+        self.navigate_with_mode_and_webview(&record.address, NavMode::New, None, webview_override)
+    }
+
+    /// 删除单条（稳定行 id）并刷新历史页。
+    pub fn history_delete_record(&mut self, id: u64) -> bool {
+        let removed = self.history_delete(id);
+        if removed {
+            self.reload_history_view();
+        }
+        removed
+    }
+
+    /// 清空全部须确认：第一次请求只置确认态。
+    pub fn history_clear_request(&mut self) {
+        self.history_clear_confirm = true;
+    }
+
+    pub fn history_clear_cancel(&mut self) {
+        self.history_clear_confirm = false;
+    }
+
+    pub fn history_clear_confirmed(&mut self) {
+        self.history_clear();
+        self.history_clear_confirm = false;
+        self.reload_history_view();
     }
 
     pub fn restore_session(&mut self) -> Result<(), String> {
@@ -3522,11 +3974,27 @@ impl AutoscapeHost {
                     ShellAppKind::WebDoc => serde_json::json!("webdoc"),
                     ShellAppKind::WebView => serde_json::json!("webview"),
                     ShellAppKind::Blank => serde_json::json!("blank"),
+                    ShellAppKind::History => serde_json::json!("history"),
                 },
             })).collect::<Vec<_>>(),
             "web_in_flight": self.web_in_flight(),
             "fixture_root": self.fixture_root.to_string_lossy(),
             "config_root": self.store.root().to_string_lossy(),
+            "history": {
+                "load_state": self.history_load_state,
+                "is_writer": self.is_session_writer,
+                "writes_count": self.history_writes_count,
+                "last_save_error": self.history_last_save_error,
+                "dirty": self.history_dirty,
+                "records": self.history.entries.iter().map(|e| serde_json::json!({
+                    "id": e.id,
+                    "visited_ms": e.visited_ms,
+                    "title": e.title,
+                    "address": e.address,
+                    "route": e.route,
+                    "display": e.display,
+                })).collect::<Vec<_>>(),
+            },
             "catalog": self.catalog.iter().map(|entry| serde_json::json!({
                 "identity": entry.identity,
                 "title": entry.title,

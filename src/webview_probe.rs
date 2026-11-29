@@ -22,7 +22,10 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment5,
     ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2_11, ICoreWebView2_2, COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2NavigationStartingEventArgs3,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
+    COREWEBVIEW2_NAVIGATION_KIND_RELOAD,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_BROKER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
@@ -156,6 +159,9 @@ pub enum WebViewOutcome {
         title: String,
         can_go_back: bool,
         can_go_forward: bool,
+        /// PLAN-014：本次顶层导航的 `COREWEBVIEW2_NAVIGATION_KIND`（正向区分
+        /// 新文档导航与遍历/刷新）。
+        nav_kind: i32,
     },
     StateUpdated {
         tab_id: usize,
@@ -240,7 +246,15 @@ struct TabNavState {
     blocked_schemes_count: usize,
     top_nav_urls: Vec<String>,
     handoff_pending_gen: Option<u64>,
+    /// PLAN-014：最近一次 `NavigationStarting` 的 `COREWEBVIEW2_NAVIGATION_KIND`。
+    last_nav_kind: i32,
 }
+
+/// `COREWEBVIEW2_NAVIGATION_KIND` 值（PLAN-014 记录门控用；直接取 SDK 常量——
+/// 注意实际取值为 RELOAD=0 / BACK_OR_FORWARD=1 / NEW_DOCUMENT=2）。
+pub const NAV_KIND_NEW_DOCUMENT: i32 = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT.0;
+pub const NAV_KIND_BACK_OR_FORWARD: i32 = COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD.0;
+pub const NAV_KIND_RELOAD: i32 = COREWEBVIEW2_NAVIGATION_KIND_RELOAD.0;
 
 impl TabNavState {
     fn new(generation: u64, url: String) -> Self {
@@ -258,6 +272,7 @@ impl TabNavState {
             blocked_schemes_count: 0,
             top_nav_urls: vec![url],
             handoff_pending_gen: None,
+            last_nav_kind: NAV_KIND_NEW_DOCUMENT,
         }
     }
 }
@@ -1399,8 +1414,19 @@ unsafe fn configure_security_and_handlers(
             } else {
                 with_probe(|state| {
                     let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                    // PLAN-014：读取导航类别（新文档 / 遍历 / 刷新 / 重定向），
+                    // 供宿主正向区分新访问与页签段内遍历。
+                    let nav_kind = args
+                        .cast::<ICoreWebView2NavigationStartingEventArgs3>()
+                        .ok()
+                        .and_then(|args3| {
+                            let mut kind = Default::default();
+                            args3.NavigationKind(&mut kind).ok().map(|()| kind.0)
+                        })
+                        .unwrap_or(NAV_KIND_NEW_DOCUMENT);
                     if let Some(tab) = state.tabs.get_mut(&tab_id) {
                         tab.in_flight_nav = true;
+                        tab.last_nav_kind = nav_kind;
                         if tab.top_nav_urls.last() != Some(&uri) {
                             tab.top_nav_urls.push(uri.clone());
                         }
@@ -1410,6 +1436,7 @@ unsafe fn configure_security_and_handlers(
                         "tab_id": tab_id,
                         "generation": generation,
                         "uri": uri,
+                        "nav_kind": nav_kind,
                     }));
                 });
             }
@@ -1833,6 +1860,7 @@ unsafe fn configure_security_and_handlers(
                         title: tab.title.clone(),
                         can_go_back,
                         can_go_forward,
+                        nav_kind: tab.last_nav_kind,
                     });
                 } else {
                     let failed_url = tab.pending_url.take().unwrap_or_else(|| url.clone());
@@ -2068,6 +2096,19 @@ unsafe fn configure_security_and_handlers(
                         .push_back(WebViewOutcome::FocusAddressBarRequested);
                 });
             }
+            // PLAN-014：WebView 聚焦时 Ctrl+H 打开历史页（复用快捷键转发接口）。
+            if ctrl_down && vk == ('H' as u32) {
+                args.SetHandled(true)?;
+                with_probe(|state| {
+                    state.report.focus_transitions.push(json!({
+                        "event": "ctrl_h_accelerator_intercepted",
+                        "tab_id": tab_id,
+                    }));
+                    state
+                        .outcomes
+                        .push_back(WebViewOutcome::MenuCommand("open_history".to_string()));
+                });
+            }
             Ok(())
         })),
         &mut token,
@@ -2197,6 +2238,8 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "前进", cmd: "forward" },
     MenuRowSpec::Item { label: "刷新", cmd: "refresh" },
     MenuRowSpec::Item { label: "停止", cmd: "stop" },
+    MenuRowSpec::Separator,
+    MenuRowSpec::Item { label: "浏览历史", cmd: "open_history" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
     MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },

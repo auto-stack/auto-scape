@@ -27,3 +27,11 @@ pub type SourceDocItem {
     index int
     button_label str
 }
+
+pub type HistoryItem {
+    id int
+    title str
+    address str
+    display str
+    visited str
+}

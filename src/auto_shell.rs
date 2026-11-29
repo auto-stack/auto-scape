@@ -137,6 +137,23 @@ struct RecoverySyncRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct HistorySyncRow {
+    id: i32,
+    title: String,
+    address: String,
+    display: String,
+    visited: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryStateSyncRow {
+    visible: bool,
+    filter: String,
+    has_more: bool,
+    clear_confirm: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SyncSnapshot {
     tabs: Vec<TabSyncRow>,
     bookmarks: Vec<BookmarkSyncRow>,
@@ -146,6 +163,8 @@ struct SyncSnapshot {
     chrome: ChromeSyncRow,
     viewport: ViewportSyncRow,
     recovery: RecoverySyncRow,
+    history: Vec<HistorySyncRow>,
+    history_state: HistoryStateSyncRow,
 }
 
 pub struct AutoShellRuntime {
@@ -355,7 +374,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             }
         }
         Some(ShellAppKind::WebDoc) => "add",
-        Some(ShellAppKind::Gallery | ShellAppKind::Node { .. }) => "app",
+        Some(ShellAppKind::Gallery | ShellAppKind::Node { .. } | ShellAppKind::History) => "app",
         Some(ShellAppKind::Blank) | None => "blank",
     }
     .to_string();
@@ -407,6 +426,28 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         },
     };
 
+    let show_history = AutoscapeHost::tab_is_history(tab);
+    let history_state = HistoryStateSyncRow {
+        visible: show_history,
+        filter: host.history_filter().to_string(),
+        has_more: host.history_view_has_more(),
+        clear_confirm: host.history_clear_confirm(),
+    };
+    let history = if show_history {
+        host.history_view_records()
+            .iter()
+            .map(|r| HistorySyncRow {
+                id: r.id as i32,
+                title: r.title.clone(),
+                address: r.address.clone(),
+                display: r.display.clone(),
+                visited: crate::history_store::format_visited_ms(r.visited_ms),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     SyncSnapshot {
         tabs,
         bookmarks,
@@ -416,6 +457,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         chrome,
         viewport,
         recovery,
+        history,
+        history_state,
     }
 }
 
@@ -629,6 +672,36 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.recovery.summary.clone()),
                 ],
             )?;
+        }
+
+        if prev.is_none_or(|p| p.history_state != snap.history_state) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncHistory",
+                &[
+                    AceStateValue::Bool(snap.history_state.visible),
+                    AceStateValue::Str(snap.history_state.filter.clone()),
+                    AceStateValue::Bool(snap.history_state.has_more),
+                    AceStateValue::Bool(snap.history_state.clear_confirm),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.history != snap.history) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearHistoryItems")?;
+            for h in &snap.history {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushHistoryItem",
+                    &[
+                        AceStateValue::Int(h.id),
+                        AceStateValue::Str(h.title.clone()),
+                        AceStateValue::Str(h.address.clone()),
+                        AceStateValue::Str(h.display.clone()),
+                        AceStateValue::Str(h.visited.clone()),
+                    ],
+                )?;
+            }
         }
 
         self.last_sync = Some(snap);
@@ -937,6 +1010,35 @@ impl AutoShellRuntime {
             }
             "restore_session" => host.restore_session(),
             "dismiss_session_recovery" => host.dismiss_session_recovery(),
+            "open_history" => {
+                host.open_history();
+                Ok(())
+            }
+            "history_search" => {
+                host.history_search(arg.to_string());
+                Ok(())
+            }
+            "history_open" => host.history_open_record(index as u64),
+            "history_delete" => {
+                host.history_delete_record(index as u64);
+                Ok(())
+            }
+            "history_load_more" => {
+                host.history_load_more();
+                Ok(())
+            }
+            "history_clear_all" => {
+                host.history_clear_request();
+                Ok(())
+            }
+            "history_clear_confirm" => {
+                host.history_clear_confirmed();
+                Ok(())
+            }
+            "history_clear_cancel" => {
+                host.history_clear_cancel();
+                Ok(())
+            }
             other => Err(format!("unknown auto-shell host command `{other}`")),
         }
     }
