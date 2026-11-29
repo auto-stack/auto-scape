@@ -1,6 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-11-27 · r18 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.5。
+> 2026-11-29 · r19 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.5。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -137,7 +137,11 @@ flowchart TD
 
 ### 4.5 Windows 日用浏览与并行依赖
 
-[013 · Windows 浏览会话恢复与故障隔离](../../plans/archived/013-browser-session-recovery.md) 已交付：正常与异常重启后的页签快照、Gallery 上的显式恢复/放弃、后台页签惰性装载，以及 WebView2 渲染进程或共享浏览器进程失效后的页签级隔离与重试。013 直接使用当前锁定依赖。下载、站点权限及 Windows 可安装预览版在本阶段后续排程。
+[013 · Windows 浏览会话恢复与故障隔离](../../plans/archived/013-browser-session-recovery.md) 已归档，交付正常与异常重启后的页签快照、Gallery 上的显式恢复/放弃、后台页签惰性装载，以及 WebView2 进程故障隔离与重试。
+
+[014 · Windows 浏览历史](../../plans/archived/014-browsing-history.md) 已归档，交付独立于会话快照的全局访问记录与原生历史页（`app://auto.history/`），覆盖三点菜单与 `Ctrl+H` 入口、查询、按原路由重开、删除与确认清空及跨重启持久化。站点权限及 Windows 可安装预览版继续按后续排程。
+
+下载由 AutoScape 消费 AutoGet 的 `downloads.fpack/1`。[AutoGet 003 的 FeaturePack](../../../../auto-get/docs/specs/download-center-and-featurepack.md) 已在验证宿主交付。[AutoGet 004](../../../../auto-get/docs/plans/004-desktop-hosting-provider.md) 负责生产托管与可获取发布件，[AutoOS 082](../../../../auto-os/docs/plans/082-auto-get-explorer-desktop-integration.md) 负责桌面装配及受管身份，均为草案。等稳定服务和按 App 授权的实际交付可消费后，再立 AutoScape 下载接入计划，验真实宿主中的任务归属和网页下载交接。此依赖不影响 014。
 
 AutoOS/AutoUI 的外部表面、裁剪与输入继续并行，真实同窗需消费 005 所列的公开接缝并验收。远程 `app://` 的源码分发、ACE 字节码装载和公网准入按 007 的接口分工推进，两条线均不阻塞 Windows 独立窗口。
 
@@ -190,3 +194,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-11-27 r17 记录 004–007 归档与实际能力边界，登记 [008](../../plans/archived/008-windows-standalone-browser-mvp.md) 草案及 AutoOS 同窗、远程应用的并行依赖。本轮只更新文档与计划。
 
 2026-11-27 r18 补记 008–012 的归档交付，登记 [013](../../plans/archived/013-browser-session-recovery.md) 草案与后续排程。2026-11-27 补记 013 归档交付。
+
+2026-11-29 r19 登记 [014](../../plans/014-browsing-history.md) 草案，核对 AutoGet 及 AutoOS 的生产依赖并更新后续下载排程。
