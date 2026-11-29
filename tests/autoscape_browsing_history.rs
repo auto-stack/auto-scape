@@ -1311,3 +1311,282 @@ fn p014_v05_delete_clear_scope_and_persistence() {
     }
     assert!(started.elapsed() < Duration::from_secs(10));
 }
+
+// ---------------------------------------------------------------------------
+// V-04 复审修复（F-01/F-02）：ADD/WebView 路由重开 + 真实浮层菜单点击
+// ---------------------------------------------------------------------------
+
+/// F-01：从历史页打开 ADD 与 WebView 记录，核地址、呈现类型与打开路由。
+#[test]
+fn p014_v04_history_reopen_add_and_webview_routes() {
+    let started = std::time::Instant::now();
+
+    // ADD 路由：真实 add:// 文档入历史后按原路由重开。
+    let (site, ca_pem) = tls_site::spawn(&["localhost"]);
+    site.set(
+        "/doc",
+        tls_site::Endpoint::ok("text/vnd.autodown; charset=utf-8", "# Reopen Doc\n"),
+    );
+    let tmp = scratch("v04-reopen-add");
+    let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().join("cfg"))
+        .with_autoweb_options(nav_options(ca_pem, 64 * 1024));
+    let add_url = format!("add://localhost:{}/doc", site.port);
+    host.navigate(&add_url).unwrap();
+    step_until(&mut host, 600, |h| {
+        h.active_tab().pending.is_none()
+            && h.active_tab().committed_address() == Some(add_url.as_str())
+    });
+    assert_eq!(host.history_records().len(), 1);
+    host.open_history();
+    let add_id = host.history_records()[0].id;
+    host.history_open_record(add_id).unwrap();
+    step_until(&mut host, 600, |h| {
+        h.active_tab().pending.is_none()
+            && h.active_tab().committed_address() == Some(add_url.as_str())
+    });
+    assert!(
+        !AutoscapeHost::tab_is_history(host.active_tab()),
+        "ADD record reopens in a new tab"
+    );
+    assert_eq!(host.history_records().len(), 2, "reopen counts as a visit");
+    let rec = &host.history_records()[1];
+    assert_eq!(rec.route, HistoryRoute::AddDoc);
+    assert_eq!(rec.display, "adddoc");
+    assert_eq!(rec.address, add_url);
+
+    // WebView 路由：注入提交入历史后按原路由重开（CPU 注入同一边界）。
+    let tmp2 = scratch("v04-reopen-web");
+    let mut host = AutoscapeHost::with_roots(fixture_root(), tmp2.path().join("cfg"))
+        .with_webview_probe(wv_options(&tmp2));
+    host.navigate("https://reopen.test/page").unwrap();
+    let tab_id = host.active_tab().id;
+    let g1 = host.active_tab().nav_generation;
+    host.apply_webview_outcome(WebViewOutcome::Committed {
+        tab_id,
+        generation: g1,
+        url: "https://reopen.test/page".to_string(),
+        title: "Reopen Page".to_string(),
+        can_go_back: false,
+        can_go_forward: false,
+        nav_kind: auto_scape::webview_probe::NAV_KIND_NEW_DOCUMENT,
+    });
+    assert_eq!(host.history_records().len(), 1);
+    host.open_history();
+    let web_id = host.history_records()[0].id;
+    host.history_open_record(web_id).unwrap();
+    let new_tab = host.active_tab();
+    assert!(
+        new_tab.pending.as_ref().is_some_and(|p| p.is_webview),
+        "WebView record reopens via the WebView route"
+    );
+    let new_tab_id = new_tab.id;
+    let g2 = new_tab.nav_generation;
+    host.apply_webview_outcome(WebViewOutcome::Committed {
+        tab_id: new_tab_id,
+        generation: g2,
+        url: "https://reopen.test/page".to_string(),
+        title: "Reopen Page".to_string(),
+        can_go_back: false,
+        can_go_forward: false,
+        nav_kind: auto_scape::webview_probe::NAV_KIND_NEW_DOCUMENT,
+    });
+    assert_eq!(
+        host.active_tab().committed_address(),
+        Some("https://reopen.test/page")
+    );
+    assert_eq!(host.history_records().len(), 2, "reopen counts as a visit");
+    let rec = &host.history_records()[1];
+    assert_eq!(rec.route, HistoryRoute::WebView);
+    assert_eq!(rec.display, "webview");
+    assert_eq!(rec.address, "https://reopen.test/page");
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+fn find_menu_popup_hwnd() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+
+    struct Search(Option<HWND>);
+    unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
+        let s = &mut *(lp.0 as *mut Search);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "AutoScapeMenu" {
+            s.0 = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut search = Search(None);
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut Search as isize));
+    }
+    search.0
+}
+
+fn click_menu_item(
+    menu_hwnd: windows::Win32::Foundation::HWND,
+    child_pid: u32,
+    screen_x: i32,
+    screen_y: i32,
+    local_x: i32,
+    local_y: i32,
+) {
+    use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEINPUT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindow, GetWindowThreadProcessId, SendMessageW, SetCursorPos, WindowFromPoint,
+        GW_HWNDNEXT, GW_OWNER, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    };
+    let hit = unsafe { WindowFromPoint(POINT { x: screen_x, y: screen_y }) };
+    let mut hit_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hit, Some(&mut hit_pid));
+    }
+    if hit_pid == child_pid {
+        assert_eq!(
+            hit, menu_hwnd,
+            "AutoScapeMenu must sit strictly above AutoScape and WebView2 at ({screen_x}, {screen_y})"
+        );
+        let _ = unsafe { SetCursorPos(screen_x, screen_y) };
+        std::thread::sleep(Duration::from_millis(30));
+        let make = |flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [make(MOUSEEVENTF_LEFTDOWN), make(MOUSEEVENTF_LEFTUP)];
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            let lp = LPARAM((((local_y & 0xffff) << 16) | (local_x & 0xffff)) as isize);
+            unsafe {
+                let _ = SendMessageW(menu_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+                let _ = SendMessageW(menu_hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+            }
+        }
+    } else {
+        if let Ok(owner) = unsafe { GetWindow(menu_hwnd, GW_OWNER) } {
+            let mut cur = unsafe { GetWindow(menu_hwnd, GW_HWNDNEXT) };
+            let mut found_owner_below = false;
+            while let Ok(w) = cur {
+                if w == owner {
+                    found_owner_below = true;
+                    break;
+                }
+                cur = unsafe { GetWindow(w, GW_HWNDNEXT) };
+            }
+            assert!(
+                found_owner_below,
+                "AutoScapeMenu must precede owner HWND in Z-order"
+            );
+        }
+        let lp = LPARAM((((local_y & 0xffff) << 16) | (local_x & 0xffff)) as isize);
+        unsafe {
+            let _ = SendMessageW(menu_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
+            let _ = SendMessageW(menu_hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+        }
+    }
+}
+
+/// F-02：真实网页上点 Win32 浮层菜单「浏览历史」→ 打开原生历史页；
+/// 历史页本身不生成记录。
+#[test]
+fn p014_v04_real_menu_click_opens_history() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::{
+        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let started = std::time::Instant::now();
+    let site = spawn_http();
+    let page1 = site.url("/page1");
+    let tmp = scratch("v04-menu");
+    let cfg = tmp.path().join("cfg");
+    let ev_path = tmp.path().join("evidence.json");
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));
+    let script = format!("1:open:{page1},3:wvwait:History Page 1,5:menu,40:selecttab:1");
+    let mut cmd = Command::new(&exe);
+    cmd.arg("--webview-probe")
+        .arg("--webview-profile")
+        .arg(cfg.join("wv-profile"))
+        .arg("--config-home")
+        .arg(&cfg)
+        .arg("--fixture-root")
+        .arg(fixture_root())
+        .arg("--evidence")
+        .arg(&ev_path)
+        .arg("--script")
+        .arg(&script)
+        .arg("--hold-ms")
+        .arg("8000")
+        .arg("--min-frames")
+        .arg("50")
+        .arg("--exit-on-script");
+    let mut child = cmd.current_dir(tmp.path()).spawn().expect("spawn auto-scape");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    let mut clicked = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(menu_hwnd) = find_menu_popup_hwnd() {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(menu_hwnd, &mut rc) }.is_ok() && rc.right > rc.left {
+                let scale = unsafe { GetDpiForWindow(menu_hwnd) } as f64 / 96.0;
+                // 「浏览历史」为第 7 行（索引 6）：4 + 30*6 + 9*2 + 15 = 217 DIP。
+                let y_dip = 217.0;
+                let x_dip = 48.0;
+                click_menu_item(
+                    menu_hwnd,
+                    child.id(),
+                    rc.left + (x_dip * scale).round() as i32,
+                    rc.top + (y_dip * scale).round() as i32,
+                    (x_dip * scale).round() as i32,
+                    (y_dip * scale).round() as i32,
+                );
+                clicked = true;
+                break;
+            }
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status = child.wait().expect("wait auto-scape");
+    assert!(clicked, "failed to find and click AutoScapeMenu popup");
+    assert!(status.success(), "exit {status}");
+
+    let raw = std::fs::read_to_string(&ev_path).expect("read evidence");
+    let j: serde_json::Value = serde_json::from_str(&raw).expect("parse evidence");
+    assert_eq!(j["script_completed"], true, "evidence: {j}");
+    let obs = &j["webview_probe"]["menu_overlay_observation"];
+    assert_eq!(obs["last_clicked_command"], "open_history", "obs: {obs}");
+    // 历史页已打开且为活动页签；历史页本身不生成记录。
+    let tabs = j["tabs"].as_array().expect("tabs");
+    assert!(
+        tabs.iter().any(|t| t["committed_address"] == "app://auto.history/"),
+        "history tab open: {tabs:?}"
+    );
+    let records = j["history"]["records"].as_array().expect("records");
+    assert_eq!(records.len(), 1, "history page itself not recorded: {records:?}");
+    assert_eq!(records[0]["address"], page1.as_str());
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
