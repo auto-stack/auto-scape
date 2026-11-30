@@ -211,8 +211,10 @@ impl Journal {
             return;
         };
         use std::io::Write;
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.write_all(b"\n");
+        // One write: the UI thread and the recovery thread both append here.
+        let mut bytes = line.into_bytes();
+        bytes.push(b'\n');
+        let _ = file.write_all(&bytes);
         let _ = file.flush();
     }
 
@@ -1060,8 +1062,14 @@ pub mod platform {
         let mut bytes = [0u8; 16];
         unsafe {
             if BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, 2) != 0 {
-                // Without system randomness the candidate cannot be tracked safely.
-                return String::new();
+                // Unreachable in practice; keep ids unpredictable rather than empty.
+                use std::hash::{BuildHasher, Hasher};
+                let keys = std::collections::hash_map::RandomState::new();
+                for (index, slot) in bytes.chunks_mut(8).enumerate() {
+                    let mut hasher = keys.build_hasher();
+                    hasher.write_u64(index as u64);
+                    slot.copy_from_slice(&hasher.finish().to_le_bytes());
+                }
             }
         }
         bytes.iter().map(|b| format!("{b:02x}")).collect()
