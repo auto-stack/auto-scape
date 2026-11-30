@@ -686,6 +686,10 @@ pub enum ShellAction {
         key: String,
         script: String,
     },
+    /// PLAN-015：真实鼠标点击页面元素；回答下载交接提示（仅 `--webview-probe`）。
+    WebViewClick(String),
+    DownloadAnswer(bool),
+    DownloadWait { step: String, size: Option<u64> },
     FocusAddressBar,
     FocusWebView,
     ToggleWindowMenu,
@@ -2275,6 +2279,21 @@ impl AutoscapeHost {
                     .as_ref()
                     .is_some_and(|f| substr == "*" || f.message.contains(substr.as_str()))
             }
+            ShellAction::DownloadWait { step, size } => {
+                #[cfg(windows)]
+                {
+                    crate::download_handoff::journal_wait(
+                        &crate::browser_shell::autoscape_config_root().unwrap_or_default(),
+                        step,
+                        *size,
+                    )
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (step, size);
+                    true
+                }
+            }
             ShellAction::WebViewWaitEval(key) => {
                 #[cfg(windows)]
                 {
@@ -2380,6 +2399,30 @@ impl AutoscapeHost {
                 let msg = "webview probe eval refused outside --webview-probe".to_string();
                 self.log("webview-eval", key, msg.clone());
                 Err(msg)
+            }
+            ShellAction::WebViewClick(selector) => {
+                #[cfg(windows)]
+                {
+                    if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                        let clicked = crate::download_handoff::platform::real_click(selector);
+                        self.log("webview-click", selector, clicked.to_string());
+                        return Ok(());
+                    }
+                }
+                Err("webview click refused outside --webview-probe".to_string())
+            }
+            ShellAction::DownloadWait { .. } => Ok(()),
+            ShellAction::DownloadAnswer(accept) => {
+                #[cfg(windows)]
+                {
+                    if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
+                        let answered = crate::download_handoff::platform::answer(*accept);
+                        self.log("download-answer", "prompt", answered.to_string());
+                        return Ok(());
+                    }
+                }
+                #[allow(unreachable_code)]
+                Err("download answer refused outside --webview-probe".to_string())
             }
             ShellAction::FocusAddressBar => {
                 #[cfg(windows)]

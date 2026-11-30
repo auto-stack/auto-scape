@@ -1365,6 +1365,14 @@ unsafe fn configure_security_and_handlers(
     settings.SetIsWebMessageEnabled(false)?;
     settings.SetAreDefaultScriptDialogsEnabled(false)?;
     settings.SetIsBuiltInErrorPageEnabled(false)?;
+    // PLAN-015: page downloads may be handed to AutoGet; inert without managed configuration.
+    if let Some((tab_host, webview_host)) = with_probe(|state| {
+        state.webview_host_hwnd.map(|webview_host| (state.host_hwnd.unwrap_or(webview_host), webview_host))
+    })
+    .flatten()
+    {
+        crate::download_handoff::platform::install(tab_id, tab_host, webview_host, webview);
+    }
     let mut host_allowed = BOOL(1);
     let mut msg_enabled = BOOL(1);
     let _ = settings.AreHostObjectsAllowed(&mut host_allowed);
@@ -3203,6 +3211,7 @@ pub fn sync_on_ui_thread(
     drive_pending_controllers();
     apply_layout_outside_borrow(layout);
     drive_pending_evals();
+    crate::download_handoff::platform::on_tick();
 
     with_probe(|state| {
         let mut out = Vec::with_capacity(state.outcomes.len());
@@ -3215,6 +3224,7 @@ pub fn sync_on_ui_thread(
 }
 
 pub fn close_all_on_ui_thread() {
+    crate::download_handoff::platform::on_webviews_closing();
     uninstall_frameless_titlebar();
     let taken = with_probe(|state| {
         state.closing_all = true;

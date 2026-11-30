@@ -904,6 +904,9 @@ impl AutoShellRuntime {
             | ShellAction::WebViewWaitErr(_)
             | ShellAction::WebViewWaitEval(_)
             | ShellAction::WebViewEval { .. }
+            | ShellAction::WebViewClick(_)
+            | ShellAction::DownloadAnswer(_)
+            | ShellAction::DownloadWait { .. }
             | ShellAction::FocusWebView
             | ShellAction::ResizeWindow { .. }
             | ShellAction::WebViewCrashRenderer

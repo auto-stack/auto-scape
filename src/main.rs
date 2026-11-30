@@ -490,6 +490,29 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                     script: rest[1..].join(":"),
                 }
             }
+            "wvclick" => {
+                let Some(selector) = rest.first() else {
+                    eprintln!("auto-scape: wvclick needs <css selector>: {part}");
+                    std::process::exit(2);
+                };
+                ShellAction::WebViewClick(rest.join(":"))
+            }
+            "dlanswer" => ShellAction::DownloadAnswer(match rest.first().copied() {
+                Some("yes") => true,
+                Some("no") => false,
+                _ => {
+                    eprintln!("auto-scape: dlanswer needs yes|no: {part}");
+                    std::process::exit(2);
+                }
+            }),
+            "dlwait" => {
+                let spec = rest.join(":");
+                let (step, size) = match spec.split_once(':') {
+                    Some((step, size)) => (step.to_owned(), size.parse::<u64>().ok()),
+                    None => (spec, None),
+                };
+                ShellAction::DownloadWait { step, size }
+            }
             "focusaddr" => ShellAction::FocusAddressBar,
             "focusweb" => ShellAction::FocusWebView,
             "menu" => ShellAction::ToggleWindowMenu,
