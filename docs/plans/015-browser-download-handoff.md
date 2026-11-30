@@ -9,8 +9,8 @@ plan_revision: 1
 current_step: 0
 total_steps: 4
 depends_on: ["auto-get/PLAN-007"]
-supersedes_spec_components: [docs/specs/auto-shell.md]
-new_spec_components: []
+supersedes_spec_components: []
+new_spec_components: [docs/specs/browser-download-handoff.md]
 touched_goals: []
 affects: [autoscape]
 ---
@@ -64,7 +64,7 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 
 | delta_id | 操作 | 目标 | 交付后规则 | 验收 |
 |---|---|---|---|---|
-| SD-01 | modify | `docs/specs/auto-shell.md` | 记录下载交接入口、受管配置、资格、决定顺序与交接记录。 | AC-01–AC-03 |
+| SD-01 | add | `docs/specs/browser-download-handoff.md` | 记录下载交接的生效条件、候选资格、决定顺序、交接记录与观察口。 | AC-01–AC-03 |
 
 ## 6. 测试设计
 
@@ -85,7 +85,7 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 | AC-01 | work | V-01、V-03 证明拒绝与不合格事件都保留浏览器原下载。 |
 | AC-02 | work | V-02、V-04 证明 AutoGet 只在浏览器传输停止后被确认，服务不可用时回退。 |
 | AC-03 | work | V-05 证明未受管进程不接触下载，重启恢复依赖服务答复。 |
-| AC-04 | review | 对照真实窗口结果、交接记录与 SD-01 复审。 |
+| AC-04 | review | 对照真实窗口结果、交接记录与 SD-01（`docs/specs/browser-download-handoff.md`）复审。 |
 | AC-05 | merge | 合入、规范核验、归档与清理。 |
 
 ## 8. 执行步骤
