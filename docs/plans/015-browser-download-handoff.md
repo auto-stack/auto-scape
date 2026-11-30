@@ -96,6 +96,7 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 - [x] T-02 回环验收
   - owner_stage: work。`tests/autoscape_download_handoff.rs` 跑 V-01–V-04，模块单测跑 V-05。
   - 证据（2026-12-01，dev 构建，锁屏桌面）：`cargo test --locked --offline --test autoscape_download_handoff -- --test-threads=1` 4/4（28.38s）；`cargo test --locked --offline --lib download_handoff` 6/6（0.04s）；受影响既有套件 `autoscape_webview_new_tab` 2/2（10.03s）、`autoscape_plan010_omnibox_and_tabs` 3/3（11.91s）。逐例：V-01 8.31s、V-02 5.40s、V-03 7.23s、V-04 7.19s；单测六例各 <0.1s。
+  - 追加（`57039ed`，规范 `docs/specs/browser-download-handoff.md` 随后一提交）：启动恢复对停在 `prepared` 的意图区分“已有 `browser_cancelled` 记录”（补发确认）与“没有”（放弃）。复跑单元 6/6（0.03s）、集成 4/4（22.38s；6.75 / 4.18 / 5.43 / 5.91s）。对真实 `downloads-service.exe` 的恢复验证（`D:/autostack/plan-artifacts/plan-007/t03/recover_joint.py`）：有停止记录时重启后记 `recovered_confirmed`、服务建唯一任务并完成、文件一致；无停止记录时记 `recovered_closed`、意图被放弃、无任务、无文件、零传输。
   - 限制（如实记录）：集成用例从页面脚本触发下载（单次无手势下载会立即产生事件，AutoGet PLAN-007 T-01 已实测），不依赖桌面输入；`wvclick` 真实点击钩子已实现并曾在未锁屏时单独验证触发下载，但 2026-12-01 01:05 起工作站处于锁屏，真实鼠标注入无法生效，含真实点击的联合验收（AutoGet PLAN-007 V-01、V-04、V-05）待桌面解锁后执行。
 - [x] T-03 规范与证据
   - owner_stage: work。SD-01 写入 `docs/specs/browser-download-handoff.md`（新规范组件）；逐例计时见 T-02。
@@ -106,7 +107,7 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 
 - 2026-12-01 · stage goal | plan_id: PLAN-015 | plan_revision: r1 | round: 1 | from: new | to: work | status: executing | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | commit: 6711d35 | next: work
 
-- `stage: work | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | branch: codex/plan-015-dev | base_commit: 6711d35 | code_commit: 1780a29 | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01, T-02, T-03 | evidence: 见 §8；日志在 D:/autostack/plan-artifacts/plan-007/t03/（scape-int.log、scape-unit.log、scape-regress.log） | blockers: 无（真实输入联合验收归 AutoGet PLAN-007 T-04） | next_responsible_role: review`
+- `stage: work | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | branch: codex/plan-015-dev | base_commit: 6711d35 | code_commit: 1780a29, 57039ed | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01, T-02, T-03 | evidence: 见 §8；日志在 D:/autostack/plan-artifacts/plan-007/t03/（scape-int.log、scape-unit.log、scape-regress.log） | blockers: 无（真实输入联合验收归 AutoGet PLAN-007 T-04） | next_responsible_role: review`
 
 ## 10. 待澄清事项
 
