@@ -10,3 +10,8 @@ category: "tool"
 desktop: "true"
 desktop_exe: "target/debug/auto-scape.exe"
 desktop_render: "queue"
+# Launch-time dependency on the shared downloads service (AutoGet PLAN-007).
+# The value is the apps.manifest entry id of that daemon: the desktop host
+# starts it, then delivers its address and this app's managed credential to
+# this process. The app's own entry in apps.manifest carries no `daemon`.
+daemon: "auto-get"

@@ -4,7 +4,7 @@ Status: v0.1 active; delivered by [PLAN-015](../plans/015-browser-download-hando
 
 ## 1. 生效条件
 
-- 进程环境同时含 `AUTO_GET_DAEMON`（`http://127.0.0.1:<端口>`）与 `AUTOGET_HANDOFF_CRED` 时启用；两者由桌面宿主按 `apps.manifest` 的 `daemon: "auto-get"` 与 `host.consumer_credentials["auto-scape"]` 投递。地址必须恰为 `http://127.0.0.1:<端口>`（不含用户信息、路径或其他主机，否则 URL 解析器可能把凭据发往别处）。缺少任一、地址不合格、或凭据为空时，AutoScape 不挂接任何下载事件，网页下载由 WebView2 默认流程处理。
+- 进程环境同时含 `AUTO_GET_DAEMON`（`http://127.0.0.1:<端口>`）与 `AUTOGET_HANDOFF_CRED` 时启用；两者由桌面宿主投递：本应用 `pac.at` 的 `daemon: "auto-get"` 声明对共享下载服务的启动依赖，`apps.manifest` 中该服务的 `host.consumer_credentials["auto-scape"]` 给出本应用的凭据。应用条目在 `apps.manifest` 里不声明 `daemon`——该字段在那里必须是对象，写成字符串会让整份清单解析失败。地址必须恰为 `http://127.0.0.1:<端口>`（不含用户信息、路径或其他主机，否则 URL 解析器可能把凭据发往别处）。缺少任一、地址不合格、或凭据为空时，AutoScape 不挂接任何下载事件，网页下载由 WebView2 默认流程处理。
 - 保存目录取 `AUTOSCAPE_HANDOFF_DIR`，缺省 `%USERPROFILE%\Downloads\AutoScape`。该目录必须落在 AutoGet 策略为 `auto-scape` 主体签发的 `dir_scopes` 内。
 - 网页与渲染进程拿不到上述配置。
 
