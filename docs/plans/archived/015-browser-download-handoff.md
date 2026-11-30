@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-015
-status: executing
+status: archived
+completion_kind: delivered
 feature_name: 网页下载交接到 AutoGet
 author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-01
 plan_revision: 1
-current_step: 3
+current_step: 4
 total_steps: 4
 depends_on: ["auto-get/PLAN-007"]
 supersedes_spec_components: []
@@ -100,7 +101,8 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
   - 限制（如实记录）：集成用例从页面脚本触发下载（单次无手势下载会立即产生事件，AutoGet PLAN-007 T-01 已实测），不依赖桌面输入；`wvclick` 真实点击钩子已实现并曾在未锁屏时单独验证触发下载，但 2026-12-01 01:05 起工作站处于锁屏，真实鼠标注入无法生效，含真实点击的联合验收（AutoGet PLAN-007 V-01、V-04、V-05）待桌面解锁后执行。
 - [x] T-03 规范与证据
   - owner_stage: work。SD-01 写入 `docs/specs/browser-download-handoff.md`（新规范组件）；逐例计时见 T-02。
-- [ ] T-04 复审、合入与归档
+- [x] T-04 复审、合入与归档
+  - 证据：独立复审两轮（§9）。合入 `main` 为快进（开发分支先变基到 `main`，提交 `c7fdb42`、`170be9d`、`486c7a4`、`16b7f49`、`6782159`）。
   - owner_stage: review / merge。
 
 ## 9. 复审记录
@@ -108,6 +110,14 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 - 2026-12-01 · stage goal | plan_id: PLAN-015 | plan_revision: r1 | round: 1 | from: new | to: work | status: executing | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | commit: 6711d35 | next: work
 
 - `stage: work | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | branch: codex/plan-015-dev | base_commit: 6711d35 | code_commit: 1780a29, 57039ed | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01, T-02, T-03 | evidence: 见 §8；日志在 D:/autostack/plan-artifacts/plan-007/t03/（scape-int.log、scape-unit.log、scape-regress.log） | blockers: 无（真实输入联合验收归 AutoGet PLAN-007 T-04） | next_responsible_role: review`
+
+- 2026-12-01 · stage review | review_scope: final | plan_id: PLAN-015 | plan_revision: r1 | outcome: needs_fix | worktree: D:/autostack/.wt/scape-015/auto-scape | reviewed_commit: 3de7715 | findings: 无阻塞；应修 7 条——回环地址校验可用用户信息绕过、`handoff_id` 可由时钟与 pid 推导、启动恢复在 UI 线程做 HTTP、关闭时可能按到线程 0 或已退出的提示、接受路径测试不能证明 confirm 晚于浏览器取消、`Resolving` 遇 `prepared` 未放弃/补确认、`RefusePrepare` 等分支无测试；备注采纳 2 条（只认 DOCUMENT 请求、锁中毒不再永久等待）。
+
+- 2026-12-01 · stage review | review_scope: final（复核） | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | reviewed_commit: d5e8094（变基后 16b7f49） | findings: 原应修 1–6、8、11、14 全部关闭；7 缩小为“未覆盖分支清单”；备注两条（随机数失败时的空 ID、日志分两次写入）随 `6782159` 处理 | acceptance_results: AC-01 pass、AC-02 pass、AC-03 pass、AC-04 pass | next: merge
+
+- `stage: merge | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | delivery_commit: 6782159 | spec: docs/specs/browser-download-handoff.md | archive: docs/plans/archived/015-browser-download-handoff.md | next: done`
+
+未覆盖分支（如实记录，留待 AutoGet PLAN-007 T-04/T-05 的联合验收或后续计划）：未受管进程的真实下载路径（仅单测覆盖配置判定）、`wvclick` 真实点击、决定超时、`cancel_unconfirmed`、`browser_completed`、关闭页签时的 `interrupted`、对真实进程的重启恢复。
 
 ## 10. 待澄清事项
 
