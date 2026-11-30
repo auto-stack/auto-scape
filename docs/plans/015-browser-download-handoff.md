@@ -6,7 +6,7 @@ author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-01
 plan_revision: 1
-current_step: 0
+current_step: 3
 total_steps: 4
 depends_on: ["auto-get/PLAN-007"]
 supersedes_spec_components: []
@@ -90,18 +90,23 @@ Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest`
 
 ## 8. 执行步骤
 
-- [ ] T-01 实现交接模块与 WebView2 挂接
+- [x] T-01 实现交接模块与 WebView2 挂接
   - owner_stage: work。新增 `src/download_handoff.rs`，在 `webview_probe.rs` 挂接并驱动；脚本动作 `wvclick`、`dlanswer`、`dlwait`。
-- [ ] T-02 回环验收
+  - 证据（2026-12-01）：提交 `1780a29`（分支 `codex/plan-015-dev`，基线 `6711d35`）。实施中由追踪发现并修正的问题：请求记录的元组字段顺序解构错误导致 GET 资格永远不命中；点击与等待放在 UI 线程回调里阻塞 WebView2 消息循环约 2 秒；`Handled=false` 时 WebView2 自身流程不采用宿主路径，文件落到用户默认下载目录（改为宿主始终接管事件）；下载目标路径混用斜杠时 WebView2 不写入（改为按平台分隔符拼写）；释放后立即丢弃事件参数，改为保留到浏览器报告终态并记 `finished`。
+- [x] T-02 回环验收
   - owner_stage: work。`tests/autoscape_download_handoff.rs` 跑 V-01–V-04，模块单测跑 V-05。
-- [ ] T-03 规范与证据
-  - owner_stage: work。SD-01 写入 `docs/specs/auto-shell.md`；记录逐例计时。
+  - 证据（2026-12-01，dev 构建，锁屏桌面）：`cargo test --locked --offline --test autoscape_download_handoff -- --test-threads=1` 4/4（28.38s）；`cargo test --locked --offline --lib download_handoff` 6/6（0.04s）；受影响既有套件 `autoscape_webview_new_tab` 2/2（10.03s）、`autoscape_plan010_omnibox_and_tabs` 3/3（11.91s）。逐例：V-01 8.31s、V-02 5.40s、V-03 7.23s、V-04 7.19s；单测六例各 <0.1s。
+  - 限制（如实记录）：集成用例从页面脚本触发下载（单次无手势下载会立即产生事件，AutoGet PLAN-007 T-01 已实测），不依赖桌面输入；`wvclick` 真实点击钩子已实现并曾在未锁屏时单独验证触发下载，但 2026-12-01 01:05 起工作站处于锁屏，真实鼠标注入无法生效，含真实点击的联合验收（AutoGet PLAN-007 V-01、V-04、V-05）待桌面解锁后执行。
+- [x] T-03 规范与证据
+  - owner_stage: work。SD-01 写入 `docs/specs/browser-download-handoff.md`（新规范组件）；逐例计时见 T-02。
 - [ ] T-04 复审、合入与归档
   - owner_stage: review / merge。
 
 ## 9. 复审记录
 
 - 2026-12-01 · stage goal | plan_id: PLAN-015 | plan_revision: r1 | round: 1 | from: new | to: work | status: executing | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | commit: 6711d35 | next: work
+
+- `stage: work | plan_id: PLAN-015 | plan_revision: r1 | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | branch: codex/plan-015-dev | base_commit: 6711d35 | code_commit: 1780a29 | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01, T-02, T-03 | evidence: 见 §8；日志在 D:/autostack/plan-artifacts/plan-007/t03/（scape-int.log、scape-unit.log、scape-regress.log） | blockers: 无（真实输入联合验收归 AutoGet PLAN-007 T-04） | next_responsible_role: review`
 
 ## 10. 待澄清事项
 
