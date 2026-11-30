@@ -33,8 +33,8 @@ Status: v0.1 active; delivered by [PLAN-015](../plans/015-browser-download-hando
 ## 4. 交接记录与恢复
 
 - 记录文件是配置根（`AUTOSCAPE_HOME` 或缺省配置根）下的 `download-handoff.jsonl`，逐行追加，每行含 `handoff_id`、`step`、`url`、`file_name`、可选 `task_id` 与 `reason`、`at_ms`。
-- 启用时，进程启动对停在 `prepared`、`browser_cancelled`、`confirm_unknown` 的记录各向 AutoGet 查询一次，并写入 `recovered_confirmed`（带任务 ID）或 `recovered_closed`。服务不可达的记录保持原状，等待下次启动。
-- 恢复只读取服务答复，不启动任何传输。
+- 启用时，进程启动对停在 `prepared`、`browser_cancelled`、`confirm_unknown` 的记录各向 AutoGet 查询一次，并写入结果。服务答复已确认为 `recovered_confirmed`（带任务 ID）；服务已关闭该意图为 `recovered_closed`（带原因）。服务仍停在 `prepared` 时：记录里有 `browser_cancelled`（浏览器传输已被观察到停止，只剩 AutoGet 能完成下载）则补发确认并记 `recovered_confirmed`；没有这条记录则放弃意图并记 `recovered_closed`，原因 `browser_transfer_unknown`。服务不可达的记录保持原状，等待下次启动。
+- 恢复只读取服务答复或补发确认，不启动浏览器传输。
 
 ## 5. 观察口
 
