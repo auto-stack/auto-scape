@@ -374,38 +374,59 @@ pub fn journal_wait(config_root: &Path, step: &str, size: Option<u64>) -> bool {
     })
 }
 
-/// Ask AutoGet about journal entries a previous process left unresolved. The
-/// browser side is gone by then, so only the service can say who owns the task.
+/// Settle journal entries a previous process left unresolved. The browser
+/// side is gone by then, so only the service can say who owns the task, and
+/// only a recorded `browser_cancelled` proves the browser is not still
+/// transferring: with that proof a still-prepared intent is confirmed, since
+/// AutoGet is then the only party able to finish the download.
 pub fn recover(config: &HandoffConfig, journal: &Journal) -> usize {
     let Ok(client) = Client::new(config) else {
         return 0;
     };
-    let mut recovered = 0;
+    let history = journal.read_all();
+    let mut settled = 0;
     for entry in journal.latest() {
         if !unresolved_steps().contains(&entry.step.as_str()) {
             continue;
         }
-        let step = match client.get(&entry.handoff_id) {
-            Ok(view) if view["state"] == "confirmed" => {
-                Some(("recovered_confirmed", view["task_id"].as_str().map(str::to_owned)))
-            }
-            Ok(_) => Some(("recovered_closed", None)),
-            Err(CallError::Refused(_)) => Some(("recovered_closed", None)),
+        let browser_stopped = history
+            .iter()
+            .any(|e| e.handoff_id == entry.handoff_id && e.step == "browser_cancelled");
+        let mut view = match client.get(&entry.handoff_id) {
+            Ok(view) => Some(view),
+            Err(CallError::Refused(code)) => Some(json!({"state": "closed", "reason": code})),
             Err(CallError::Unknown(_)) => None,
         };
-        let Some((step, task_id)) = step else { continue };
+        if view.as_ref().is_some_and(|view| view["state"] == "prepared") {
+            view = if !browser_stopped {
+                // No proof the browser stopped: nobody may start a second transfer.
+                let _ = client.abandon(&entry.handoff_id);
+                Some(json!({"state": "closed", "reason": "browser_transfer_unknown"}))
+            } else {
+                match client.confirm(&entry.handoff_id) {
+                    Ok(view) => Some(view),
+                    Err(CallError::Refused(code)) => Some(json!({"state": "closed", "reason": code})),
+                    Err(CallError::Unknown(_)) => {
+                        // The answer is lost again: leave the entry for the next start.
+                        None
+                    }
+                }
+            };
+        }
+        let Some(view) = view else { continue };
+        let confirmed = view["state"] == "confirmed";
         journal.append(&JournalEntry {
             handoff_id: entry.handoff_id.clone(),
-            step: step.to_owned(),
+            step: if confirmed { "recovered_confirmed" } else { "recovered_closed" }.to_owned(),
             url: entry.url.clone(),
             file_name: entry.file_name.clone(),
-            task_id,
-            reason: None,
+            task_id: if confirmed { view["task_id"].as_str().map(str::to_owned) } else { None },
+            reason: view["reason"].as_str().map(str::to_owned),
             at_ms: now_ms(),
         });
-        recovered += 1;
+        settled += 1;
     }
-    recovered
+    settled
 }
 
 #[cfg(test)]
@@ -540,6 +561,7 @@ mod tests {
             ("ask1", "prepared"),
             ("ask2", "browser_cancelled"),
             ("ask3", "prepared"),
+            ("ask4", "browser_cancelled"),
         ] {
             journal.append(&JournalEntry {
                 handoff_id: id.to_owned(),
@@ -551,25 +573,43 @@ mod tests {
                 at_ms: 1,
             });
         }
+        // One answer per request, in request order:
+        // ask1 get · ask2 get · ask2 confirm · ask3 get · ask3 abandon · ask4 get.
         let (url, server) = service_with(vec![
             ("ask1", "confirmed"),
-            ("ask2", "handoff_expired"),
-            ("ask3", "handoff_not_found"),
+            ("ask2", "prepared"),
+            ("ask2", "confirmed"),
+            ("ask3", "prepared"),
+            ("ask3", "prepared"),
+            ("ask4", "handoff_expired"),
         ]);
-        assert_eq!(recover(&config_for(url), &journal), 3);
+        assert_eq!(recover(&config_for(url), &journal), 4);
         server.join().unwrap();
-        let latest: Vec<(String, String, Option<String>)> = journal
+        let latest: Vec<(String, String, Option<String>, Option<String>)> = journal
             .latest()
             .into_iter()
-            .map(|e| (e.handoff_id, e.step, e.task_id))
+            .map(|e| (e.handoff_id, e.step, e.task_id, e.reason))
             .collect();
         assert_eq!(
             latest,
             vec![
-                ("done".to_owned(), "confirmed".to_owned(), None),
-                ("ask1".to_owned(), "recovered_confirmed".to_owned(), Some("tsk_x".to_owned())),
-                ("ask2".to_owned(), "recovered_closed".to_owned(), None),
-                ("ask3".to_owned(), "recovered_closed".to_owned(), None),
+                ("done".to_owned(), "confirmed".to_owned(), None, None),
+                ("ask1".to_owned(), "recovered_confirmed".to_owned(), Some("tsk_x".to_owned()), None),
+                // The browser was seen to stop: AutoGet is the only party left to finish.
+                ("ask2".to_owned(), "recovered_confirmed".to_owned(), Some("tsk_x".to_owned()), None),
+                // No proof the browser stopped: the intent is closed, nothing starts.
+                (
+                    "ask3".to_owned(),
+                    "recovered_closed".to_owned(),
+                    None,
+                    Some("browser_transfer_unknown".to_owned()),
+                ),
+                (
+                    "ask4".to_owned(),
+                    "recovered_closed".to_owned(),
+                    None,
+                    Some("handoff_expired".to_owned()),
+                ),
             ]
         );
     }
