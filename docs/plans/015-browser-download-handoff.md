@@ -1,0 +1,109 @@
+---
+plan_id: PLAN-015
+status: executing
+feature_name: 网页下载交接到 AutoGet
+author: [Codex]
+created_at: 2026-12-01
+updated_at: 2026-12-01
+plan_revision: 1
+current_step: 0
+total_steps: 4
+depends_on: ["auto-get/PLAN-007"]
+supersedes_spec_components: [docs/specs/auto-shell.md]
+new_spec_components: []
+touched_goals: []
+affects: [autoscape]
+---
+
+# [PLAN-015] 网页下载交接到 AutoGet
+
+## 0. 变更摘要
+
+普通网页的文件下载可以向 AutoGet 交接。页面产生下载事件后，AutoScape 询问用户：用 AutoGet 下载，或继续浏览器下载。用户接受时，AutoScape 先取消浏览器的下载并确认它已停止，再让 AutoGet 建立唯一任务；拒绝、超时或服务不可用时，浏览器原下载照常完成。每一步写入交接记录，重启后据此向 AutoGet 查询归属。
+
+## 1. 目标
+
+- 同一次浏览器下载只有一个候选。用户分别发起的同 URL 下载各自成为独立候选。
+- 只有能以普通 HTTP(S) GET 重取的资源可交接；表单 POST、`blob:`、`data:` 留在浏览器。
+- 用户决定前浏览器保持传输，AutoGet 不传输；接受后浏览器传输停止并被观察到停止，AutoGet 才接管。
+- 关闭页签或退出进程后，重启能从交接记录和 AutoGet 的答复得知任务归属。
+
+## 2. 架构方案
+
+新增 `src/download_handoff.rs`：文件名清洗、交接记录（`download-handoff.jsonl`）与 AutoGet 客户端是平台无关代码；WebView2 状态机在 Windows 块内。`webview_probe.rs` 为每个 WebView 挂接 `DownloadStarting` 与 `WebResourceRequested`，并在每次 UI 同步末尾驱动状态机。提示使用原生 Win32 消息框。进程未取得受管配置（`AUTO_GET_DAEMON`、`AUTOGET_HANDOFF_CRED`）时不挂接任何下载事件。
+
+## 3. 技术栈
+
+Windows 独立窗口、WebView2 Evergreen（`webview2-com 0.39.1`）、`reqwest` 阻塞客户端、沿用 `upstreams.json` 固定依赖。工作树 `D:/autostack/.wt/scape-015/auto-scape`、分支 `codex/plan-015-dev`，上游按 pin 作为组内兄弟检出。验证材料放 `D:/autostack/plan-artifacts/plan-015/`。服务合同见 [AutoGet PLAN-007](../../../auto-get/docs/plans/007-browser-download-handoff.md)（协议 `autoscape.handoff/1`）。
+
+## 4. 需求分析与背景调查
+
+2026-12-01 用户在 AutoGet PLAN-007 的交付目标中选择扩展授权，由同一目标在 AutoScape、AutoUI、AutoOS 各自按其仓流程立项并交付联合前置。AutoScape 基线 `6711d35`，下一个计划号 015。
+
+- AutoGet PLAN-007 T-01 在同一运行时 `158.0.4370.45` 上实测（证据在该计划 §8）：`DownloadStarting` 的延迟**不暂停**浏览器传输；`Pause()` 也不是传输停止；`Cancel` 使下载进入 `Interrupted/USER_CANCELED`，源站连接在 0.4 s 内断开；`Handled=false` 加 `Complete()` 让浏览器原下载继续；不调用 `Complete()` 就释放延迟对象会取消下载；关闭 WebView 或退出宿主进程都会终止浏览器传输；事件本身不带请求方法，方法来自 `WebResourceRequested`；无用户手势的脚本下载事件会延迟到达，验收必须用真实输入。
+- `webview_probe.rs::configure_security_and_handlers` 是每个 WebView 的事件挂接点；`sync_on_ui_thread` 每次 UI 同步都会执行；`browser_shell.rs::autoscape_config_root` 给出配置根。
+- 桌面宿主（AutoUI）已按 `apps.manifest` 的 `daemon` 与 `host.consumer_credentials` 向原生子进程投递 `<NAME>_DAEMON` 与按 App 的凭据；AutoScape 侧只需读取这两个环境变量。
+
+## 5. 详细设计
+
+### 5.1 候选与资格
+
+- 每个事件生成 128 位随机 `handoff_id`，不按 URL 合并。
+- 资格：事件 URI 为 `http`/`https`，且此前 5 s 内有一条同 URI、方法为 `GET` 的请求。不合格事件不接管，只写一行 `skipped`。
+- 文件名取 Content-Disposition 的 `filename`，否则取 URL 末段；替换路径分隔符、保留字符和控制字符，去掉首尾点与空格。保存目录取 `AUTOSCAPE_HANDOFF_DIR`，缺省为 `%USERPROFILE%\Downloads\AutoScape`。事件被接管时先把结果路径改到该目录，所以无论交接与否，文件都不落入浏览器的默认目录。
+
+### 5.2 决定与交接
+
+- 用户决定前：宿主持有延迟并显示提示，截止 30 s。
+- 接受：`prepare` 成功后才 `Cancel` 浏览器下载，等到 `Interrupted/USER_CANCELED`（≤2 s）才 `confirm`。浏览器已自行完成则 `abandon`，AutoGet 不建任务。`prepare` 被具名拒绝或服务不可达则释放浏览器下载。
+- 拒绝或超时：`Handled=false` 并 `Complete()`，浏览器原下载继续。
+- `confirm` 得不到明确答复：改用 `get` 查询，最长 60 s；仍未知则记为 `confirm_unknown`，期间不重启浏览器下载。
+- 交接记录逐行追加：`seen`、`accepting`、`prepared`、`browser_cancelled`、`browser_completed`、`cancel_unconfirmed`、`confirmed`、`released`、`closed`、`confirm_unknown`、`interrupted`、`recovered_*`。启动时对停在 `prepared`、`browser_cancelled`、`confirm_unknown` 的记录各查询一次 AutoGet 并写入结果。
+
+### 规范增量
+
+| delta_id | 操作 | 目标 | 交付后规则 | 验收 |
+|---|---|---|---|---|
+| SD-01 | modify | `docs/specs/auto-shell.md` | 记录下载交接入口、受管配置、资格、决定顺序与交接记录。 | AC-01–AC-03 |
+
+## 6. 测试设计
+
+真实 `auto-scape.exe --webview-probe` 打开回环页面，脚本用真实鼠标点击下载链接并回答提示；回环源站独立记录传输字节与连接断开；桩服务按 PLAN-007 合同应答。每例控制在 10 s 内。
+
+| 用例 | owner_stage / AC | 可观察结果 |
+|---|---|---|
+| V-01 | work / AC-01 | 拒绝后记录为 `seen → released`，桩服务零调用，源站完整送达，文件落在交接目录且字节一致。 |
+| V-02 | work / AC-02 | 接受后记录为 `seen → accepting → prepared → browser_cancelled → confirmed`，桩服务先收 `prepare` 后收 `confirm`，源站连接被切断且字节不足，交接目录无文件。 |
+| V-03 | work / AC-01 | 表单 POST 下载只记 `skipped`，桩服务零调用，浏览器完成下载。 |
+| V-04 | work / AC-02 | 服务返回 5xx 时接受也释放浏览器下载，记录原因为 `service_unavailable`。 |
+| V-05 | work / AC-03 | 单元用例：文件名清洗、资格判定、交接记录_latest、未受管配置使功能关闭、重启恢复向服务查询。 |
+
+## 7. 验收标准
+
+| ID | owner_stage | 验收 |
+|---|---|---|
+| AC-01 | work | V-01、V-03 证明拒绝与不合格事件都保留浏览器原下载。 |
+| AC-02 | work | V-02、V-04 证明 AutoGet 只在浏览器传输停止后被确认，服务不可用时回退。 |
+| AC-03 | work | V-05 证明未受管进程不接触下载，重启恢复依赖服务答复。 |
+| AC-04 | review | 对照真实窗口结果、交接记录与 SD-01 复审。 |
+| AC-05 | merge | 合入、规范核验、归档与清理。 |
+
+## 8. 执行步骤
+
+- [ ] T-01 实现交接模块与 WebView2 挂接
+  - owner_stage: work。新增 `src/download_handoff.rs`，在 `webview_probe.rs` 挂接并驱动；脚本动作 `wvclick`、`dlanswer`、`dlwait`。
+- [ ] T-02 回环验收
+  - owner_stage: work。`tests/autoscape_download_handoff.rs` 跑 V-01–V-04，模块单测跑 V-05。
+- [ ] T-03 规范与证据
+  - owner_stage: work。SD-01 写入 `docs/specs/auto-shell.md`；记录逐例计时。
+- [ ] T-04 复审、合入与归档
+  - owner_stage: review / merge。
+
+## 9. 复审记录
+
+- 2026-12-01 · stage goal | plan_id: PLAN-015 | plan_revision: r1 | round: 1 | from: new | to: work | status: executing | outcome: pass | worktree: D:/autostack/.wt/scape-015/auto-scape | commit: 6711d35 | next: work
+
+## 10. 待澄清事项
+
+- 确认提示目前是系统消息框；与应用外壳一致的原生界面留待后续计划。
+- 生产启用仍受 AutoGet PLAN-007 §5.3 的服务进程身份验证门槛约束。
