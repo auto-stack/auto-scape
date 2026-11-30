@@ -28,6 +28,15 @@ struct Call {
     op: String,
     handoff_id: String,
     at: Instant,
+    /// Wall-clock milliseconds, comparable with the journal and the origin log.
+    at_ms: u64,
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or_default()
 }
 
 struct Fixture {
@@ -131,7 +140,7 @@ fn spawn_service(mode: ServiceMode, calls: Arc<Mutex<Vec<Call>>>) -> (u16, Arc<A
                     let op = path.rsplit('/').next().unwrap_or("").to_owned();
                     let envelope: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     let id = envelope["handoff_id"].as_str().unwrap_or("").to_owned();
-                    calls.lock().unwrap().push(Call { op: op.clone(), handoff_id: id.clone(), at: Instant::now() });
+                    calls.lock().unwrap().push(Call { op: op.clone(), handoff_id: id.clone(), at: Instant::now(), at_ms: wall_ms() });
                     let (status, payload) = match (mode, op.as_str()) {
                         (ServiceMode::Down, _) => (503, json!({"error":"internal"})),
                         (ServiceMode::RefusePrepare, "prepare") => (409, json!({"error":"handoff_conflict"})),
@@ -212,6 +221,7 @@ fn spawn_origin(log: Arc<Mutex<Value>>, stop: Arc<AtomicBool>) -> u16 {
                                 let end = (sent + 100_000).min(body.len());
                                 if stream.write_all(&body[sent..end]).is_err() || stream.flush().is_err() {
                                     closed = true;
+                                    log.lock().unwrap()["closed_at_ms"] = json!(wall_ms());
                                     break;
                                 }
                                 sent = end;
@@ -245,7 +255,7 @@ fn fixture(mode: ServiceMode) -> Fixture {
     std::fs::create_dir_all(&out).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let (service_port, stop) = spawn_service(mode, Arc::clone(&calls));
-    let origin_log = Arc::new(Mutex::new(json!({"requests": 0, "methods": [], "bytes": 0, "closed": false, "complete": false})));
+    let origin_log = Arc::new(Mutex::new(json!({"requests": 0, "methods": [], "bytes": 0, "closed": false, "complete": false, "closed_at_ms": null})));
     let stop_origin = Arc::new(AtomicBool::new(false));
     let origin_port = spawn_origin(Arc::clone(&origin_log), Arc::clone(&stop_origin));
     Fixture {
@@ -371,12 +381,23 @@ fn p015_v02_accept_cancels_the_browser_then_confirms() {
     let ops: Vec<&str> = calls.iter().map(|c| c.op.as_str()).collect();
     assert_eq!(ops, ["prepare", "confirm"]);
     assert!(calls[1].at > calls[0].at, "confirm follows prepare");
+    // Confirm is sent only after the host saw the browser download end. The
+    // origin notices the closed connection a little later (<= 0.4 s measured),
+    // so it is checked against the cancel, not against the confirm.
+    let cancelled_at_ms = f.journal().iter().find(|e| e["step"] == "browser_cancelled").unwrap()["at_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(calls[1].at_ms >= cancelled_at_ms, "confirm {} before browser cancel {}", calls[1].at_ms, cancelled_at_ms);
     let origin = f.origin.lock().unwrap().clone();
     assert_eq!(origin["closed"], true, "the browser transfer is cut");
     assert!(
         origin["bytes"].as_u64().unwrap() < BODY_LEN as u64,
-        "no second party transfers: {:?}",
+        "the browser did not finish: {:?}",
         origin["bytes"]
+    );
+    assert!(
+        origin["closed_at_ms"].as_u64().unwrap() >= cancelled_at_ms,
+        "the origin cannot see the close before the host cancelled"
     );
     assert!(!f.out.join("file.bin").exists(), "no browser file after a handover");
     eprintln!("p015_v02 elapsed: {:.2}s", t0.elapsed().as_secs_f64());
@@ -416,4 +437,23 @@ fn p015_v04_unavailable_service_releases_the_browser_download() {
     assert_eq!(f.calls.lock().unwrap().len(), 1, "one prepare attempt");
     std::fs::remove_file(f.out.join("file.bin")).ok();
     eprintln!("p015_v04 elapsed: {:.2}s", t0.elapsed().as_secs_f64());
+}
+
+#[test]
+fn p015_v05_refused_prepare_releases_the_browser_download() {
+    let t0 = Instant::now();
+    let f = fixture(ServiceMode::RefusePrepare);
+    let script = format!(
+        "1:open:{},2:wvwait:Handoff Page,3:wveval:click:document.querySelector('#dl').click(),4:dlanswer:yes,5:dlwait:released,6:dlwait:finished:{BODY_LEN}",
+        page_url(f.port)
+    );
+    f.run(&script, true);
+    let steps = f.steps();
+    assert_eq!(steps, ["seen", "accepting", "released", "finished"], "{steps:?}");
+    let released = f.journal().into_iter().find(|e| e["step"] == "released").unwrap();
+    assert_eq!(released["reason"], "refused:handoff_conflict");
+    assert_eq!(f.calls.lock().unwrap().len(), 1, "no confirm after a refused prepare");
+    let file = f.out.join("file.bin");
+    assert_eq!(std::fs::read(&file).unwrap().len(), BODY_LEN);
+    eprintln!("p015_v05 elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 }

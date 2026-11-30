@@ -44,7 +44,7 @@ impl HandoffConfig {
         let daemon_url = std::env::var("AUTO_GET_DAEMON")
             .ok()
             .map(|v| v.trim().to_owned())
-            .filter(|v| v.starts_with("http://127.0.0.1:") && v.len() > 16)?;
+            .filter(|v| is_loopback_daemon_url(v))?;
         let cred = std::env::var("AUTOGET_HANDOFF_CRED")
             .ok()
             .filter(|c| !c.trim().is_empty())?;
@@ -58,6 +58,16 @@ impl HandoffConfig {
     pub fn target_for(&self, file_name: &str) -> PathBuf {
         self.dir.join(file_name)
     }
+}
+
+/// Exactly `http://127.0.0.1:<port>`: no userinfo, host or path that a URL
+/// parser could read differently, so the credential never leaves the machine.
+fn is_loopback_daemon_url(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("http://127.0.0.1:") else { return false };
+    !rest.is_empty()
+        && rest.len() <= 5
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && rest.parse::<u16>().is_ok_and(|port| port != 0)
 }
 
 fn default_dir() -> PathBuf {
@@ -86,6 +96,17 @@ pub fn sanitize_file_name(disposition: Option<&str>, url: &str) -> String {
         .collect();
     let trimmed = cleaned.trim_matches(|c| c == '.' || c == ' ');
     let mut name: String = trimmed.chars().take(MAX_FILE_NAME_CHARS).collect();
+    // A reserved device name cannot be a file: keep the extension, prefix the stem.
+    let (stem, dot, extension) = match name.rfind('.') {
+        Some(at) if at > 0 => (name[..at].to_owned(), ".", name[at + 1..].to_owned()),
+        _ => (name.clone(), "", String::new()),
+    };
+    if matches!(
+        stem.trim_end().to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9" | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    ) {
+        name = format!("_{stem}{dot}{extension}");
+    }
     while name.ends_with('.') || name.ends_with(' ') {
         name.pop();
     }
@@ -103,7 +124,7 @@ fn disposition_file_name(disposition: &str) -> Option<String> {
     let start = lower.find(marker)? + marker.len();
     if marker == "filename*=" {
         // RFC 5987 `filename*=UTF-8''name`: take what follows the charset'delang'.
-        let rest = &disposition[start + 1..];
+        let rest = &disposition[start..];
         let mut parts = rest.splitn(3, '\'');
         let _charset = parts.next()?;
         let _language = parts.next()?;
@@ -454,6 +475,28 @@ mod tests {
     }
 
     #[test]
+    fn p015_v05_daemon_address_must_be_exactly_loopback() {
+        assert!(is_loopback_daemon_url("http://127.0.0.1:17854"));
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:"));
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:0"));
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:65536"));
+        // A URL parser would read the part after "@" as the host.
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:@evil.example:8080"));
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:8080@evil.example"));
+        assert!(!is_loopback_daemon_url("http://127.0.0.1:8080/"));
+        assert!(!is_loopback_daemon_url("http://localhost:17854"));
+        assert!(!is_loopback_daemon_url("https://127.0.0.1:17854"));
+    }
+
+    #[test]
+    fn p015_v05_reserved_device_names_are_prefixed() {
+        assert_eq!(sanitize_file_name(None, "http://h/CON"), "_CON");
+        assert_eq!(sanitize_file_name(None, "http://h/nul.txt"), "_nul.txt");
+        assert_eq!(sanitize_file_name(None, "http://h/COM1.zip"), "_COM1.zip");
+        assert_eq!(sanitize_file_name(None, "http://h/console.txt"), "console.txt");
+    }
+
+    #[test]
     fn p015_v05_only_plain_http_gets_are_eligible() {
         assert!(is_eligible("https://example.invalid/a.bin", Some("GET")));
         assert!(!is_eligible("https://example.invalid/a.bin", Some("POST")));
@@ -655,9 +698,9 @@ pub mod platform {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowRect,
         EnumChildWindows, EnumThreadWindows, GetAncestor, GetClassNameW, GetDlgCtrlID, MessageBoxW,
-        SendMessageW, SetCursorPos, SetForegroundWindow, SetWindowPos, WindowFromPoint, GA_ROOT,
+        SendMessageTimeoutW, SetCursorPos, SetForegroundWindow, SetWindowPos, WindowFromPoint, GA_ROOT,
         IDNO, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, HWND_TOPMOST,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
     };
 
     const BM_CLICK: u32 = 0x00F5;
@@ -694,6 +737,8 @@ pub mod platform {
         deferral: ICoreWebView2Deferral,
         phase: Phase,
         phase_since: Instant,
+        /// Set when a confirm answer is first lost: resolving ends at this instant.
+        resolve_deadline: Option<Instant>,
         prompt_thread: PromptThread,
         decision: Arc<AtomicI32>,
         prompt: Option<std::thread::JoinHandle<()>>,
@@ -844,8 +889,18 @@ pub mod platform {
     unsafe extern "system" fn press_if_id(child: HWND, lparam: LPARAM) -> BOOL {
         let target = &mut *(lparam.0 as *mut (i32, bool));
         if GetDlgCtrlID(child) == target.0 {
-            let _ = SendMessageW(child, BM_CLICK, Some(WPARAM(0)), Some(LPARAM(0)));
-            target.1 = true;
+            // Bounded, and without pumping sent messages on the UI thread meanwhile.
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(
+                child,
+                BM_CLICK,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                1000,
+                Some(&mut result),
+            );
+            target.1 = sent.0 != 0;
             return BOOL(0);
         }
         BOOL(1)
@@ -853,6 +908,10 @@ pub mod platform {
 
     /// Press a button of the prompt shown by `thread`; `false` if it is already gone.
     fn press(thread: i32, id: i32) -> bool {
+        // Thread 0 would enumerate the calling thread; a stale id another dialog.
+        if thread == 0 {
+            return false;
+        }
         let mut dialog: Option<HWND> = None;
         unsafe {
             let _ = EnumThreadWindows(thread as u32, Some(find_dialog), LPARAM(&mut dialog as *mut _ as isize));
@@ -942,15 +1001,7 @@ pub mod platform {
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             let hit = WindowFromPoint(point);
                             if hit != host && GetAncestor(hit, GA_ROOT) != root {
-                                let mut class = [0u16; 64];
-                                let len = GetClassNameW(hit, &mut class) as usize;
-                                let mut rect = Default::default();
-                                let _ = GetWindowRect(root, &mut rect);
-                                debug(format!(
-                                    "click attempt {attempt}: point=({}, {}) root={:?} rect={:?} hit={:?} class={}",
-                                    point.x, point.y, root.0, (rect.left, rect.top, rect.right, rect.bottom), hit.0,
-                                    String::from_utf16_lossy(&class[..len])
-                                ));
+                                // Another window is under the cursor: try again shortly.
                                 std::thread::sleep(std::time::Duration::from_millis(200));
                                 continue;
                             }
@@ -963,7 +1014,6 @@ pub mod platform {
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             let up = input(MOUSEEVENTF_LEFTUP);
                             let _ = SendInput(&[up], std::mem::size_of::<INPUT>() as i32);
-                            debug(format!("click attempt {attempt} at ({}, {})", point.x, point.y));
                         }
                         std::thread::sleep(std::time::Duration::from_millis(900));
                     }
@@ -986,7 +1036,8 @@ pub mod platform {
             }
             let thread = std::mem::take(&mut state.candidates);
             for candidate in thread {
-                if candidate.decision.load(Ordering::SeqCst) == 0 {
+                // Only a prompt that is still showing is pressed; `press` refuses thread 0.
+                if candidate.decision.load(Ordering::SeqCst) == 0 && candidate.prompt.is_some() {
                     let _ = press(candidate.prompt_thread.load(Ordering::SeqCst), IDNO.0);
                 }
             }
@@ -1003,15 +1054,22 @@ pub mod platform {
             .map(|(_, method, _)| method.clone())
     }
 
-    fn mint_id(counter: &mut u64) -> String {
-        use sha2::{Digest, Sha256};
-        *counter += 1;
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
-        let mut hasher = Sha256::new();
-        hasher.update(nanos.to_le_bytes());
-        hasher.update(counter.to_le_bytes());
-        hasher.update(std::process::id().to_le_bytes());
-        format!("{:x}", hasher.finalize())[..32].to_owned()
+    /// 128 bits from the operating system generator: not derivable from the
+    /// clock or the process id.
+    fn mint_id() -> String {
+        let mut bytes = [0u8; 16];
+        unsafe {
+            if BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, 2) != 0 {
+                // Without system randomness the candidate cannot be tracked safely.
+                return String::new();
+            }
+        }
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, length: u32, flags: u32) -> i32;
     }
 
     unsafe fn on_download_starting(state: &mut State, tab_id: usize, args: &ICoreWebView2DownloadStartingEventArgs) {
@@ -1019,7 +1077,6 @@ pub mod platform {
         let uri = read_string(|p| op.Uri(p));
         let now = Instant::now();
         let method = method_of_request(state, &uri, now);
-        debug(format!("download {uri} method={method:?}"));
         if !is_eligible(&uri, method.as_deref()) {
             // Not handed over: the browser downloads it into the handoff directory.
             let disposition = read_string(|p| op.ContentDisposition(p));
@@ -1041,7 +1098,7 @@ pub mod platform {
                 return;
             }
             let mut candidate = Candidate {
-                id: mint_id(&mut state.counter),
+                id: mint_id(),
                 url: uri,
                 file_name,
                 known_size: None,
@@ -1050,7 +1107,8 @@ pub mod platform {
                 deferral,
                 phase: Phase::Released,
                 phase_since: Instant::now(),
-                prompt_thread: Arc::new(AtomicI32::new(0)),
+                resolve_deadline: None,
+            prompt_thread: Arc::new(AtomicI32::new(0)),
                 decision: Arc::new(AtomicI32::new(1)),
                 prompt: None,
                 worker: None,
@@ -1093,7 +1151,7 @@ pub mod platform {
             return;
         }
         let mut candidate = Candidate {
-            id: mint_id(&mut state.counter),
+            id: mint_id(),
             url: uri,
             file_name,
             known_size,
@@ -1102,6 +1160,7 @@ pub mod platform {
             deferral,
             phase: Phase::Prompting,
             phase_since: Instant::now(),
+            resolve_deadline: None,
             prompt_thread: Arc::new(AtomicI32::new(0)),
             decision: Arc::new(AtomicI32::new(0)),
             prompt: None,
@@ -1248,7 +1307,7 @@ pub mod platform {
                         finished = true;
                     }
                     Err(CallError::Refused(code)) => {
-                        record(state, &candidate, "closed", Some(code), None);
+                        record(state, &candidate, "closed", Some(code.clone()), None);
                         unsafe {
                             let _ = candidate.deferral.Complete();
                         }
@@ -1257,6 +1316,7 @@ pub mod platform {
                     Err(CallError::Unknown(_)) => {
                         // The service may have created the task: ask before doing anything else.
                         let id = candidate.id.clone();
+                        candidate.resolve_deadline.get_or_insert_with(|| now + std::time::Duration::from_millis(RESOLVE_LIMIT_MS as u64));
                         candidate.worker = Some(spawn_worker(client, move |client| client.get(&id)));
                         candidate.phase = Phase::Resolving;
                         candidate.phase_since = now;
@@ -1264,9 +1324,16 @@ pub mod platform {
                 }
             }
             Phase::Resolving => {
+                if candidate.resolve_deadline.is_some_and(|deadline| now >= deadline) {
+                    record(state, &candidate, "confirm_unknown", Some("service_unreachable".to_owned()), None);
+                    unsafe {
+                        let _ = candidate.deferral.Complete();
+                    }
+                    return true;
+                }
                 let Some(result) = take_result(candidate) else { return false };
                 let id = candidate.id.clone();
-                match result {
+                match &result {
                     Ok(view) if view["state"] == "confirmed" => {
                         record(state, &candidate, "confirmed", Some("after_lost_answer".to_owned()), view["task_id"].as_str().map(str::to_owned));
                         unsafe {
@@ -1274,7 +1341,15 @@ pub mod platform {
                         }
                         finished = true;
                     }
+                    // The browser was seen to stop before this phase: a still-prepared intent
+                    // means the earlier confirm never landed, so it is sent once more.
+                    Ok(_) if view_is_prepared(&result) => {
+                        candidate.worker = Some(spawn_worker(client, move |client| client.confirm(&id)));
+                        candidate.phase = Phase::Confirming;
+                    }
                     Ok(_) => {
+                        let abandon_id = candidate.id.clone();
+                        let _ = spawn_worker(Arc::clone(&state.client), move |client| client.abandon(&abandon_id));
                         record(state, &candidate, "closed", Some("not_confirmed_by_service".to_owned()), None);
                         unsafe {
                             let _ = candidate.deferral.Complete();
@@ -1282,20 +1357,15 @@ pub mod platform {
                         finished = true;
                     }
                     Err(CallError::Refused(code)) => {
-                        record(state, &candidate, "closed", Some(code), None);
+                        record(state, &candidate, "closed", Some(code.clone()), None);
                         unsafe {
                             let _ = candidate.deferral.Complete();
                         }
                         finished = true;
                     }
                     Err(CallError::Unknown(_)) => {
-                        if now.duration_since(candidate.phase_since).as_millis() as u64 >= RESOLVE_LIMIT_MS {
-                            record(state, &candidate, "confirm_unknown", Some("service_unreachable".to_owned()), None);
-                            finished = true;
-                        } else {
-                            candidate.worker = Some(spawn_worker(client, move |client| client.get(&id)));
-                            candidate.next_poll_from(now);
-                        }
+                        candidate.worker = Some(spawn_worker(client, move |client| client.get(&id)));
+                        candidate.next_poll_from(now);
                     }
                 }
             }
@@ -1310,9 +1380,14 @@ pub mod platform {
         }
     }
 
+    fn view_is_prepared(result: &Result<Value, CallError>) -> bool {
+        matches!(result, Ok(view) if view["state"] == "prepared")
+    }
+
     fn take_result(candidate: &mut Candidate) -> Option<Result<Value, CallError>> {
         let worker = candidate.worker.as_ref()?;
-        let mut guard = worker.lock().ok()?;
+        // A poisoned worker never answers: report an unknown outcome instead of waiting forever.
+        let mut guard = worker.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.take()
     }
 
@@ -1334,14 +1409,17 @@ pub mod platform {
         STATE.with(|cell| {
             let mut guard = cell.borrow_mut();
             if guard.is_none() {
-                debug(format!("init config={:?}", HandoffConfig::from_env().is_some()));
                 let Some(config) = HandoffConfig::from_env() else { return };
                 let Ok(client) = Client::new(&config) else { return };
                 let journal = Journal::open(
                     &crate::browser_shell::autoscape_config_root()
                         .unwrap_or_else(|| std::env::temp_dir()),
                 );
-                recover(&config, &journal);
+                // Recovery speaks to the service: never on the UI thread.
+                let (recover_config, recover_journal) = (config.clone(), journal.clone());
+                std::thread::spawn(move || {
+                    recover(&recover_config, &recover_journal);
+                });
                 *guard = Some(State {
                     config,
                     client: Arc::new(client),
@@ -1373,8 +1451,12 @@ pub mod platform {
                 let request = args.Request()?;
                 let method = read_string(|p| request.Method(p));
                 let uri = read_string(|p| request.Uri(p));
-                debug(format!("request {method} {uri}"));
-                let _ = with(|state| state.requests.push_back((Instant::now(), method, uri)));
+                let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT(0);
+                args.ResourceContext(&mut context)?;
+                // Only the document request itself qualifies a download.
+                if context == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT {
+                    let _ = with(|state| state.requests.push_back((Instant::now(), method, uri)));
+                }
             }
             Ok(())
         }));
@@ -1390,7 +1472,6 @@ pub mod platform {
         }));
         let webview4 = webview.cast::<ICoreWebView2_4>()?;
         webview4.add_DownloadStarting(&starting, &mut token)?;
-        debug("attached");
         Ok(())
     }
 
