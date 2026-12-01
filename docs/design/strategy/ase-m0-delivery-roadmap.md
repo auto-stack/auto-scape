@@ -139,7 +139,7 @@ flowchart TD
 
 [013 · Windows 浏览会话恢复与故障隔离](../../plans/archived/013-browser-session-recovery.md) 已归档，交付正常与异常重启后的页签快照、Gallery 上的显式恢复/放弃、后台页签惰性装载，以及 WebView2 进程故障隔离与重试。
 
-[014 · Windows 浏览历史](../../plans/archived/014-browsing-history.md) 已归档，交付独立于会话快照的全局访问记录与原生历史页（`app://auto.history/`），覆盖三点菜单与 `Ctrl+H` 入口、查询、按原路由重开、删除与确认清空及跨重启持久化。站点权限及 Windows 可安装预览版继续按后续排程。
+[014 · Windows 浏览历史](../../plans/archived/014-browsing-history.md) 已归档，交付独立于会话快照的全局访问记录与原生历史页（`app://auto.history/`），覆盖三点菜单与 `Ctrl+H` 入口、查询、按原路由重开、删除与确认清空及跨重启持久化。[016 · Windows 网页站点权限](../../plans/archived/016-site-permissions.md) 已交付，支持独立窗三类网页权限与站点撤销。Windows 可安装预览版继续按后续排程。
 
 下载由 AutoScape 消费 AutoGet 的 `downloads.fpack/1`。[AutoGet 003 的 FeaturePack](../../../../auto-get/docs/specs/download-center-and-featurepack.md) 已在验证宿主交付。[AutoGet 004](../../../../auto-get/docs/plans/004-desktop-hosting-provider.md) 负责生产托管与可获取发布件，[AutoOS 082](../../../../auto-os/docs/plans/082-auto-get-explorer-desktop-integration.md) 负责桌面装配及受管身份，均为草案。等稳定服务和按 App 授权的实际交付可消费后，再立 AutoScape 下载接入计划，验真实宿主中的任务归属和网页下载交接。此依赖不影响 014。
 
