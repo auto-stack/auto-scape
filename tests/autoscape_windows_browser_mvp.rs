@@ -519,7 +519,7 @@ fn click_menu_item(
         MOUSEINPUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindow, GetWindowThreadProcessId, SendMessageW, SetCursorPos, WindowFromPoint,
+        GetWindow, GetWindowThreadProcessId, IsWindowVisible, SendMessageW, SetCursorPos, WindowFromPoint,
         GW_HWNDNEXT, GW_OWNER, WM_LBUTTONDOWN, WM_LBUTTONUP,
     };
     let hit = unsafe { WindowFromPoint(POINT { x: screen_x, y: screen_y }) };
@@ -553,11 +553,13 @@ fn click_menu_item(
         };
         let inputs = [make(MOUSEEVENTF_LEFTDOWN), make(MOUSEEVENTF_LEFTUP)];
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent == 0 {
-            let lp = LPARAM((((local_y & 0xffff) << 16) | (local_x & 0xffff)) as isize);
-            unsafe {
-                let _ = SendMessageW(menu_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
-                let _ = SendMessageW(menu_hwnd, WM_LBUTTONUP, Some(WPARAM(0)), Some(lp));
+        if sent == inputs.len() as u32 {
+            let deadline = Instant::now() + Duration::from_millis(150);
+            while Instant::now() < deadline {
+                if !unsafe { IsWindowVisible(menu_hwnd) }.as_bool() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     } else {
@@ -577,6 +579,10 @@ fn click_menu_item(
                 "AutoScapeMenu must precede owner HWND in Z-order"
             );
         }
+    }
+    // SendInput acknowledges queueing, which can succeed even when the
+    // desktop routes the click away. The menu hides synchronously on receipt.
+    if unsafe { IsWindowVisible(menu_hwnd) }.as_bool() {
         let lp = LPARAM((((local_y & 0xffff) << 16) | (local_x & 0xffff)) as isize);
         unsafe {
             let _ = SendMessageW(menu_hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(lp));
