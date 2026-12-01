@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -57,6 +57,13 @@ widget App {
         ClearHistoryItems,
         PushHistoryItem(int, str, str, str, str),
         SyncHistory(bool, str, bool, bool),
+        OpenSitePermissions,
+        CloseSitePermissions,
+        RevokeSitePermission(str, int),
+        AnswerSitePermission(int, str),
+        SyncSitePermissions(bool, bool, int, str, str, str),
+        ClearSitePermissionItems,
+        PushSitePermissionItem(str, int, str, str),
         WindowMinimize,
         WindowMaximizeToggle,
         WindowClose
@@ -110,6 +117,13 @@ widget App {
         var history_has_more bool = false
         var history_clear_confirm bool = false
         var history_items List<HistoryItem> = []
+        var site_permissions_available bool = false
+        var site_permissions_open bool = false
+        var site_permission_prompt int = 0
+        var site_permission_origin str = ""
+        var site_permission_kind str = ""
+        var site_permission_error str = ""
+        var site_permission_items List<SitePermissionItem> = []
     }
 
     view {
@@ -203,10 +217,25 @@ widget App {
                     button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "浏览历史" { onclick: .OpenHistory, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    if .site_permissions_available {
+                        button "站点权限" { onclick: .OpenSitePermissions, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                }
+            }
+
+            if .site_permission_prompt > 0 {
+                col (style: "absolute top-[104px] right-3 w-80 p-3 gap-2 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50") {
+                    text f"请求使用${.site_permission_kind}" { style: "text-sm font-semibold" }
+                    text .site_permission_origin { style: "text-sm" }
+                    row (style: "gap-1") {
+                        button "允许本次" { onclick: .AnswerSitePermission(.site_permission_prompt, "once"), style: "px-2 py-1 rounded bg-primary text-primary-foreground text-sm" }
+                        button "允许该站点" { onclick: .AnswerSitePermission(.site_permission_prompt, "allow"), style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
+                        button "拒绝" { onclick: .AnswerSitePermission(.site_permission_prompt, "deny"), style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
+                    }
                 }
             }
 
@@ -243,7 +272,28 @@ widget App {
                             button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                         }
                     }
-                    if .show_history {
+                    if .site_permissions_open {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "站点权限" { style: "text-lg font-semibold text-foreground" }
+                                button "关闭" { onclick: .CloseSitePermissions, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                            }
+                            if .site_permission_error != "" {
+                                text .site_permission_error { style: "text-sm text-destructive" }
+                            } else if .site_permission_items.len() == 0 {
+                                text "暂无已保存的决定" { style: "text-sm text-muted-foreground" }
+                            }
+                            for rule in .site_permission_items {
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-1") {
+                                        text rule.origin { style: "text-sm font-medium text-foreground" }
+                                        text f"${rule.label} · ${rule.decision}" { style: "text-sm text-muted-foreground" }
+                                    }
+                                    button "撤销" { onclick: .RevokeSitePermission(rule.origin, rule.kind), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                }
+                            }
+                        }
+                    } else if .show_history {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "浏览历史" { style: "text-lg font-semibold text-foreground" }
@@ -715,6 +765,45 @@ widget App {
             .history_filter = filter
             .history_has_more = has_more
             .history_clear_confirm = clear_confirm
+        }
+        .OpenSitePermissions -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "site_permissions_open"
+        }
+        .CloseSitePermissions -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "site_permissions_close"
+        }
+        .RevokeSitePermission(origin str, kind int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "site_permission_revoke"
+            .cmd_arg = origin
+            .cmd_index = kind
+        }
+        .AnswerSitePermission(id int, answer str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "site_permission_answer"
+            .cmd_arg = answer
+            .cmd_index = id
+        }
+        .SyncSitePermissions(available bool, open bool, prompt int, origin str, kind str, error str) -> {
+            .site_permissions_available = available
+            .site_permissions_open = open
+            .site_permission_prompt = prompt
+            .site_permission_origin = origin
+            .site_permission_kind = kind
+            .site_permission_error = error
+        }
+        .ClearSitePermissionItems -> {
+            .site_permission_items = []
+        }
+        .PushSitePermissionItem(origin str, kind int, label str, decision str) -> {
+            .site_permission_items.push(SitePermissionItem {
+                origin: origin,
+                kind: kind,
+                label: label,
+                decision: decision
+            })
         }
     }
 }

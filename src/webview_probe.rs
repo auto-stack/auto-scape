@@ -12,12 +12,14 @@
 //! - 所有 COM/Win32 调用均在释放内部状态借用之后执行，避免 `GotFocus`/`LostFocus`/
 //!   `NavigationStarting` 同步回调重入。
 
+mod permissions;
+use crate::site_permissions::{PermissionAnswer, PermissionPrompt};
 use serde_json::json;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment5,
@@ -121,6 +123,11 @@ pub enum WebViewCommand {
     CloseTab {
         tab_id: usize,
     },
+    AnswerSitePermission {
+        id: i32,
+        answer: PermissionAnswer,
+    },
+    CancelSitePermissions { tab_id: usize },
     Eval {
         tab_id: usize,
         key: String,
@@ -202,6 +209,9 @@ pub enum WebViewOutcome {
     },
     MenuCommand(String),
     MenuDismissed,
+    SitePermissionPrompt(Option<PermissionPrompt>),
+    SitePermissionClicked { id: i32, answer: PermissionAnswer },
+    SitePermissionError(String),
     ProcessFailed {
         tab_id: usize,
         env_generation: u64,
@@ -222,6 +232,7 @@ pub enum WebViewOutcome {
 pub struct WebViewLayout {
     pub active_tab_id: usize,
     pub active_is_webview: bool,
+    pub permission_tab: Option<usize>,
     pub narrow: bool,
     pub show_favorites_bar: bool,
     pub favorites_panel_open: bool,
@@ -281,6 +292,7 @@ impl TabNavState {
 struct TabComHandle {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
+    permissions_ready: bool,
 }
 
 #[derive(Default)]
@@ -327,6 +339,7 @@ struct ProbeState {
     last_host_screen_rect: Option<[i32; 4]>,
     last_host_visible: bool,
     menu_popup: Option<MenuPopupState>,
+    permission_popup: Option<permissions::Popup>,
     menu_clicked_dismissed: bool,
     com_initialized: bool,
     env: Option<ICoreWebView2Environment>,
@@ -335,6 +348,7 @@ struct ProbeState {
     crashed_env_gens: Vec<u64>,
     /// 渲染进程故障后已无存活页签而退役的环境代次：其浏览器进程随后的退出是拆除，不是新故障。
     retired_env_gens: Vec<u64>,
+    last_controller_closed_at: Option<Instant>,
     closing_all: bool,
     pending_crash_renderer: bool,
     env_failed: Option<String>,
@@ -342,6 +356,7 @@ struct ProbeState {
     tabs: BTreeMap<usize, TabNavState>,
     com_tabs: BTreeMap<usize, TabComHandle>,
     pending_evals: VecDeque<(usize, String, String)>,
+    permissions: permissions::Permissions,
     outcomes: VecDeque<WebViewOutcome>,
     last_layout: Option<WebViewLayout>,
     last_bounds: Option<(i32, i32, i32, i32)>,
@@ -359,6 +374,7 @@ impl ProbeState {
             last_host_screen_rect: None,
             last_host_visible: false,
             menu_popup: None,
+            permission_popup: None,
             menu_clicked_dismissed: false,
             com_initialized: false,
             env: None,
@@ -366,6 +382,7 @@ impl ProbeState {
             env_generation: 0,
             crashed_env_gens: Vec::new(),
             retired_env_gens: Vec::new(),
+            last_controller_closed_at: None,
             closing_all: false,
             pending_crash_renderer: false,
             env_failed: None,
@@ -373,6 +390,7 @@ impl ProbeState {
             tabs: BTreeMap::new(),
             com_tabs: BTreeMap::new(),
             pending_evals: VecDeque::new(),
+            permissions: permissions::Permissions::default(),
             outcomes: VecDeque::new(),
             last_layout: None,
             last_bounds: None,
@@ -836,7 +854,12 @@ fn fail_all_pending_tabs(state: &mut ProbeState, msg: &str, status_code: i32) {
 
 fn maybe_start_environment() {
     let prep = with_probe(|state| {
-        if state.env.is_some() || state.env_creating || state.env_failed.is_some() {
+        if state.env.is_some()
+            || state.env_creating
+            || state.env_failed.is_some()
+            || state.closing_all
+            || !state.tabs.values().any(|tab| !tab.closed && tab.pending_url.is_some())
+        {
             return None;
         }
         if !state.com_initialized {
@@ -959,6 +982,23 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             }));
             return None;
         }
+        if state.last_controller_closed_at.take().is_some() && state.com_tabs.is_empty() {
+            // A fresh page may already be queued while the last controller's
+            // browser process winds down. It belongs to the next environment.
+            state.env = None;
+            state.env_creating = false;
+            for tab in state.tabs.values_mut() {
+                tab.controller_pending = false;
+            }
+            state.report.fault_events.push(json!({
+                "event": "BrowserProcessExited",
+                "env_generation": env_gen,
+                "pid": pid,
+                "kind": kind,
+                "outcome": "expected teardown after last controller closed",
+            }));
+            return None;
+        }
         if state.crashed_env_gens.contains(&env_gen) {
             state.report.dropped_late_callbacks += 1;
             return None;
@@ -996,11 +1036,12 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             kind,
             reason,
         });
-        Some((coms, state.webview_host_hwnd))
+        Some((coms, state.webview_host_hwnd, state.permissions.forget_all()))
     })
     .flatten();
 
-    if let Some((coms, wv_host)) = result {
+    if let Some((coms, wv_host, permissions)) = result {
+        permissions::deny_all(permissions, "browser_process_exit");
         if let Some(hwnd) = wv_host {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1121,6 +1162,13 @@ fn ensure_webview_host_hwnd(owner: HWND) -> Option<HWND> {
 
 fn drive_pending_controllers() {
     let work = with_probe(|state| {
+        // An external process can share this profile and keep the browser
+        // alive. After the grace period it can accept another controller.
+        if state.last_controller_closed_at.is_some_and(|closed| {
+            closed.elapsed() < Duration::from_millis(1500)
+        }) {
+            return None;
+        }
         let env = state.env.clone()?;
         let hwnd = resolve_host_hwnd(state)?;
         let existing_wv_host = state
@@ -1218,6 +1266,28 @@ fn on_controller_created(
     error_code: windows::core::Result<()>,
     controller: Option<ICoreWebView2Controller>,
 ) {
+    let still_alive = with_probe(|state| {
+        !state.closing_all
+            && state.env.is_some()
+            && state.env_generation == env_gen
+            && state.tabs.get(&tab_id)
+                .is_some_and(|tab| !tab.closed && tab.controller_generation == ctrl_gen)
+    }).unwrap_or(false);
+    if !still_alive {
+        if let Some(controller) = controller {
+            let _ = unsafe { controller.Close() };
+        }
+        with_probe(|state| {
+            state.report.dropped_late_callbacks += 1;
+            state.report.callbacks.push(json!({
+                "event": "controller_created_dropped",
+                "tab_id": tab_id,
+                "reason": "controller no longer belongs to a live tab and environment",
+            }));
+        });
+        return;
+    }
+
     let ctrl = match error_code
         .and_then(|()| controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
     {
@@ -1241,31 +1311,11 @@ fn on_controller_created(
         }
     };
 
-    let still_alive = with_probe(|state| {
+    with_probe(|state| {
         if let Some(tab) = state.tabs.get_mut(&tab_id) {
             tab.controller_pending = false;
         }
-        !state.closing_all
-            && state.env_generation == env_gen
-            && state
-                .tabs
-                .get(&tab_id)
-                .is_some_and(|t| !t.closed && t.controller_generation == ctrl_gen)
-    })
-    .unwrap_or(false);
-
-    if !still_alive {
-        let _ = unsafe { ctrl.Close() };
-        with_probe(|state| {
-            state.report.dropped_late_callbacks += 1;
-            state.report.callbacks.push(json!({
-                "event": "controller_created_dropped",
-                "tab_id": tab_id,
-                "reason": "tab closed before controller finished initializing",
-            }));
-        });
-        return;
-    }
+    });
 
     let webview = match unsafe { ctrl.CoreWebView2() } {
         Ok(w) => w,
@@ -1309,7 +1359,8 @@ fn on_controller_created(
         return;
     }
 
-    let nav_info = with_probe(|state| {
+    with_probe(|state| {
+        state.last_controller_closed_at = None;
         if got_pid {
             state.report.browser_process_id = Some(browser_pid);
         }
@@ -1320,15 +1371,52 @@ fn on_controller_created(
             TabComHandle {
                 controller: ctrl,
                 webview: webview.clone(),
+                permissions_ready: false,
             },
         );
-        state.report.init_phase = "controller_ready".to_string();
-        let url = state.tabs.get(&tab_id).and_then(|t| t.pending_url.clone());
-        let layout = state.last_layout;
-        (url, layout)
     });
+    permissions::audit_profile(&webview, move |result| {
+        on_permission_profile_ready(tab_id, env_gen, ctrl_gen, result);
+    });
+}
 
-    if let Some((pending_url, layout_opt)) = nav_info {
+fn on_permission_profile_ready(
+    tab_id: usize,
+    env_gen: u64,
+    ctrl_gen: u64,
+    result: windows::core::Result<()>,
+) {
+    let mut failed_controller = None;
+    let nav_info = with_probe(|state| {
+        let tab = state.tabs.get_mut(&tab_id)?;
+        if state.closing_all || tab.closed || state.env_generation != env_gen
+            || tab.controller_generation != ctrl_gen
+        {
+            return None;
+        }
+        if let Err(err) = result {
+            failed_controller = state.com_tabs.remove(&tab_id);
+            if let Some(url) = tab.pending_url.take() {
+                state.outcomes.push_back(WebViewOutcome::Failed {
+                    tab_id,
+                    generation: tab.generation,
+                    url,
+                    message: format!("configure WebView2 profile permissions failed: {err}"),
+                    web_error_status: 0,
+                });
+            }
+            return None;
+        }
+        let com = state.com_tabs.get_mut(&tab_id)?;
+        com.permissions_ready = true;
+        state.report.init_phase = "controller_ready".to_string();
+        Some((com.webview.clone(), tab.pending_url.clone(), state.last_layout))
+    }).flatten();
+
+    if let Some(com) = failed_controller {
+        let _ = unsafe { com.controller.Close() };
+    }
+    if let Some((webview, pending_url, layout_opt)) = nav_info {
         if let Some(layout) = layout_opt {
             apply_layout_outside_borrow(layout);
         }
@@ -2164,7 +2252,7 @@ unsafe fn configure_security_and_handlers(
                 });
                 return Ok(());
             }
-            let (stale, hide_hwnd, dropped_com) = with_probe(|state| {
+            let (stale, hide_hwnd, dropped_com, pending_permissions) = with_probe(|state| {
                 let stale = state.closing_all
                     || env_gen != state.env_generation
                     || state
@@ -2173,7 +2261,7 @@ unsafe fn configure_security_and_handlers(
                         .is_none_or(|t| t.closed || t.controller_generation != ctrl_gen);
                 if stale {
                     state.report.dropped_late_callbacks += 1;
-                    return (true, None, None);
+                    return (true, None, None, Vec::new());
                 }
                 let dropped_com = state.com_tabs.remove(&tab_id);
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
@@ -2214,10 +2302,11 @@ unsafe fn configure_security_and_handlers(
                 } else {
                     None
                 };
-                (false, hide, dropped_com)
+                (false, hide, dropped_com, state.permissions.forget_tab(tab_id))
             })
-            .unwrap_or((true, None, None));
+            .unwrap_or((true, None, None, Vec::new()));
             if !stale {
+                permissions::deny_all(pending_permissions, "renderer_process_exit");
                 if let Some(hwnd) = hide_hwnd {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -2230,7 +2319,7 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     )?;
 
-    Ok(())
+    permissions::install(tab_id, env_gen, ctrl_gen, webview)
 }
 
 enum MenuRowSpec {
@@ -2248,6 +2337,7 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "停止", cmd: "stop" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "浏览历史", cmd: "open_history" },
+    MenuRowSpec::Item { label: "站点权限", cmd: "open_site_permissions" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
     MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },
@@ -2485,11 +2575,21 @@ unsafe extern "system" fn menu_popup_wnd_proc(
 
 fn ensure_menu_popup_hwnd(owner: HWND) -> Option<HWND> {
     static CLASS_INIT: std::sync::Once = std::sync::Once::new();
-    let class_name = HSTRING::from("AutoScapePopupMenuClass");
-    CLASS_INIT.call_once(|| {
+    create_owned_popup(owner, &CLASS_INIT, "AutoScapePopupMenuClass", "AutoScapeMenu", menu_popup_wnd_proc)
+}
+
+fn create_owned_popup(
+    owner: HWND,
+    registration: &std::sync::Once,
+    class: &str,
+    title: &str,
+    wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> Option<HWND> {
+    let class_name = HSTRING::from(class);
+    registration.call_once(|| {
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(menu_popup_wnd_proc),
+            lpfnWndProc: Some(wnd_proc),
             hInstance: HINSTANCE::default(),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
             lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
@@ -2499,7 +2599,7 @@ fn ensure_menu_popup_hwnd(owner: HWND) -> Option<HWND> {
             let _ = RegisterClassW(&wc);
         }
     });
-    let title = HSTRING::from("AutoScapeMenu");
+    let title = HSTRING::from(title);
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2750,6 +2850,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         }
     }
     sync_menu_popup(hwnd, &layout, scale, client_w, &rect);
+    permissions::sync_popup(hwnd, &layout, scale, client_w, &rect);
 }
 
 fn drive_pending_evals() {
@@ -2757,7 +2858,7 @@ fn drive_pending_evals() {
         let mut ready = Vec::new();
         let mut deferred = VecDeque::new();
         while let Some((tab_id, key, script)) = state.pending_evals.pop_front() {
-            if let Some(com) = state.com_tabs.get(&tab_id) {
+            if let Some(com) = state.com_tabs.get(&tab_id).filter(|com| com.permissions_ready) {
                 ready.push((com.webview.clone(), key, script));
             } else {
                 deferred.push_back((tab_id, key, script));
@@ -2795,7 +2896,6 @@ fn drive_pending_evals() {
 }
 
 enum DeferredComAction {
-    NeedEnvStart,
     Navigate {
         tab_id: usize,
         generation: u64,
@@ -2837,9 +2937,32 @@ pub fn sync_on_ui_thread(
     }
     ensure_probe(options);
 
+    let (inactive, expired) = with_probe(|state| {
+        let inactive = state.permissions.set_active(layout.permission_tab);
+        let expired = state.permissions.take_expired(Instant::now());
+        (inactive, expired)
+    }).unwrap_or_default();
+    permissions::deny_all(inactive, "tab_inactive");
+    permissions::deny_all(expired, "timeout");
+
+    // Process invalidation ahead of a choice already queued by the shell. The
+    // browser can synchronously deliver navigation events when a command runs.
+    let mut permission_answers = Vec::new();
+    let mut invalidated_permissions = Vec::new();
     let deferred = with_probe(|state| {
         let mut actions = Vec::new();
         for cmd in commands {
+            let invalidated = match &cmd {
+                WebViewCommand::Navigate { tab_id, .. }
+                | WebViewCommand::GoBack { tab_id, .. }
+                | WebViewCommand::GoForward { tab_id, .. }
+                | WebViewCommand::Reload { tab_id, .. }
+                | WebViewCommand::CloseTab { tab_id } => Some(*tab_id),
+                _ => None,
+            };
+            if let Some(tab_id) = invalidated {
+                invalidated_permissions.extend(state.permissions.forget_tab(tab_id));
+            }
             match cmd {
                 WebViewCommand::Navigate {
                     tab_id,
@@ -2926,15 +3049,17 @@ pub fn sync_on_ui_thread(
                         url: url.clone(),
                     });
 
-                    if let Some(com) = state.com_tabs.get(&tab_id) {
-                        actions.push(DeferredComAction::Navigate {
-                            tab_id,
-                            generation,
-                            url,
-                            webview: com.webview.clone(),
-                        });
-                    } else {
-                        actions.push(DeferredComAction::NeedEnvStart);
+                    match state.com_tabs.get(&tab_id) {
+                        Some(com) if com.permissions_ready => {
+                            actions.push(DeferredComAction::Navigate {
+                                tab_id,
+                                generation,
+                                url,
+                                webview: com.webview.clone(),
+                            });
+                        }
+                        Some(_) => {} // Profile audit will navigate the latest URL.
+                        None => {} // The controller driver starts an environment if needed.
                     }
                 }
                 WebViewCommand::GoBack { tab_id, generation } => {
@@ -2972,6 +3097,7 @@ pub fn sync_on_ui_thread(
                     }
                 }
                 WebViewCommand::Stop { tab_id } => {
+                    invalidated_permissions.extend(state.permissions.cancel_tab(tab_id));
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.generation += 1;
                         t.pending_url = None;
@@ -2990,8 +3116,19 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
+                        if state.com_tabs.is_empty()
+                            && !state.tabs.values().any(|tab| !tab.closed && tab.controller_pending)
+                        {
+                            state.last_controller_closed_at = Some(Instant::now());
+                        }
                         actions.push(DeferredComAction::CloseTab(com));
                     }
+                }
+                WebViewCommand::AnswerSitePermission { id, answer } => {
+                    permission_answers.push((id, answer));
+                }
+                WebViewCommand::CancelSitePermissions { tab_id } => {
+                    invalidated_permissions.extend(state.permissions.cancel_tab(tab_id));
                 }
                 WebViewCommand::Eval {
                     tab_id,
@@ -3043,6 +3180,7 @@ pub fn sync_on_ui_thread(
                     }
                 }
                 WebViewCommand::WindowClose => {
+                    invalidated_permissions.extend(state.permissions.forget_all());
                     if let Some(hwnd) = resolve_host_hwnd(state) {
                         actions.push(DeferredComAction::WindowClose(hwnd));
                     }
@@ -3073,12 +3211,9 @@ pub fn sync_on_ui_thread(
     })
     .unwrap_or_default();
 
+    permissions::deny_all(invalidated_permissions, "host_navigation_or_close");
     for action in deferred {
         match action {
-            DeferredComAction::NeedEnvStart => {
-                maybe_start_environment();
-                drive_pending_controllers();
-            }
             DeferredComAction::Navigate {
                 tab_id,
                 generation,
@@ -3208,12 +3343,19 @@ pub fn sync_on_ui_thread(
         }
     }
 
+    for (id, answer) in permission_answers {
+        permissions::answer(id, answer);
+    }
+    maybe_start_environment();
     drive_pending_controllers();
     apply_layout_outside_borrow(layout);
     drive_pending_evals();
     crate::download_handoff::platform::on_tick();
 
     with_probe(|state| {
+        if let Some(prompt) = state.permissions.project() {
+            state.outcomes.push_back(WebViewOutcome::SitePermissionPrompt(prompt));
+        }
         let mut out = Vec::with_capacity(state.outcomes.len());
         while let Some(ev) = state.outcomes.pop_front() {
             out.push(ev);
@@ -3234,17 +3376,20 @@ pub fn close_all_on_ui_thread() {
             tab.pending_url = None;
         }
         let popup = state.menu_popup.take().map(|p| p.hwnd);
+        let permission_popup = state.permission_popup.take().map(|p| p.hwnd);
         let wv_host = state.webview_host_hwnd.take();
         state.last_host_screen_rect = None;
         state.last_host_visible = false;
         let env = state.env.take();
         let created = state.report.webview_created;
-        (coms, popup, wv_host, env, created)
+        let permissions = state.permissions.forget_all();
+        (coms, popup, permission_popup, wv_host, env, created, permissions)
     });
-    let Some((coms, popup, wv_host, env, created)) = taken else {
+    let Some((coms, popup, permission_popup, wv_host, env, created, pending_permissions)) = taken else {
         return;
     };
-    if let Some(p_hwnd) = popup {
+    permissions::deny_all(pending_permissions, "window_close");
+    for p_hwnd in [popup, permission_popup].into_iter().flatten() {
         if unsafe { IsWindow(Some(p_hwnd)).as_bool() } {
             let _ = unsafe { DestroyWindow(p_hwnd) };
         }
@@ -3287,6 +3432,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "env_generation": state.env_generation,
             "live_controllers": state.com_tabs.len(),
             "fault_events": r.fault_events,
+            "site_permissions": state.permissions.evidence(),
             "process_snapshots": r.process_snapshots,
             "callbacks": r.callbacks,
             "dropped_late_callbacks": r.dropped_late_callbacks,

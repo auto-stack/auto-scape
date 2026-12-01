@@ -50,8 +50,12 @@ pub struct SessionLock {
 
 impl SessionLock {
     pub fn try_acquire(root: &Path) -> std::io::Result<Option<Self>> {
+        Self::try_acquire_named(root, "session.lock")
+    }
+
+    pub(crate) fn try_acquire_named(root: &Path, name: &str) -> std::io::Result<Option<Self>> {
         std::fs::create_dir_all(root)?;
-        let path = root.join("session.lock");
+        let path = root.join(name);
         let mut opts = OpenOptions::new();
         opts.create(true).read(true).write(true);
         #[cfg(windows)]

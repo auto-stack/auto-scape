@@ -165,6 +165,16 @@ struct SyncSnapshot {
     recovery: RecoverySyncRow,
     history: Vec<HistorySyncRow>,
     history_state: HistoryStateSyncRow,
+    site_permissions: SitePermissionsSync,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SitePermissionsSync {
+    available: bool,
+    open: bool,
+    inline_prompt: Option<crate::site_permissions::PermissionPrompt>,
+    error: String,
+    rules: Vec<crate::site_permissions::SiteRule>,
 }
 
 pub struct AutoShellRuntime {
@@ -448,6 +458,19 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         Vec::new()
     };
 
+    let site_permissions = SitePermissionsSync {
+        available: host.site_permissions_available(),
+        open: host.site_permission_panel(),
+        // The trusted owned popup covers the WebView HWND once it is visible.
+        inline_prompt: host.site_permission_prompt().filter(|_| !has_webview).cloned(),
+        error: host.site_permission_error().to_string(),
+        rules: if host.site_permission_panel() {
+            host.site_permission_rules().to_vec()
+        } else {
+            Vec::new()
+        },
+    };
+
     SyncSnapshot {
         tabs,
         bookmarks,
@@ -459,6 +482,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         recovery,
         history,
         history_state,
+        site_permissions,
     }
 }
 
@@ -685,6 +709,38 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(snap.history_state.clear_confirm),
                 ],
             )?;
+        }
+
+        let site = &snap.site_permissions;
+        if prev.is_none_or(|previous| previous.site_permissions != *site) {
+            let prompt = site.inline_prompt.as_ref();
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncSitePermissions",
+                &[
+                    AceStateValue::Bool(site.available),
+                    AceStateValue::Bool(site.open),
+                    AceStateValue::Int(prompt.map_or(0, |p| p.id)),
+                    AceStateValue::Str(prompt.map_or_else(String::new, |p| p.key.origin.clone())),
+                    AceStateValue::Str(prompt.map_or("", |p| p.key.kind.label()).to_string()),
+                    AceStateValue::Str(site.error.clone()),
+                ],
+            )?;
+            if prev.is_none_or(|previous| previous.site_permissions.rules != site.rules) {
+                self.engine.dispatch(SHELL_INSTANCE_ID, "ClearSitePermissionItems")?;
+                for rule in &site.rules {
+                    self.engine.dispatch_with_args(
+                        SHELL_INSTANCE_ID,
+                        "PushSitePermissionItem",
+                        &[
+                            AceStateValue::Str(rule.key.origin.clone()),
+                            AceStateValue::Int(rule.key.kind.number()),
+                            AceStateValue::Str(rule.key.kind.label().to_string()),
+                            AceStateValue::Str(rule.decision.label().to_string()),
+                        ],
+                    )?;
+                }
+            }
         }
 
         if prev.is_none_or(|p| p.history != snap.history) {
@@ -1040,6 +1096,24 @@ impl AutoShellRuntime {
             }
             "history_clear_cancel" => {
                 host.history_clear_cancel();
+                Ok(())
+            }
+            "site_permissions_open" => {
+                host.open_site_permissions();
+                Ok(())
+            }
+            "site_permissions_close" => {
+                host.close_site_permissions();
+                Ok(())
+            }
+            "site_permission_revoke" => {
+                host.revoke_site_permission(arg, index as i32);
+                Ok(())
+            }
+            "site_permission_answer" => {
+                if let Some(answer) = crate::site_permissions::PermissionAnswer::from_command(arg) {
+                    host.answer_site_permission(index as i32, answer);
+                }
                 Ok(())
             }
             other => Err(format!("unknown auto-shell host command `{other}`")),

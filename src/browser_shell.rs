@@ -731,6 +731,10 @@ pub struct AutoscapeHost {
     show_favorites_bar: bool,
     favorites_panel_open: bool,
     open_menu: Option<ShellMenu>,
+    site_permission_panel: bool,
+    site_permission_prompt: Option<crate::site_permissions::PermissionPrompt>,
+    site_permission_rules: Vec<crate::site_permissions::SiteRule>,
+    site_permission_error: String,
     /// 地址栏编辑态（None = 显示已提交来源）。
     address_editing: Option<String>,
     /// 状态栏悬停目标（MouseArea enter/exit 驱动）。
@@ -937,6 +941,10 @@ impl AutoscapeHost {
             show_favorites_bar: true,
             favorites_panel_open: false,
             open_menu: None,
+            site_permission_panel: false,
+            site_permission_prompt: None,
+            site_permission_rules: Vec::new(),
+            site_permission_error: String::new(),
             address_editing: None,
             hover_hint: None,
             web_options: AutowebNavOptions::default(),
@@ -1349,6 +1357,9 @@ impl AutoscapeHost {
 
     /// 状态栏文本：悬停目标 > 失败阶段 > 加载阶段 > 已提交来源。
     pub fn status_line(&self) -> String {
+        if !self.site_permission_error.is_empty() {
+            return self.site_permission_error.clone();
+        }
         if let Some(hint) = &self.hover_hint {
             return format!("目标: {hint}");
         }
@@ -1484,6 +1495,15 @@ impl AutoscapeHost {
     }
 
     fn activate_tab_index(&mut self, index: usize) {
+        if index != self.active {
+            #[cfg(windows)]
+            if let Some(tab) = self.tabs.get(self.active) {
+                self.webview_commands.push(crate::webview_probe::WebViewCommand::CancelSitePermissions {
+                    tab_id: tab.id,
+                });
+            }
+            self.close_site_permissions();
+        }
         self.active = index;
         self.open_menu = None;
         self.hover_hint = None;
@@ -1613,6 +1633,7 @@ impl AutoscapeHost {
                 return Err(message);
             }
         };
+        self.close_site_permissions();
         // 同页刷新语义：地址栏重复提交当前已提交地址 = 刷新（不加历史）。
         let same_as_committed = self.tabs[self.active]
             .committed
@@ -2144,6 +2165,90 @@ impl AutoscapeHost {
 
     pub fn close_menu(&mut self) {
         self.open_menu = None;
+    }
+
+    pub(crate) fn site_permissions_available(&self) -> bool {
+        #[cfg(windows)]
+        return self.webview_options.as_ref().is_some_and(|options| !options.desktop_mode);
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub(crate) fn site_permission_panel(&self) -> bool {
+        self.site_permission_panel
+    }
+
+    pub(crate) fn site_permission_prompt(&self) -> Option<&crate::site_permissions::PermissionPrompt> {
+        self.site_permission_prompt.as_ref().filter(|prompt| {
+            !self.site_permission_panel && prompt.tab_id == self.tabs[self.active].id
+        })
+    }
+
+    pub(crate) fn site_permission_rules(&self) -> &[crate::site_permissions::SiteRule] {
+        &self.site_permission_rules
+    }
+
+    pub(crate) fn site_permission_error(&self) -> &str {
+        &self.site_permission_error
+    }
+
+    pub(crate) fn open_site_permissions(&mut self) {
+        self.close_menu();
+        #[cfg(windows)]
+        if self.site_permissions_available() {
+            self.site_permission_panel = true;
+            self.read_site_permission_rules();
+        }
+    }
+
+    pub(crate) fn close_site_permissions(&mut self) {
+        self.site_permission_panel = false;
+    }
+
+    #[cfg(windows)]
+    fn read_site_permission_rules(&mut self) {
+        let Some(options) = &self.webview_options else { return };
+        match crate::site_permissions::load(&options.profile_dir) {
+            Ok(rules) => {
+                self.site_permission_error.clear();
+                self.site_permission_rules = rules;
+            }
+            Err(error) => {
+                self.site_permission_rules.clear();
+                self.site_permission_error = format!("无法读取站点权限：{error}");
+            }
+        }
+    }
+
+    pub(crate) fn revoke_site_permission(&mut self, origin: &str, kind: i32) {
+        #[cfg(not(windows))]
+        let _ = (origin, kind);
+        #[cfg(windows)]
+        if self.site_permission_panel {
+            let (Some(options), Some(rule)) = (
+                self.webview_options.as_ref(),
+                self.site_permission_rules.iter().find(|rule| {
+                    rule.key.origin == origin && rule.key.kind.number() == kind
+                }),
+            ) else {
+                return;
+            };
+            match crate::site_permissions::save(&options.profile_dir, &rule.key, None) {
+                Ok(()) => self.read_site_permission_rules(),
+                Err(error) => self.site_permission_error = format!("无法撤销站点权限：{error}"),
+            }
+        }
+    }
+
+    pub(crate) fn answer_site_permission(&mut self, id: i32, answer: crate::site_permissions::PermissionAnswer) {
+        #[cfg(not(windows))]
+        let _ = (id, answer);
+        #[cfg(windows)]
+        if self.site_permission_prompt().is_some_and(|prompt| prompt.id == id) {
+            self.webview_commands.push(crate::webview_probe::WebViewCommand::AnswerSitePermission {
+                id, answer,
+            });
+        }
     }
 
     pub fn toggle_favorites_bar(&mut self) {
@@ -2883,7 +2988,11 @@ impl AutoscapeHost {
             .as_ref()
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
             && active_tab.preview.is_none()
-            && !active_tab.webview_crashed;
+            && !active_tab.webview_crashed
+            && !self.site_permission_panel;
+        let permission_tab = (!self.site_permission_panel
+            && active_tab.pending.as_ref().map_or(active_is_webview, |pending| pending.is_webview))
+            .then_some(active_tab.id);
         if self.webview_commands.is_empty() && !active_is_webview && self.webview_evidence.is_none()
         {
             return;
@@ -2892,6 +3001,7 @@ impl AutoscapeHost {
         let layout = crate::webview_probe::WebViewLayout {
             active_tab_id: active_tab.id,
             active_is_webview,
+            permission_tab,
             narrow,
             show_favorites_bar: self.show_favorites_bar,
             favorites_panel_open: self.favorites_panel_open,
@@ -3387,11 +3497,21 @@ impl AutoscapeHost {
                         "open_history" => {
                             self.open_history();
                         }
+                        "open_site_permissions" => self.open_site_permissions(),
                         _ => {}
                     }
                 }
                 crate::webview_probe::WebViewOutcome::MenuDismissed => {
                     self.close_menu();
+                }
+                crate::webview_probe::WebViewOutcome::SitePermissionPrompt(prompt) => {
+                    self.site_permission_prompt = prompt;
+                }
+                crate::webview_probe::WebViewOutcome::SitePermissionClicked { id, answer } => {
+                    self.answer_site_permission(id, answer);
+                }
+                crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
+                    self.site_permission_error = format!("站点权限错误：{error}");
                 }
                 other @ (crate::webview_probe::WebViewOutcome::ProcessFailed { .. }
                 | crate::webview_probe::WebViewOutcome::BrowserProcessExited { .. }) => {

@@ -33,6 +33,12 @@
 
 **浏览历史（PLAN-014）**：三点菜单「浏览历史」或 `Ctrl+H` 打开原生历史页（`app://auto.history/`，`ShellAppKind::History`，零 guest / 零 WebView2）；重复打开聚焦已有历史页签。全局访问记录由宿主在成功提交的顶层导航生成：地址栏、网页链接（含 WebView2 页内新文档导航）、新页签、Gallery 本地应用入口、收藏与历史重开均入库；网站重定向只记最终地址一次，HTTPS 交 AutoDown 渲染的同次导航只记一条；刷新、后退/前进（含 WebView2 段内遍历，按 `NavigationKind` 正向区分）、会话与故障恢复、启动首签、`about:blank`、历史页本身、页面内 iframe/资源、失败或停止的导航、迟到提交与标题变化（`StateUpdated`）不生成记录。历史页按 `(visited_ms, id)` 倒序分页（页大小 100，可加载更早），支持标题/地址小写包含搜索（空结果具名）；记录含稳定行 id、访问时间（本地时区显示）、提交标题、地址、导航路由与展示类型（`app`/`gallery`/`webview`/`webdoc`/`adddoc`）。打开记录在新页签按原路由重开（计为新访问），历史页保持可继续查询；删除单条作用于稳定行 id；清空全部须二次确认，作用域为当前配置的全局访问记录，页签导航栈、会话快照、收藏与站点数据不受影响。历史存于 `<config_root>/history.json`（版本化、原子写），与 `bookmarks.json`、`session.json` 及 WebView2 profile 分离；第二实例（未持有 `session.lock`）历史只读。
 
+**网页站点权限（PLAN-016）**：Windows 独立窗口的默认 Auto 外壳用宿主提示处理顶层 HTTPS 页面同源发起的摄像头、麦克风与定位请求。来源由 WebView2 事件和对应的当前顶层文档共同核验，按 scheme、主机及有效端口识别。子框架由独立的 WebView2 frame 回调拒绝，HTTP、来源不明或不匹配、未支持类型及非活动页签也拒绝。系统隐私设置与实际设备状态继续决定设备是否可用。
+
+提示显示网站来源和权限类型，在网页 HWND 上方使用宿主持有的弹窗。允许本次只回答当前请求。允许该站点和拒绝按 WebView2 profile、规范来源及权限类型原子保存。三点菜单的「站点权限」面板显示已保存的决定，撤销后下一次受支持的请求会再次询问。宿主保存文件位于 profile 下的 `autoscape-site-permissions.json`。WebView2 加载网页前核查并重置旧的引擎权限设置，每次事件明确禁用引擎持久化。
+
+待决请求绑定活动页签、控制器和顶层文档。同页签的并发提示有界串行。地址变化、切换/关闭页签、关闭窗口、超时或控制器失效会拒绝相关待决请求，并至多完成一次 deferral。迟到或身份不匹配的按钮事件不改变权限。网页站点权限与 ASE 应用授权使用各自的入口。
+
 ## 3. 启动入口与观察口
 
 - **CLI 入口**：`auto-scape [--shell auto|rust] [--render-mode independent|desktop] [--desktop-endpoint <pipe>] [--config-home <dir>] [--todo-data <dir>]`
@@ -40,6 +46,7 @@
   - `--shell rust` 保留 `AutoscapeWindow` 作为行为对照基线。
 - **独立窗口与 AutoOS 原生启动链**：Windows 独立窗口（默认及 `--render-mode independent`）惰性启用系统 WebView2 处理普通 HTTP/HTTPS（HTTP 在状态栏标注不安全），`app://` 与 `add://` 沿 AGE 原生视口运行；同一页签内跨应用、文档与网页共享单一可观察历史与游标。`--webview-probe` 仅用于显式测试探针与受控测试证书选项。AutoOS 桌面模式（`--render-mode desktop`）保持现有外部表面范围。两种模式共用同一 `AutoscapeAutoWindow` 与 `AutoscapeHost`，经 `run_app_with_title` 或 `run_native_client`（DisplayList v2）渲染；宿主关闭或 `--exit-on-script` 收口时执行 `close_all()` 释放全部会话与 WebView 控制器。
 - **证据字段**：证据 JSON 记录 `shell_kind`（`"auto"` / `"rust"`）、`auto_shell`（`shell_source`、`source_path`、`types_path`、`source_sha256`、`types_sha256`、`mount_mode: "ace-package-outlet"`、`ace_dispatches`、`host_commands`、`frame_revision`、`shortcuts`）、`session_recovery`（`is_writer`、`load_state`、`has_candidate`、`crashed`、`writes_count`、`restored_count`、`dismissed`、`last_save_error`）、`history`（`load_state`、`is_writer`、`writes_count`、`last_save_error`、`dirty`、`records`（`id` / `visited_ms` / `title` / `address` / `route` / `display`））与 `webview_probe`（含 `env_generation`、`fault_events`、`dropped_late_callbacks`）。
+- `webview_probe.site_permissions` 记录权限请求入队、拒绝原因、已保存规则应用、旧引擎规则计数以及 deferral 完成结果。
 
 ## 4. 固定依赖版本（`upstreams.json`）
 

@@ -1081,6 +1081,7 @@ dependencies = [
  "ase-m0",
  "auto-lang-core",
  "auto-ui-runtime",
+ "base64 0.22.1",
  "dirs",
  "rcgen",
  "reqwest",

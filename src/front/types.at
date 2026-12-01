@@ -35,3 +35,10 @@ pub type HistoryItem {
     display str
     visited str
 }
+
+pub type SitePermissionItem {
+    origin str
+    kind int
+    label str
+    decision str
+}

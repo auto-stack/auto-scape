@@ -7,5 +7,6 @@ pub mod download_handoff;
 pub mod history_store;
 pub mod remote_app;
 pub mod session_store;
+mod site_permissions;
 #[cfg(windows)]
 pub mod webview_probe;
