@@ -7,7 +7,7 @@ author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-02
 plan_revision: 1
-current_step: 4
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-008, PLAN-013]
 supersedes_spec_components: [docs/specs/auto-shell.md]
@@ -116,8 +116,9 @@ T-01 使用 `webview2-com 0.39.1`、Evergreen Runtime `158.0.4370.45`。`pwsh -F
 - [x] T-04 复审产品入口及证据
   - owner_stage: review。依赖 T-03。核真实入口、负控和规范增量。AC-04。
   - 复审绑定 `a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f` 与固定版本，见 §9 验收结果。
-- [ ] T-05 落地并归档
+- [x] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实际交付范围、版本和规范，收尾专属工作树。AC-05。
+  - 独立仓可消费提交 `a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f`。完成归档、规范核验与暂存清理，组合发布前置见 §10。
 
 ## 9. 复审记录
 
@@ -154,6 +155,8 @@ T-01 使用 `webview2-com 0.39.1`、Evergreen Runtime `158.0.4370.45`。`pwsh -F
 2026-12-02 · stage: merge | plan_id: PLAN-016:r1 | checkpoint: prepared → landed → canonical_verified | delivery_commit: a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f | history: `130b327 → fbcaca6 → a6f7959` 均直接追加到 app 独立 clone 的 `main` | canonical: `docs/specs/auto-shell.md`，SHA-256 `f648a3940da57559007869e93d949d43e3b6adc9e5269d2852e4e1d47fc6af1e` | landing_checks: 冻结源和固定依赖的 Windows debug/test 25/25，且同一实际 profile 重启成功。现有本地 `target/debug/auto-scape.exe` 构建于 2026-11-27，属于旧源码；发布为可消费的源提交，安装预览由 PLAN-018 负责。
 
 2026-12-02 · stage: merge | plan_id: PLAN-016:r1 | checkpoint: archived | completion_kind: delivered | archive_path: docs/plans/archived/016-site-permissions.md | checks: Plan 状态及路径相符，008、013 与路线链接在归档父目录可解析；规范仍为已审提交内容；清理操作待完成。
+
+2026-12-02 · stage: merge | plan_id: PLAN-016:r1 | checkpoint: cleaned | outcome: pass | delivery_commit: a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f | archive_commit: 835a75128aae6af0d342bdf698082f8fccdae930 | guard: `wt-guard.ps1 D:/autostack/plan-artifacts/plan-016` clean | cleanup: 证据已汇总；暂存范围移入 Windows 回收站，原路径不存在（9.088 秒）；独立 clone 的 main 无本计划临时 worktree 或分支；非本计划的既有规划草稿与对象文件保留 | regression: 复用复审的 25/25，落地只改文档与计划编号 | next: done for AutoScape.
 
 ## 10. 待澄清事项
 
