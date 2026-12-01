@@ -158,6 +158,8 @@ T-01 使用 `webview2-com 0.39.1`、Evergreen Runtime `158.0.4370.45`。`pwsh -F
 
 2026-12-02 · stage: merge | plan_id: PLAN-016:r1 | checkpoint: cleaned | outcome: pass | delivery_commit: a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f | archive_commit: 835a75128aae6af0d342bdf698082f8fccdae930 | guard: `wt-guard.ps1 D:/autostack/plan-artifacts/plan-016` clean | cleanup: 证据已汇总；暂存范围移入 Windows 回收站，原路径不存在（9.088 秒）；独立 clone 的 main 无本计划临时 worktree 或分支；非本计划的既有规划草稿与对象文件保留 | regression: 复用复审的 25/25，落地只改文档与计划编号 | next: done for AutoScape.
 
+2026-12-02 · stage: goal | plan_id: PLAN-016 | plan_revision: r1 | round: 6 | from: merge | to: user | status: archived | outcome: blocked | worktree: D:/autostack/auto-scape | commit: 7000cf8947661d35c26275d742920daee10603fa（已验证 AutoScape 远端与组合检出可获取） | next: user。独立计划已交付，组合推送需要先处理 §10 的既有 AutoOS 基线。
+
 ## 10. 待澄清事项
 
 T-01 已完成。AutoOS 同窗与远程应用授权各走独立实施。AutoOS 组合发布前置条件于 2026-12-02 核实。远端 `main` 为 `cdb4883`，尚无 AutoScape gitlink；本地已有 108 个待发布提交，健康闸门发现 24 个既有子模块未初始化。组合发布待基线及子模块健康恢复。
