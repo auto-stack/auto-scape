@@ -694,6 +694,8 @@ pub enum ShellAction {
     BrowsingOpen,
     BrowsingClear(String),
     BrowsingCancel,
+    /// PLAN-019：等到任何一次清除报告到达，供脚本在结果落定后收尾。
+    BrowsingWaitReport,
     DownloadWait { step: String, size: Option<u64> },
     FocusAddressBar,
     FocusWebView,
@@ -2537,6 +2539,7 @@ impl AutoscapeHost {
                     .as_ref()
                     .is_some_and(|f| substr == "*" || f.message.contains(substr.as_str()))
             }
+            ShellAction::BrowsingWaitReport => self.browsing_report.is_some(),
             ShellAction::DownloadWait { step, size } => {
                 #[cfg(windows)]
                 {
@@ -2694,6 +2697,7 @@ impl AutoscapeHost {
                 self.cancel_browsing_clear();
                 Ok(())
             }
+            ShellAction::BrowsingWaitReport => Ok(()),
             ShellAction::DownloadWait { .. } => Ok(()),
             ShellAction::DownloadAnswer(accept) => {
                 #[cfg(windows)]

@@ -509,10 +509,11 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                 let sub = rest.first().copied().unwrap_or("");
                 match sub {
                     "open" => ShellAction::BrowsingOpen,
+                    "wait-report" => ShellAction::BrowsingWaitReport,
                     "cancel" => ShellAction::BrowsingCancel,
                     kind @ ("cookies" | "storage" | "cache") => ShellAction::BrowsingClear(kind.to_owned()),
                     _ => {
-                        eprintln!("auto-scape: browsing needs open|cookies|storage|cache|cancel: {part}");
+                        eprintln!("auto-scape: browsing needs open|cookies|storage|cache|cancel|wait-report: {part}");
                         std::process::exit(2);
                     }
                 }

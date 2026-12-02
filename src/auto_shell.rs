@@ -1031,6 +1031,7 @@ impl AutoShellRuntime {
             | ShellAction::BrowsingOpen
             | ShellAction::BrowsingClear(_)
             | ShellAction::BrowsingCancel
+            | ShellAction::BrowsingWaitReport
             | ShellAction::FocusWebView
             | ShellAction::ResizeWindow { .. }
             | ShellAction::WebViewCrashRenderer

@@ -333,7 +333,7 @@ fn p019_v01_clearing_one_site_keeps_another_signed_in() {
     // A and the same-host other port write cookies; B writes its own; A is
     // then cleared; B and the other port report what they still have.
     let script = format!(
-        "1:open:{},2:wvwait:Site alpha,         4:open:{},5:wvwait:Site bravo,         7:open:{},8:wvwait:Site charlie,         10:open:{},11:wvwait:Site alpha,         13:browsing:open,15:browsing:cookies,         21:open:{},22:wvwait:*,         25:open:{},26:wvwait:*,         29:open:{},30:wvwait:*",
+        "1:open:{},2:wvwait:Site alpha,4:open:{},5:wvwait:Site bravo,7:open:{},8:wvwait:Site charlie,         10:open:{},11:wvwait:Site alpha,13:browsing:open,15:browsing:cookies,16:browsing:wait-report,         19:open:{},20:wvwait:*,23:open:{},24:wvwait:*,27:open:{},28:wvwait:*",
         a.url("/page"),
         b.url_as("localhost", "/page"),
         a_other_port.url("/page"),
@@ -377,7 +377,7 @@ fn p019_v02_site_storage_is_port_exact() {
     let a_second = spawn_site("delta");
     let home = tempfile::Builder::new().prefix("p019-store-").tempdir().unwrap();
     let script = format!(
-        "1:open:{},2:wvwait:Site alpha,4:open:{},5:wvwait:Site delta,         7:open:{},8:wvwait:Site alpha,11:browsing:open,14:browsing:storage,         20:open:{},21:wvwait:*",
+        "1:open:{},2:wvwait:Site alpha,4:open:{},5:wvwait:Site delta,         7:open:{},8:wvwait:Site alpha,11:browsing:open,14:browsing:storage,15:browsing:wait-report,         20:open:{},21:wvwait:*",
         a.url("/page"),
         a_second.url("/page"),
         a.url("/page"),
@@ -407,7 +407,7 @@ fn p019_v02_disk_cache_is_cleared_separately_from_site_data() {
     // its own entry (no site scope), then the asset is requested once more.
     // The page itself carries a title to wait on and loads the cacheable asset.
     let script = format!(
-        "1:open:{},2:wvwait:Site echo,5:open:{},6:wvwait:Site echo,         9:browsing:open,12:browsing:cache,20:open:{},21:wvwait:Site echo",
+        "1:open:{},2:wvwait:Site echo,5:open:{},6:wvwait:Site echo,         9:browsing:open,12:browsing:cache,13:browsing:wait-report,20:open:{},21:wvwait:Site echo",
         site.url("/page"),
         site.url("/page"),
         site.url("/page"),
