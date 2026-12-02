@@ -3380,7 +3380,7 @@ pub fn sync_on_ui_thread(
                 state.outcomes.push_back(WebViewOutcome::BrowsingDataReport(
                     crate::browsing_data::ClearReport {
                         id: request.id,
-                        site: request.site.clone(),
+                        scope: request.scope.clone(),
                         results: vec![crate::browsing_data::CategoryResult {
                             kind: request.kinds[0],
                             outcome: crate::browsing_data::Outcome::NotAvailable,

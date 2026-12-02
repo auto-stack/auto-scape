@@ -121,12 +121,12 @@ fn finish(generation: u64, request: ClearRequest, result: CategoryResult) {
             "event": "cleared",
             "request_id": request.id,
             "kind": request.kinds[0],
-            "site": request.site,
+            "scope": request.scope,
             "outcome": result.outcome,
             "removed": result.removed,
             "kept": result.kept,
         }));
-        let report = ClearReport { id: request.id, site: request.site, results: vec![result] };
+        let report = ClearReport { id: request.id, scope: request.scope.clone(), results: vec![result] };
         state.browsing_data.report = Some(report);
         state.browsing_data.active = None;
     });
@@ -160,8 +160,10 @@ fn clear_own_cookies(webview: &ICoreWebView2, generation: u64, request: ClearReq
     let Ok(manager) = (unsafe { webview.cast::<ICoreWebView2_2>().and_then(|wv| wv.CookieManager()) }) else {
         return failed(generation, request, "WebView2 版本不支持 Cookie 管理");
     };
-    let uri = HSTRING::from(site_uri(&request.site));
-    let site = request.site.clone();
+    let Some(site) = request.scope.site().cloned() else {
+        return failed(generation, request, "Cookie 清除需要站点范围");
+    };
+    let uri = HSTRING::from(site_uri(&site));
     let done = Rc::new(RefCell::new(Some((generation, request.clone(), manager.clone()))));
     let sink = done.clone();
     let handler = GetCookiesCompletedHandler::create(Box::new(move |status, list| {
@@ -220,7 +222,7 @@ fn clear_own_cookies(webview: &ICoreWebView2, generation: u64, request: ClearReq
 fn clear_site_storage(webview: &ICoreWebView2, generation: u64, request: ClearRequest) {
     let params = HSTRING::from(
         serde_json::json!({
-            "origin": request.site.origin(),
+            "origin": request.scope.site().map(SiteScope::origin).unwrap_or_default(),
             "storageTypes": "local_storage,indexeddb",
         })
         .to_string(),

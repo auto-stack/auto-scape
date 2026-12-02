@@ -389,7 +389,12 @@ fn p019_v02_site_storage_is_port_exact() {
     let report = &probe(&run)["browsing_data_report"];
     assert_eq!(report["results"][0]["kind"], "site_storage");
     assert_eq!(report["results"][0]["outcome"], "cleared", "{}", serde_json::to_string(report).unwrap_or_default());
-    assert_eq!(report["site"]["port"].as_u64(), Some(u64::from(a.port)), "the report names the exact origin");
+    assert_eq!(
+        report["scope"]["site"]["port"].as_u64(),
+        Some(u64::from(a.port)),
+        "the report names the exact origin: {}",
+        serde_json::to_string(report).unwrap_or_default()
+    );
     eprintln!("p019_v02 elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 }
 
@@ -413,6 +418,7 @@ fn p019_v02_disk_cache_is_cleared_separately_from_site_data() {
     let report = &probe(&run)["browsing_data_report"];
     assert_eq!(report["results"][0]["kind"], "disk_cache");
     assert_eq!(report["results"][0]["outcome"], "cleared", "{}", serde_json::to_string(report).unwrap_or_default());
+    assert_eq!(report["scope"], "profile", "the cache is a profile operation, not a site's");
     // A cleared cache means the third page load was served again: the page
     // itself is not cached here, but the profile cache no longer answers.
     assert!(site.count("/page") >= 3, "the page was loaded again after the cache clear: {:?}", site.log.lock().unwrap());

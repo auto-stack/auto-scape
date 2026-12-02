@@ -133,17 +133,36 @@ pub struct CategoryResult {
     pub reason: String,
 }
 
+/// What an operation acts on: one site, or the whole profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearScope {
+    Site(SiteScope),
+    /// The disk cache of the current WebView2 profile; no site applies.
+    Profile,
+}
+
+impl ClearScope {
+    /// The site, when the operation has one.
+    pub fn site(&self) -> Option<&SiteScope> {
+        match self {
+            Self::Site(site) => Some(site),
+            Self::Profile => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearRequest {
     pub id: i32,
-    pub site: SiteScope,
+    pub scope: ClearScope,
     pub kinds: Vec<DataKind>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearReport {
     pub id: i32,
-    pub site: SiteScope,
+    pub scope: ClearScope,
     pub results: Vec<CategoryResult>,
 }
 

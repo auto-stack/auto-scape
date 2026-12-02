@@ -2289,20 +2289,21 @@ impl AutoscapeHost {
             return;
         }
         self.browsing_error.clear();
-        let site = match (kind, self.browsing_site.clone()) {
-            (crate::browsing_data::DataKind::DiskCache, some) => some.unwrap_or_else(|| crate::browsing_data::SiteScope {
-                scheme: String::new(),
-                host: String::new(),
-                port: None,
-            }),
-            (_, Some(site)) => site,
+        let scope = match (kind, self.browsing_site.clone()) {
+            // The cache belongs to the whole profile; no site is implied.
+            (crate::browsing_data::DataKind::DiskCache, _) => crate::browsing_data::ClearScope::Profile,
+            (_, Some(site)) => crate::browsing_data::ClearScope::Site(site),
             (_, None) => {
                 self.browsing_error = "没有可清除的站点".to_owned();
                 return;
             }
         };
         self.browsing_next_id = self.browsing_next_id.wrapping_add(1).max(1);
-        self.browsing_pending = Some(crate::browsing_data::ClearRequest { id: self.browsing_next_id, site, kinds: vec![kind] });
+        self.browsing_pending = Some(crate::browsing_data::ClearRequest {
+            id: self.browsing_next_id,
+            scope,
+            kinds: vec![kind],
+        });
     }
 
     pub fn cancel_browsing_clear(&mut self) {
@@ -2320,9 +2321,9 @@ impl AutoscapeHost {
                 return;
             };
             // The page may have changed while the dialog was open.
-            let still_same = match pending.kinds[0] {
-                crate::browsing_data::DataKind::DiskCache => true,
-                _ => self.browsing_site.as_ref() == Some(&pending.site),
+            let still_same = match pending.scope.site() {
+                None => true,
+                Some(site) => self.browsing_site.as_ref() == Some(site),
             };
             if !still_same {
                 self.browsing_pending = None;
