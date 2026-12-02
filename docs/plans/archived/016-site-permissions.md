@@ -163,3 +163,7 @@ T-01 使用 `webview2-com 0.39.1`、Evergreen Runtime `158.0.4370.45`。`pwsh -F
 ## 10. 待澄清事项
 
 T-01 已完成。AutoOS 同窗与远程应用授权各走独立实施。AutoOS 组合发布前置条件于 2026-12-02 核实。远端 `main` 为 `cdb4883`，尚无 AutoScape gitlink；本地已有 108 个待发布提交，健康闸门发现 24 个既有子模块未初始化。组合发布待基线及子模块健康恢复。
+
+2026-12-02 复核：上述前置已解除。`git ls-remote origin refs/heads/main` 为 `7233348de03c82bf33f1523c7e158ee5af238123`（`chore(apps): pin AutoScape PLAN-016 website permissions`），`git ls-tree origin/main apps/auto-scape` 的 gitlink 为 `6705b3035ae64e44ed35138abc94ccceb3d5a0ba`，与本仓远端 `main` 一致；`apps/auto-scape` 检出停在该提交。AutoOS 本地 `main` 的未初始化子模块为 0，超前的 3 个提交（`15e74dd`、`fae0ba9`、`1f8c0d7`）属 PLAN-064 与 Autonix 安装计划，gitlink 仍为 `6705b30`，不涉及本计划。本计划无遗留。
+
+2026-12-02 · stage: goal | plan_id: PLAN-016 | plan_revision: r1 | round: 7 | from: user | to: done | status: archived | outcome: pass | worktree: D:/autostack/auto-scape | commit: a6f7959f2ee2e2527cd27422c0f8bb3a0b168d3f | composition: AutoOS 远端 `main` `7233348de03c82bf33f1523c7e158ee5af238123` 已 pin `6705b30`，详见 §10 | next: done。017、018 为独立草案。
