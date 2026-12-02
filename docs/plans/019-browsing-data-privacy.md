@@ -117,8 +117,17 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen，依�
     单元（`cargo test --locked --offline -j 6 --lib browsing_data`）：4/4（`p019_v05_*`）：作用域解析只接受 HTTP(S) 主机、端口与主机构成不同来源、只有主机独占 Cookie 属于本站、站点操作永不含 profile 缓存。
   - 回归（`plan-artifacts/auto-scape/plan-019/regress-1.log`，SHA-256 `c516c783ae6f4fb11621f89327bd2808e396ea7f2e1e6af341d35bcce8b4911d`）：站点权限 12/13（`revoking_from_settings_reprompts_the_site` 是 017 已记录的临界用例）、浏览历史 14/14、Windows 浏览 MVP 7/7、Auto 外壳 9/10（`p001_v06_auto_os_desktop_protocol_launch` 在 97% 负载下 adopt 超时，复跑一次通过）。
   - 一并修正的过期断言：`p001_v03_seven_regions_narrow_shortcuts_and_focus` 的菜单按钮数（9→10）与分隔线数（2→3）。该断言自 016 加入「站点权限」后就未更新，017 已记录其在基线 `0475f0d` 上同样失败；本次按当前真实菜单更新，并注明两个条件入口只在可挂 WebView 时出现。
-- [ ] T-04 复审核对实际清除范围
+- [x] T-04 复审核对实际清除范围
   - owner_stage: review。依赖 T-03。按冻结版本复核真实数据、故障负控和规范差量。AC-04。
+  - 证据（2026-12-02，复审基线 `02eea66`）：
+    - 对照引擎能力复核 SD-01 的三个边界，均与代码一致：Cookies 逐条按主机删除、共享域保留并报告；存储经 `Storage.clearDataForOrigin` 按来源（含端口）；缓存经 `Profile2::ClearBrowsingData(DISK_CACHE)` 按 profile。
+    - 复审发现并修复两处：
+      1. 缓存请求原以空 `SiteScope` 占位，报告与证据会出现 `://` 这种无意义来源，界面可能把 profile 级操作说成某个站点的。改为显式 `ClearScope::{Site, Profile}`，报告与证据直接说明作用域；测试断言 `scope == "profile"`。
+      2. 用例以固定 tick 数等待异步结果，机器有负载时会拖到 10 秒以上（实测 10.57 / 12.86 秒）或报告未到就收尾（缓存用例 `report` 为 `null`）。新增 `browsing:wait-report` 等待动作，用例改为等引擎答复再收尾，7 例降到 7.13–8.84 秒。
+    - 复查测试钩子：`set_browsing_site_for_test` 与 `pending_webview_commands_for_test` 只服务于"无引擎时的作用域规则"，真实清除仍走 `AutoscapeHost` 到 `WebViewCommand` 到引擎的同一路径，未绕过。
+    - 最终用例（`cargo test --locked --offline -j 6 --test autoscape_browsing_data -- --test-threads=1 --nocapture`，`02eea66`，开跑负载 49%）：7/7，56.71 秒。日志 `plan-artifacts/auto-scape/plan-019/int-7.log`，SHA-256 `af195cd4a506e4597a3adc44a2b922739d92b534a89f140b49b922df2538ec72`。逐例：V-01 8.84、缓存 8.44、存储 7.13、未确认 7.80、确认与取消 7.98、菜单入口 8.05、导航失效 8.36 秒。
+    - 规范：`docs/specs/auto-shell.md` SHA-256 `9384f8a42d277236984b0db18ce7283ee60111ce723eb268dbe3ef58762303d1`，只陈述已验能力。
+    - 未覆盖（如实记录）：从屏幕真实点击三点菜单的路径未验（本会话桌面不交付鼠标输入，与 017 同因）；共享域 Cookie 的保留分支只由单元测试覆盖，未在真窗构造父域 Cookie。
 - [ ] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实现、规范和实际验证边界，同步 ASE 路线并收尾专属工作树。AC-05。
 
@@ -131,6 +140,8 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen，依�
 2026-12-02 · stage: work | plan_id: PLAN-019 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-019/auto-scape | branch: codex/plan-019-dev | base_commit: 109d488 | code_commit: ec7b29e | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01–T-03 | evidence: §8，7/7 集成 + 4/4 单元 | blockers: 无产品阻塞 | next_responsible_role: review
 
 2026-12-02 · stage: work | scope: 真实鼠标输入 | outcome: 未验证 | detail: 本会话桌面不交付真实鼠标输入，菜单入口由进程内真实 `AutoShellRuntime` 帧驱动按钮消息、数据清除由真进程加真引擎验证；从屏幕真实点击三点菜单的路径与 017 同因未验。
+
+2026-12-02 · stage: review | review_scope: final | plan_id: PLAN-019 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-019/auto-scape | branch: codex/plan-019-dev | reviewed_commit: 02eea66 | base_commit: 109d488 | dependency_revisions: §8 固定 | spec_inputs: `docs/specs/auto-shell.md` SHA-256 `9384f8a42d277236984b0db18ce7283ee60111ce723eb268dbe3ef58762303d1` | acceptance_results: AC-01 pass、AC-02 pass、AC-03 pass、AC-04 pass | findings: 两处已在复审中修复（缓存作用域占位、用例计时） | next: merge
 
 ## 10. 待澄清事项
 
