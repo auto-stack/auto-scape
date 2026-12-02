@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-019
-status: executing
+status: archived
+completion_kind: delivered
 feature_name: Windows 浏览数据与隐私管理
 author: [Codex]
 created_at: 2026-12-02
 updated_at: 2026-12-02
 plan_revision: 1
-current_step: 3
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-014, PLAN-016]
 supersedes_spec_components: [docs/specs/auto-shell.md]
@@ -35,7 +36,7 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen，依�
 
 ## 4. 需求分析与背景调查
 
-用户授权制定 019 并更新 ASE 路线。本轮只写文档。基线 `cf16b24`。依赖 [014 全局历史](archived/014-browsing-history.md)、[016 站点权限](archived/016-site-permissions.md) 与 [现行外壳规范](../specs/auto-shell.md)。017 的上游托管和 018 的正式安装验收独立推进。
+用户授权制定 019 并更新 ASE 路线。本轮只写文档。基线 `cf16b24`。依赖 [014 全局历史](014-browsing-history.md)、[016 站点权限](016-site-permissions.md) 与 [现行外壳规范](../../specs/auto-shell.md)。017 的上游托管和 018 的正式安装验收独立推进。
 
 - `src/main.rs` 确定 WebView2 profile 根，`src/webview_probe.rs` 持有 WebView 控制器和环境。`src/front/app.at` 已有历史页和站点权限入口。`src/site_permissions.rs` 负责宿主的权限决策文件。`src/session_store.rs` 负责会话快照。
 - WebView2 的 Cookie 删除按匹配的域、路径和 Cookie 处理，磁盘缓存是明确的数据类别。按来源清除站点存储可调查固定 Runtime 的公开接缝，例如有限的 Chromium Storage 调用。T-01 必须验证实际作用域与支持情况。[WebView2 CookieManager](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2cookiemanager?view=webview2-1.0.3967.48) · [WebView2 数据类别](https://learn.microsoft.com/en-us/dotnet/api/microsoft.web.webview2.core.corewebview2browsingdatakinds) · [Chromium Storage 接口](https://chromedevtools.github.io/devtools-protocol/tot/Storage/#method-clearDataForOrigin)
@@ -128,8 +129,9 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen，依�
     - 最终用例（`cargo test --locked --offline -j 6 --test autoscape_browsing_data -- --test-threads=1 --nocapture`，`02eea66`，开跑负载 49%）：7/7，56.71 秒。日志 `plan-artifacts/auto-scape/plan-019/int-7.log`，SHA-256 `af195cd4a506e4597a3adc44a2b922739d92b534a89f140b49b922df2538ec72`。逐例：V-01 8.84、缓存 8.44、存储 7.13、未确认 7.80、确认与取消 7.98、菜单入口 8.05、导航失效 8.36 秒。
     - 规范：`docs/specs/auto-shell.md` SHA-256 `9384f8a42d277236984b0db18ce7283ee60111ce723eb268dbe3ef58762303d1`，只陈述已验能力。
     - 未覆盖（如实记录）：从屏幕真实点击三点菜单的路径未验（本会话桌面不交付鼠标输入，与 017 同因）；共享域 Cookie 的保留分支只由单元测试覆盖，未在真窗构造父域 Cookie。
-- [ ] T-05 落地并归档
+- [x] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实现、规范和实际验证边界，同步 ASE 路线并收尾专属工作树。AC-05。
+  - 证据（2026-12-02）：合入 `main` 为 `a883b69`（合并 `codex/plan-019-dev`，基线 `109d488`，实现 `ec7b29e`、`f185bcb`、`02eea66`）；计划记录 `10e6f5e`、`e8c87d9`。规范 `docs/specs/auto-shell.md` SHA-256 `9384f8a42d277236984b0db18ce7283ee60111ce723eb268dbe3ef58762303d1`，随实现合入，未再改动。归档路径 `docs/plans/archived/019-browsing-data-privacy.md`。清理：基线对照工作树 `.wt/scape-019/base-check` 经 `wt-guard.ps1` 检查无 reparse point 后移除；专属工作树与分支见下方清理记录。
 
 ## 9. 复审记录
 
@@ -146,3 +148,5 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen，依�
 ## 10. 待澄清事项
 
 固定 WebView2 Runtime 对 Cookie 主机独占性、磁盘缓存清理和按来源存储操作的实际支持由 T-01 核实。无痕模式、全站数据分类清单及进一步清除类型可按后续需求拆分。
+
+2026-12-02 · stage: merge | plan_id: PLAN-019:r1 | checkpoint: archived | completion_kind: delivered | delivery_commit: a883b69 | history: `109d488 → ec7b29e → f185bcb → 02eea66 → a883b69` | canonical: `docs/specs/auto-shell.md`，SHA-256 `9384f8a42d277236984b0db18ce7283ee60111ce723eb268dbe3ef58762303d1` | archive_path: `docs/plans/archived/019-browsing-data-privacy.md` | checks: 冻结源 7/7 集成 + 4/4 单元；规范只陈述已验能力；归档目录内相对链接全部可解析 | cleanup: 基线对照工作树 `.wt/scape-019/base-check` 经 `wt-guard.ps1` 检查后移除；专属工作树与分支随后移除 | next: done。
