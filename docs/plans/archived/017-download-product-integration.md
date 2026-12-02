@@ -7,7 +7,7 @@ author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-03
 plan_revision: 2
-current_step: 7
+current_step: 8
 total_steps: 8
 depends_on: [PLAN-015]
 supersedes_spec_components: [docs/specs/browser-download-handoff.md, docs/specs/auto-shell.md]
@@ -233,9 +233,9 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
   - owner_stage: review。独立上下文核对冻结实现、真实服务结果与规范增量。绑定 AC-06。
   - 首轮（2026-12-03，`004fc4d` / `b1f8b7b` / `e5f0084`）：`needs_fix`（`P017-REV-01..04`）。
   - 第二轮（2026-12-03，`e470f10` / `8f3e0ed` / `e5f0084`）：`pass`（全部缺陷闭合，独立复跑全部通过且新用例完整挂钟时间均 `<=10.000s`，规范增量与实现一致）。
-- [ ] T-08 落地并归档
+- [x] T-08 落地并归档
   - owner_stage: merge。归档实际交付范围、版本和规范，收尾专属工作树。绑定 AC-07。
-  - `prepared` / `landed` / `canonical_verified` / `archived` 已于 2026-12-03 完成（见 §9 合并回执）；`cleaned`（工作树与 `plan-artifacts/auto-scape/plan-017/` 清理）随即执行。
+  - `prepared` / `landed` / `canonical_verified` / `archived` / `cleaned` 全部于 2026-12-03 验证完成（见 §9 合并回执）。
 
 ### r1 记录（截至 2026-12-03，保留为历史）
 
@@ -323,7 +323,7 @@ r1 的目标是「AutoGet 下载交接的界面与生产验收」。以下为 r1
   - `auto-scape` `main` = `8f550a637061f19685aae5d4ebd836e834a76c49` (rebased onto `c72b66c`; `git range-diff adb7370..e470f10 c72b66c..8f550a6`: `1: 2d22eba = 1: daa2d65`, `2: bec1b87 = 2: 28168d2`, `3: e470f10 = 3: 8f550a6`).
 - `canonical_verified`: landed spec & lockfile hashes on default branches matched reviewed artifacts byte-for-byte before archive-link update (`browser-download-handoff.md` `5379761f…`, `browser-downloads.md` `ee9d7536…`, `auto-shell.md` `84e82709…`, `Cargo.lock` `b40100df…`, `auto-get/docs/specs/download-center-and-featurepack.md` `6f1c5836…`); archive commit updates the three `../plans/017-…` references to `../plans/archived/017-…`.
 - `archived`: `docs/plans/archived/017-download-product-integration.md` committed on `main`; PLAN-018 commit `6276efb9b4085044279ce0dc4cd9aa5daf94c1a2` preserved on branch `codex/plan-018-dev`.
-- `cleaned`: pending immediate worktree/branch/plan-artifacts cleanup.
+- `cleaned`: fresh `wt-guard.ps1` clean across all three worktrees and group `D:/autostack/.wt/scape-017`; removed worktrees `auto-get`/`auto-os`/`auto-scape`, upstream mirror clones, group directory `D:/autostack/.wt/scape-017`, and merged `codex/plan-017-dev` branches in all three repos (confirmed `codex/plan-018-dev` intact at `6276efb9b4085044279ce0dc4cd9aa5daf94c1a2`); deleted `D:/autostack/plan-artifacts/auto-scape/plan-017/` (98 files, 50,449,657 bytes) and refreshed `D:/autostack/plan-artifacts/.retention/policy.json` at `2026-12-03T05:12:58+08:00` (`holds: []`). Final spec hashes after archive-link normalization: `docs/specs/browser-downloads.md` `65b608919e3edd5c4d99fd2d19a6e8f7bf361e0485d6093584b19213ecaab221`, `docs/specs/browser-download-handoff.md` `5739feb14b36eabf9872e10a4d02f2bf0a35941df2f4b7b54ce74fa41b78ddf6`, `docs/specs/auto-shell.md` updated for PLAN-017/PLAN-019 archived links.
 
 2026-12-03 · stage: review | review_scope: final | reviewer_identity/limitations: independent subagent context (read-only repair re-review round 2; real ui-desktop.exe window launch/focus and physical SendInput clicks remain declared unverified desktop boundaries) | plan_id: PLAN-017 | plan_revision: r2 | outcome: pass | worktree_path: D:/autostack/.wt/scape-017/auto-scape (plus D:/autostack/.wt/scape-017/auto-get, D:/autostack/.wt/scape-017/auto-os) | branch: codex/plan-017-dev | reviewed_commit: auto-scape e470f10997d5cce3d5f26817eca138885a0e1e1c / auto-get 8f3e0eda63523682affabd4dcb7dc87aaf6efb6a / auto-os e5f00841fa315466468f9711b45ebcb097e93ada | base_commit: auto-scape adb7370beae69570a31aea604425f183d2475bbe / auto-get c3ff7e2d1ab3967106159c5e24086f22eb4e358c / auto-os bcb15f3e6c87367310ca09ba543cae270ea55f25 | dependency_revisions: upstreams.json (auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6; Cargo.lock b40100df605f9b15318df9569b82e190a8a53a59a6c16374555b606a530f322b; staged downloads-service.exe 99a2dc7ea0e1581d574b7c737ba90f41cb8d69158be101e16c838ce8620979fd) | spec_inputs: SD-01 browser-download-handoff.md (5379761f65645791d59205755319a6340df02e59d65e2ec1be97e847f2ab17f1) / SD-02 browser-downloads.md (ee9d75364fbd667ad5f7dc5cace142de2562099f4a18a1949df9afa0d8db7d0d) / SD-03 auto-shell.md (84e827093a37fd2c76c992777a51e5c14a982c4f167b71609833a37ac2fc6c45) / auto-get download-center-and-featurepack.md (6f1c58361f1c7339649c24a2ec4146df8343b4e14976f270f97e92bef4adcb2e) | acceptance_results: AC-01 pass, AC-02 pass, AC-03 pass, AC-04 pass, AC-05 pass, AC-06 pass (AC-07 pending merge T-08) | pending_closeout_gates: T-08 merge/archive of auto-get (8f3e0ed), auto-os (e5f0084) and auto-scape (e470f10) into their main branches, folding durable evidence into archived Plan, deleting plan-artifacts/auto-scape/plan-017/, and cleaning up .wt/scape-017/* while preserving codex/plan-018-dev (6276efb) | findings: none blocking (P017-REV-01..04 all closed; non-blocking note: src/downloads.rs:417 step_all_in_order lacks #[cfg(test)] causing a benign dead_code warning while on_tick() runs the identical loop) | evidence: independent session replays (machine idle, 0s wait) auto-get --lib canceling_a_paused_or_queued_task_drops_in_memory_request_headers 1/1 (0.08s, wall 0.346s), auto-get test_service.py RequestHeaderTests 3/3 (0.533s, wall 0.668s, debug exe 2c2a5270…), auto-scape --lib p017_ 13/13 (0.49s) + autoscape_auto_shell p017_v03 1/1 (3.08s, wall 4.905s), autoscape_downloads_view p017_v03_ (5.74s) + p017_v04_ (4.60s) 2/2 (suite 10.42s, wall 11.178s); reused frozen logs frozen-e470f10-downloads.log (47c87a1b…, 7/7 sum 33.35s vs suite 33.62s, all 3.02s–6.20s <=10s), frozen-e470f10.log (704c037a…), frozen-e470f10-browsing.log (136f23d8…), autoget-lib-8f3e0ed.log (2d2e1b6d…), autoget-svc-8f3e0ed.log (1897472d…) | next: merge (set status to reviewed, mark T-07 done, proceed to T-08)
 
