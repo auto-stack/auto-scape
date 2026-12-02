@@ -37,6 +37,21 @@ pub fn fixture_root(resources: &Path) -> PathBuf {
     resources.join("ase-m0").join("fixtures")
 }
 
+/// Resolves the Gallery fixture root with explicit precedence:
+/// CLI `--fixture-root` > env `ASE_M0_TEXT_ROOT` > installed `resources/ase-m0/fixtures`.
+pub fn resolve_fixture_root_precedence(
+    cli: Option<PathBuf>,
+    env_override: Option<String>,
+    resources: Option<&Path>,
+) -> Option<PathBuf> {
+    cli.or_else(|| {
+        env_override
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    })
+    .or_else(|| resources.map(fixture_root))
+}
+
 pub fn todo_project(resources: &Path) -> PathBuf {
     resources.join("ui").join("013-todo")
 }
@@ -105,5 +120,27 @@ mod tests {
         assert_eq!(fixture_root(root), PathBuf::from(r"D:\Apps\AutoScape\resources\ase-m0\fixtures"));
         assert_eq!(todo_project(root), PathBuf::from(r"D:\Apps\AutoScape\resources\ui\013-todo"));
         assert!(version_text().starts_with("auto-scape "));
+    }
+
+    #[test]
+    fn p018_fixture_root_precedence_prefers_cli_and_env_over_resources() {
+        let res = Path::new(r"D:\Apps\AutoScape\resources");
+        assert_eq!(
+            resolve_fixture_root_precedence(
+                Some(PathBuf::from(r"C:\cli")),
+                Some(r"C:\env".to_string()),
+                Some(res),
+            ),
+            Some(PathBuf::from(r"C:\cli"))
+        );
+        assert_eq!(
+            resolve_fixture_root_precedence(None, Some(r"C:\env".to_string()), Some(res)),
+            Some(PathBuf::from(r"C:\env"))
+        );
+        assert_eq!(
+            resolve_fixture_root_precedence(None, Some("   ".to_string()), Some(res)),
+            Some(PathBuf::from(r"D:\Apps\AutoScape\resources\ase-m0\fixtures"))
+        );
+        assert_eq!(resolve_fixture_root_precedence(None, None, None), None);
     }
 }

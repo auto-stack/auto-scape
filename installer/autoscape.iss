@@ -3,6 +3,7 @@
 ;   PayloadDir      the staged payload (auto-scape.exe and resources/)
 ;   AppVersion      numeric, "0.1.0.0"
 ;   SourceRevision  the full source revision
+;   SourceShort     the 12-character short revision
 ;   OutputDir       where the installer is written
 ;
 ; Per user, no administrator: the program goes to %LOCALAPPDATA%\Programs\AutoScape
@@ -16,6 +17,9 @@
 #endif
 #ifndef SourceRevision
   #define SourceRevision "unknown"
+#endif
+#ifndef SourceShort
+  #define SourceShort SourceRevision
 #endif
 #ifndef PayloadDir
   #define PayloadDir "..\dist\payload"
@@ -34,26 +38,33 @@
 AppId={{8E0C4B62-6B1E-4E7B-9B3A-2C1D5A0F9E41}
 AppName=AutoScape
 AppVersion={#AppVersion}
-AppVerName=AutoScape {#AppVersion} ({#SourceRevision})
+AppVerName=AutoScape {#AppVersion} ({#SourceShort})
 AppPublisher=Auto Stack
 DefaultDirName={localappdata}\Programs\AutoScape
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#OutputDir}
-OutputBaseFilename=AutoScapeSetup-{#AppVersion}-{#SourceRevision}
+OutputBaseFilename=AutoScapeSetup-{#AppVersion}-{#SourceShort}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
+SetupLogging=yes
 UninstallDisplayName=AutoScape {#AppVersion}
 VersionInfoVersion={#AppVersion}
+VersionInfoDescription=AutoScape {#AppVersion} ({#SourceRevision})
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+; Replace bundled resources cleanly on upgrade so removed files do not linger.
+Type: filesandordirs; Name: "{app}\resources"
 
 [Files]
 Source: "{#PayloadDir}\auto-scape.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -66,59 +77,108 @@ Name: "{autodesktop}\AutoScape"; Filename: "{app}\auto-scape.exe"; Tasks: deskto
 [Run]
 Filename: "{app}\auto-scape.exe"; Description: "{cm:LaunchProgram,AutoScape}"; Flags: nowait postinstall skipifsilent
 
+[UninstallDelete]
+; Remove any leftover directories inside the install tree; user data stays in
+; %USERPROFILE%\.config\autoos\apps\autoscape outside {app}.
+Type: filesandordirs; Name: "{app}\resources"
+
 [Code]
 const
-  Webview2Key32 = 'Software\Microsoft\EdgeUpdate\Clients\' + '{#Webview2Client}';
-  Webview2Key64 = 'Software\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + '{#Webview2Client}';
+  Webview2Key = 'Software\Microsoft\EdgeUpdate\Clients\' + '{#Webview2Client}';
   VcRuntimeKey = 'Software\Microsoft\VisualStudio\14.0\VC\Runtimes\x64';
 
-// A runtime counts as present when its version value is set and not 0.0.0.0.
-function Installed(const Key32, Key64: String): Boolean;
+function HasWebView2Version(const RootKey: Integer): Boolean;
 var
   Value: String;
 begin
-  Result := False;
-  if RegQueryStringValue(HKLM, Key64, 'pv', Value) or RegQueryStringValue(HKLM, Key32, 'pv', Value) or
-     RegQueryStringValue(HKCU, Key32, 'pv', Value) then
-    Result := (Value <> '') and (Value <> '0.0.0.0') and (Value <> '0.0.0');
+  Result := RegQueryStringValue(RootKey, Webview2Key, 'pv', Value) and
+            (Value <> '') and (Value <> '0.0.0.0') and (Value <> '0.0.0');
 end;
 
-// Downloads a Microsoft bootstrapper and runs it quietly. Returns False when
-// the user declines or the download fails; the setup goes on and the app
-// names what is missing.
-function InstallRuntime(const Title, Url, FileName, Arguments: String): Boolean;
+// Microsoft Edge WebView2 Evergreen detection: HKLM (32/64-bit views) or HKCU.
+function WebView2Installed(): Boolean;
+begin
+  Result := HasWebView2Version(HKLM32) or
+            HasWebView2Version(HKLM64) or
+            HasWebView2Version(HKCU);
+end;
+
+// Visual C++ 2019/2022 Redistributable (x64) supplies VCRUNTIME140.dll and
+// VCRUNTIME140_1.dll (introduced in 14.20). Check registry DWORDs first, then
+// fall back to the runtime DLLs in System32.
+function VcRuntimeKeyPresent(const RootKey: Integer): Boolean;
+var
+  Installed, Major, Minor: Cardinal;
+begin
+  Result := RegQueryDWordValue(RootKey, VcRuntimeKey, 'Installed', Installed) and
+            (Installed = 1) and
+            RegQueryDWordValue(RootKey, VcRuntimeKey, 'Major', Major) and
+            RegQueryDWordValue(RootKey, VcRuntimeKey, 'Minor', Minor) and
+            ((Major > 14) or ((Major = 14) and (Minor >= 20)));
+end;
+
+function VcRuntimeInstalled(): Boolean;
+begin
+  Result := VcRuntimeKeyPresent(HKLM64) or
+            VcRuntimeKeyPresent(HKLM32) or
+            (FileExists(ExpandConstant('{sys}\vcruntime140.dll')) and
+             FileExists(ExpandConstant('{sys}\vcruntime140_1.dll')));
+end;
+
+// Downloads a Microsoft bootstrapper into {tmp} and runs it. When Elevated is
+// True, ShellExec('runas', ...) requests UAC elevation so a per-user setup can
+// install machine-wide redistributables such as vc_redist.x64.exe.
+function DownloadAndRunRuntime(const Title, Url, FileName, Arguments: String;
+  const Elevated: Boolean): Boolean;
 var
   Path: String;
   Code: Integer;
 begin
   Result := False;
+  if WizardSilent then
+    Exit;
   if MsgBox(Title + ' is required. Download and install it now?', mbConfirmation, MB_YESNO) = IDNO then
     Exit;
   Path := ExpandConstant('{tmp}\') + FileName;
-  DownloadTemporaryFile(Url, FileName, '', nil);
+  try
+    DownloadTemporaryFile(Url, FileName, '', nil);
+  except
+    Log('Failed to download ' + Url + ': ' + GetExceptionMessage);
+    Exit;
+  end;
   if not FileExists(Path) then
     Exit;
-  if Exec(Path, Arguments, '', SW_SHOW, ewWaitUntilTerminated, Code) then
-    Result := (Code = 0) or (Code = 3010);
-end;
-
-function InitializeSetup(): Boolean;
-begin
-  Result := True;
-  if not Installed(Webview2Key32, Webview2Key64) then
-    if not InstallRuntime('The Microsoft Edge WebView2 Runtime', '{#Webview2Setup}',
-        'MicrosoftEdgeWebview2Setup.exe', '/silent /install') then
-      MsgBox('AutoScape is installed, but web pages need the Microsoft Edge WebView2 Runtime.' + #13#10 +
-             'Get it from https://developer.microsoft.com/microsoft-edge/webview2/', mbInformation, MB_OK);
+  if Elevated then begin
+    Result := ShellExec('runas', Path, Arguments, '', SW_SHOW, ewWaitUntilTerminated, Code);
+    if not Result then
+      Log('ShellExec(runas) failed for ' + FileName + ': ' + SysErrorMessage(Code));
+  end else begin
+    if Exec(Path, Arguments, '', SW_SHOW, ewWaitUntilTerminated, Code) then
+      Result := (Code = 0) or (Code = 3010)
+    else
+      Log('Exec failed for ' + FileName + ': ' + SysErrorMessage(Code));
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if not Installed(VcRuntimeKey, VcRuntimeKey) then
-    if not InstallRuntime('The Microsoft Visual C++ 2015-2022 Redistributable', '{#VcRedist}',
-        'vc_redist.x64.exe', '/install /quiet /norestart') then
-      Result := 'AutoScape needs the Microsoft Visual C++ 2015-2022 Redistributable (x64), which could not be installed.';
+  if not VcRuntimeInstalled() then begin
+    DownloadAndRunRuntime('The Microsoft Visual C++ 2015-2022 Redistributable (x64)',
+      '{#VcRedist}', 'vc_redist.x64.exe', '/install /quiet /norestart', True);
+    if not VcRuntimeInstalled() then begin
+      Result := 'AutoScape needs the Microsoft Visual C++ 2015-2022 Redistributable (x64), which could not be installed.' + #13#10 +
+                'Get it from https://aka.ms/vs/17/release/vc_redist.x64.exe and run Setup again.';
+      Exit;
+    end;
+  end;
+  if not WebView2Installed() then begin
+    DownloadAndRunRuntime('The Microsoft Edge WebView2 Runtime',
+      '{#Webview2Setup}', 'MicrosoftEdgeWebview2Setup.exe', '/silent /install', False);
+    if (not WebView2Installed()) and (not WizardSilent) then
+      MsgBox('AutoScape can still be installed, but web pages need the Microsoft Edge WebView2 Runtime.' + #13#10 +
+             'Get it from https://developer.microsoft.com/microsoft-edge/webview2/', mbInformation, MB_OK);
+  end;
 end;
 
 function InitializeUninstall(): Boolean;

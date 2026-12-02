@@ -183,8 +183,11 @@ fn main() {
             eprintln!("auto-scape: cannot locate the profile. Set --config-home <dir>.");
             std::process::exit(2);
         });
-    let fixture_root = fixture_root
-        .or_else(|| resources.as_deref().map(auto_scape::install_layout::fixture_root))
+    let fixture_root = auto_scape::install_layout::resolve_fixture_root_precedence(
+        fixture_root,
+        std::env::var("ASE_M0_TEXT_ROOT").ok(),
+        resources.as_deref(),
+    )
         .or_else(resolve_fixture_root)
         .unwrap_or_else(|| {
             eprintln!("auto-scape: cannot locate the Gallery samples. Set --fixture-root <dir>.");

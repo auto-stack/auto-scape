@@ -165,7 +165,6 @@ fn p018_v01_without_resources_todo_needs_a_compiler() {
     let (tmp, install) = stage("control", false);
     let home = tmp.path().join("home");
     let (output, evidence) = run(&install, &home, "1:open:Todo");
-    let before = &evidence["before_window_close"];
     assert!(
         output.status.success() || output.status.code() == Some(3),
         "exit {:?}\nstderr: {}",
@@ -182,6 +181,7 @@ fn p018_v01_without_resources_todo_needs_a_compiler() {
     assert!(nav_text(&evidence).contains("rustc"), "{}", nav_text(&evidence));
     assert!(evidence["app"]["resources"].is_null());
     eprintln!("p018_v01_control elapsed: {:.2}s", t0.elapsed().as_secs_f64());
+    assert!(t0.elapsed().as_secs_f64() <= 10.0, "{:.2}s", t0.elapsed().as_secs_f64());
 }
 
 #[test]
