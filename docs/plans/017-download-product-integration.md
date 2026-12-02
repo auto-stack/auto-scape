@@ -106,7 +106,17 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     - 测试准备：新工作树需先 `auto-scape.exe --prep-only` 并向被测进程传 `ACE_NODE_DESKTOP_PREPARED_RUSTC`，否则应用启动时自行调用 rustc，页面迟迟不加载。
 - [ ] T-03 消费受管身份并运行正式桌面联验
   - owner_stage: work。依赖 T-02 与 OS082-DAEMON-IDENTITY 的实际交付。按 V-02/03 逐项验真实桌面。AC-02、AC-03。
-  - 阻塞（2026-12-02）。桌面宿主尚未投递 `AUTO_GET_DAEMON_PID`，也未在投递前核对监听进程；本机没有 `fp-policy.json`。托管启动的 AutoScape 目前因缺少担保进程而保持交接关闭。解除条件见 §10。
+  - 进展（2026-12-02，上游交付后）：
+    - **上游已交付**。`auto-ui 56815f55`（PLAN-141 T-02）与 `auto-os c4cbf85d`（T-03）已合入各自主干；`OS082-DAEMON-IDENTITY` 在 `auto-os/docs/plans/DEBTS.md` 记为 closed；`apps.manifest` 的 `auto-get.daemon` 已启用 `"strict_identity": true`。宿主 `osconfig_daemon.rs` 只在核验通过后投递 `AUTO_GET_DAEMON_PID`（键名与 T-02 客户端判据逐字一致），拒绝时经 `host_strip_env` 连地址键一并剔除。
+    - **本机前置已备齐**：`auto-os/apps/auto-get/dist/downloads-service.exe` 由 GET-004 旧件（`373c2871…`，无 `/api/handoff/*`）替换为含路由的 `ef826185…`；`fp_provision_downloads_policy.ps1` 已签发三主体策略，`auto-scape` 主体取得 `handoff_prepare/confirm/get/abandon` 与 `…\Downloads\AutoScape` 作用域；AutoOS 桌面 `ui-desktop.exe` 已按交付版 runtime 重建（`f5fd0a86…`，2m57s）。
+    - **新阻塞（上游接口破坏性变更）**：把 AutoScape 的 pin 升到交付版 AutoUI 后，本仓有三处编译断裂，全部源于 AutoUI 移除了 AutoScape 依赖的公开接口：
+      1. `ui::iced::focus_target::is_input_focused` — 交付版已删除该函数（旧 pin `b5874336` 存在），`browser_shell.rs` 的地址栏焦点判定依赖它。
+      2. `ui::ace_node_desktop::selected_package_view` — 由 `pub` 收窄为 `pub(crate)`（PLAN-1112 `a1ae5117` 引入），`auto_shell.rs` 与 `browser_shell.rs` 依赖它投影 guest 包视图。
+      3. `ui::component::FocusRequest::new` — 由 `pub` 收窄为 `pub(crate)`，`browser_shell.rs` 的聚焦请求依赖它。
+      同时交付版 AutoUI 需要 `auto-lang 69f5f23ad0`（含 `crates/auto-ape`），旧 pin `c2dc31a5` 无法满足。
+    - 这三处是上游对公开面的收缩，不是本仓可以合法绕过的用法问题；在本仓改用未公开入口或复制实现都会绕过接口合同。已把可编译的 pin 恢复为 `b5874336` / `c2dc31a5`，并把写好的受管交接用例停在 `plan-artifacts/auto-scape/plan-017/t03/autoscape_managed_handoff.rs.draft`（SHA-256 `bbc5a523bfb22cab005466bf3aed985ec31b7ccf3524b40797af9f09d5947b6c`），待上游恢复导出后直接启用。
+    - **仍需**：AutoUI 恢复这三个入口的公开导出（或给出等价的公开替代），或由 AutoScape 正式改为新公开面并重新验收。在此之前 T-03 的 V-02/V-03 无法编译执行。
+    - 真实鼠标输入：本次会话桌面为 Active（`UserInteractive=True`），但 `AUTOSCAPE_REAL_INPUT=1` 下 `wvclick` 真实页面点击连续三次未能触发下载（提示窗未出现、交接记录为空），非真实输入路径稳定通过（7.46 秒）。据此仍按未验记录。
 - [ ] T-04 复审产品入口及证据
   - owner_stage: review。依赖 T-03。核真实入口、负控和规范增量。AC-04。
 - [ ] T-05 落地并归档
