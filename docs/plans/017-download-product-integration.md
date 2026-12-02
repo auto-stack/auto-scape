@@ -185,6 +185,15 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
   - 隐身或无痕页面的 Cookie 读取方式。
   - `app://`：AutoOS 桌面宿主是否已有处理；没有则写出地址格式、注册表与激发语义的最小方案，交用户决定由谁实现。
   - 产出：结论表写入本节，决定 V-02、V-05 的判据。绑定 AC-01、AC-05。
+  - 进展（2026-12-03，只读核对）：
+    - 请求上下文（已确认）。`http_api.rs` 的 `Envelope` 没有请求头字段；`engine.rs` 取文件只带自己设置的 `Accept-Encoding` 与续传用的 `Range`/`If-Range`。支持受 Cookie 保护的下载必须改 AutoGet：`Envelope` 与 `SubmitParams` 增加请求头，`engine.rs` 取文件时带上，续传请求同样保留。安全约束：只接受 `Cookie`、`Referer`、`User-Agent`、`Accept` 这类白名单头，不接受调用方任意改写 `Host` 等。
+    - 授权（已确认）。策略由 `auto-os/scripts/fp_provision_downloads_policy.ps1` 签发，主体与操作在该脚本里；`auto-scape` 需要 `submit`、`pause`、`resume`、`cancel`。本机策略文件要在改脚本后重新签发，运行中的服务是否热读策略由 T-04 首次联验时确认。
+    - 图标着色（已确认）。`src/front/app.at` 的按钮已用条件样式着色（窗口菜单打开时菜单按钮为 `bg-accent text-primary`），下载按钮沿同一写法，「进行中」用 `text-primary`。
+    - `app://`（已确认，与设想不同）。现存两套相近但不同的东西：
+      1. AutoUI `ase_browser_shell.rs` 的 `app://<identity>/` 是 AutoScape 地址栏的规则，只认冻结注册表里的身份（Counter、Clock、Gallery、Todo），用途是把 Auto 应用开在 AutoScape 的页签里，未登记的身份被具名拒绝。它不启动别的桌面应用。
+      2. 桌面宿主 `session.rs` 有 `launch_app(name)`（可启动进程外的原生应用，AutoGet 即属此类）和一条 HTTP 反向代理（`back_proxy.rs`，有路由表）。本次检索没有找到让已启动的应用经反向代理调用 `launch_app` 的路由。
+      结论：「在 AutoGet 中查看」需要 AutoOS 侧新增一条宿主路由，语义为按 `apps.manifest` 的 id 启动或激发应用，再由 AutoScape 调用它。`app://` 作为这套路由的地址形式可以保留。这是 AutoOS 的改动，归属见 §10。若 AutoGet 的界面能作为 Auto 应用开在 AutoScape 页签里，则是另一条不需要宿主改动的路，但那不是用户要求的「启动或激发对应的应用」。
+    - 隐身页面的 Cookie 读取：尚未核实。
 - [ ] T-04 以提交取代交接并验证直接开始
   - owner_stage: work。依赖 T-03 与 AutoGet 侧的提交接口、授权到位。
   - `src/download_handoff.rs`：`DownloadStarting` 改为取消浏览器传输并 `submit`，`request_id` 幂等，随任务带上 Cookie、Referer、User-Agent；移除提示窗、结果提示与 `prepare`/`confirm` 路径；保留身份核验、文件名净化、日志。
