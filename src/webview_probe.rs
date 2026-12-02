@@ -827,8 +827,9 @@ fn check_runtime_available(runtime_dir: Option<&PathBuf>) -> Result<String, Stri
                 Ok(s)
             }
         }
+        // The Evergreen Runtime is the supported installation; name where to get it.
         Err(err) => Err(format!(
-            "WebView2 runtime unavailable ({}): {err}",
+            "WebView2 runtime unavailable ({}): {err}. Install the Microsoft Edge WebView2 Runtime from              https://developer.microsoft.com/microsoft-edge/webview2/ and open the page again.",
             runtime_dir
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "Evergreen".to_string())

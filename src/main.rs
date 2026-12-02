@@ -44,6 +44,8 @@ use std::time::{Duration, Instant};
 fn main() {
     auto_lang_core::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
     auto_ui_runtime::install_ui_host_capabilities();
+    // A packaged build carries its resources beside the executable.
+    let resources = auto_scape::install_layout::install();
     let mut evidence_path: Option<PathBuf> = None;
     let mut config_home: Option<PathBuf> = None;
     let mut fixture_root: Option<PathBuf> = None;
@@ -71,11 +73,16 @@ fn main() {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "AutoScape\n\
+                    "{}\n\
                      Usage: auto-scape [--config-home <dir>] [--todo-data <dir>]\n\
                      The Gallery opens with Counter, Clock and Todo. Todo starts in memory unless a data root is supplied.\n\
-                     Development options: --fixture-root, --todo-project, --todo-code-root, --evidence and --script."
+                     Development options: --fixture-root, --todo-project, --todo-code-root, --evidence and --script.",
+                    auto_scape::install_layout::version_text()
                 );
+                return;
+            }
+            "--version" | "-V" => {
+                println!("{}", auto_scape::install_layout::version_text());
                 return;
             }
             "--config-home" => config_home = args.next().map(PathBuf::from),
@@ -177,6 +184,7 @@ fn main() {
             std::process::exit(2);
         });
     let fixture_root = fixture_root
+        .or_else(|| resources.as_deref().map(auto_scape::install_layout::fixture_root))
         .or_else(resolve_fixture_root)
         .unwrap_or_else(|| {
             eprintln!("auto-scape: cannot locate the Gallery samples. Set --fixture-root <dir>.");
@@ -201,7 +209,10 @@ fn main() {
         });
     }
     let todo_project = todo_project.unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../auto-ui/examples/ui/013-todo")
+        resources
+            .as_deref()
+            .map(auto_scape::install_layout::todo_project)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../auto-ui/examples/ui/013-todo"))
     });
     let todo_code_root = todo_code_root.unwrap_or_else(|| config_root.join("cache/todo-code"));
     host = host
@@ -213,6 +224,8 @@ fn main() {
     if let Some(spec) = &script_spec {
         host.install_script(parse_script(spec));
     }
+    let app = app_identity(&resources);
+    let app_for_observer = app.clone();
     if shell_kind == ShellKind::Auto {
         let narrow = theme::window_width() < auto_scape::browser_shell::NARROW_WINDOW_PX;
         let runtime = AutoShellRuntime::from_host(&host, narrow).unwrap_or_else(|error| {
@@ -262,6 +275,7 @@ fn main() {
                 ShellKind::Auto => "auto",
                 ShellKind::Rust => "rust",
             });
+            json["app"] = app_for_observer.clone();
             if let Some(ev) = auto_shell_ev {
                 json["auto_shell"] = ev;
             }
@@ -343,6 +357,7 @@ fn main() {
         ShellKind::Auto => "auto",
         ShellKind::Rust => "rust",
     });
+    json["app"] = app;
     if shell_kind == ShellKind::Auto {
         json["auto_shell"] = auto_shell_evidence();
     }
@@ -358,6 +373,15 @@ fn main() {
         eprintln!("auto-scape: window run failed: {error}");
         std::process::exit(7);
     }
+}
+
+/// Which build ran, and whether it found its resources beside the executable.
+fn app_identity(resources: &Option<PathBuf>) -> serde_json::Value {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "source_rev": auto_scape::install_layout::SOURCE_REV,
+        "resources": resources.as_ref().map(|p| p.to_string_lossy().into_owned()),
+    })
 }
 
 fn invalid_launch(error: &str) -> ! {

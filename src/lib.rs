@@ -7,6 +7,7 @@ pub mod browsing_data;
 pub mod app_link;
 pub mod downloads;
 pub mod history_store;
+pub mod install_layout;
 pub mod remote_app;
 pub mod session_store;
 mod site_permissions;
