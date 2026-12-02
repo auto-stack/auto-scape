@@ -3,6 +3,7 @@
 pub mod add_doc;
 pub mod auto_shell;
 pub mod browser_shell;
+pub mod browsing_data;
 pub mod download_handoff;
 pub mod history_store;
 pub mod remote_app;

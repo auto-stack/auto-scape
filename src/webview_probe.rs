@@ -13,6 +13,7 @@
 //!   `NavigationStarting` 同步回调重入。
 
 mod permissions;
+mod browsing_data_platform;
 use crate::site_permissions::{PermissionAnswer, PermissionPrompt};
 use serde_json::json;
 use std::cell::RefCell;
@@ -128,6 +129,10 @@ pub enum WebViewCommand {
         answer: PermissionAnswer,
     },
     CancelSitePermissions { tab_id: usize },
+    /// PLAN-019：关闭待确认的浏览数据操作（未确认的请求从未到引擎）。
+    CancelBrowsingData,
+    /// PLAN-019：清除某个站点的 Cookies / 站点存储，或本配置的网页缓存。
+    ClearBrowsingData { request: crate::browsing_data::ClearRequest },
     Eval {
         tab_id: usize,
         key: String,
@@ -212,6 +217,7 @@ pub enum WebViewOutcome {
     SitePermissionPrompt(Option<PermissionPrompt>),
     SitePermissionClicked { id: i32, answer: PermissionAnswer },
     SitePermissionError(String),
+    BrowsingDataReport(crate::browsing_data::ClearReport),
     ProcessFailed {
         tab_id: usize,
         env_generation: u64,
@@ -357,6 +363,7 @@ struct ProbeState {
     com_tabs: BTreeMap<usize, TabComHandle>,
     pending_evals: VecDeque<(usize, String, String)>,
     permissions: permissions::Permissions,
+    browsing_data: browsing_data_platform::BrowsingData,
     outcomes: VecDeque<WebViewOutcome>,
     last_layout: Option<WebViewLayout>,
     last_bounds: Option<(i32, i32, i32, i32)>,
@@ -391,6 +398,7 @@ impl ProbeState {
             com_tabs: BTreeMap::new(),
             pending_evals: VecDeque::new(),
             permissions: permissions::Permissions::default(),
+            browsing_data: browsing_data_platform::BrowsingData::default(),
             outcomes: VecDeque::new(),
             last_layout: None,
             last_bounds: None,
@@ -2338,6 +2346,7 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "浏览历史", cmd: "open_history" },
     MenuRowSpec::Item { label: "站点权限", cmd: "open_site_permissions" },
+    MenuRowSpec::Item { label: "浏览数据与隐私", cmd: "open_browsing_data" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
     MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },
@@ -2948,6 +2957,7 @@ pub fn sync_on_ui_thread(
     // Process invalidation ahead of a choice already queued by the shell. The
     // browser can synchronously deliver navigation events when a command runs.
     let mut permission_answers = Vec::new();
+    let mut clear_requests = Vec::new();
     let mut invalidated_permissions = Vec::new();
     let deferred = with_probe(|state| {
         let mut actions = Vec::new();
@@ -2962,6 +2972,8 @@ pub fn sync_on_ui_thread(
             };
             if let Some(tab_id) = invalidated {
                 invalidated_permissions.extend(state.permissions.forget_tab(tab_id));
+                // A pending browse-data operation belongs to the page it was made on.
+                state.browsing_data.forget_all();
             }
             match cmd {
                 WebViewCommand::Navigate {
@@ -3126,6 +3138,12 @@ pub fn sync_on_ui_thread(
                 }
                 WebViewCommand::AnswerSitePermission { id, answer } => {
                     permission_answers.push((id, answer));
+                }
+                WebViewCommand::ClearBrowsingData { request } => {
+                    clear_requests.push(request);
+                }
+                WebViewCommand::CancelBrowsingData => {
+                    state.browsing_data.forget_all();
                 }
                 WebViewCommand::CancelSitePermissions { tab_id } => {
                     invalidated_permissions.extend(state.permissions.cancel_tab(tab_id));
@@ -3346,6 +3364,36 @@ pub fn sync_on_ui_thread(
     for (id, answer) in permission_answers {
         permissions::answer(id, answer);
     }
+    for request in clear_requests {
+        // The active tab's engine owns the profile and cookie jar the panel
+        // names; without a live WebView there is nothing to clear.
+        let webview = with_probe(|state| {
+            state.com_tabs.get(&layout.active_tab_id).map(|com| com.webview.clone())
+        })
+        .flatten();
+        match webview {
+            Some(webview) => {
+                browsing_data_platform::request(request, &webview);
+            }
+            None => {
+                with_probe(|state| {
+                state.outcomes.push_back(WebViewOutcome::BrowsingDataReport(
+                    crate::browsing_data::ClearReport {
+                        id: request.id,
+                        scope: request.scope.clone(),
+                        results: vec![crate::browsing_data::CategoryResult {
+                            kind: request.kinds[0],
+                            outcome: crate::browsing_data::Outcome::NotAvailable,
+                            removed: 0,
+                            kept: 0,
+                            reason: "当前页签没有网页".to_owned(),
+                        }],
+                    },
+                ));
+                });
+            }
+        }
+    }
     maybe_start_environment();
     drive_pending_controllers();
     apply_layout_outside_borrow(layout);
@@ -3355,6 +3403,9 @@ pub fn sync_on_ui_thread(
     with_probe(|state| {
         if let Some(prompt) = state.permissions.project() {
             state.outcomes.push_back(WebViewOutcome::SitePermissionPrompt(prompt));
+        }
+        if let Some(report) = state.browsing_data.take_new_report() {
+            state.outcomes.push_back(WebViewOutcome::BrowsingDataReport(report));
         }
         let mut out = Vec::with_capacity(state.outcomes.len());
         while let Some(ev) = state.outcomes.pop_front() {
@@ -3383,6 +3434,7 @@ pub fn close_all_on_ui_thread() {
         let env = state.env.take();
         let created = state.report.webview_created;
         let permissions = state.permissions.forget_all();
+        state.browsing_data.forget_all();
         (coms, popup, permission_popup, wv_host, env, created, permissions)
     });
     let Some((coms, popup, permission_popup, wv_host, env, created, pending_permissions)) = taken else {
@@ -3433,6 +3485,8 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "live_controllers": state.com_tabs.len(),
             "fault_events": r.fault_events,
             "site_permissions": state.permissions.evidence(),
+            "browsing_data": state.browsing_data.evidence(),
+            "browsing_data_report": state.browsing_data.report(),
             "process_snapshots": r.process_snapshots,
             "callbacks": r.callbacks,
             "dropped_late_callbacks": r.dropped_late_callbacks,

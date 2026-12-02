@@ -42,3 +42,9 @@ pub type SitePermissionItem {
     label str
     decision str
 }
+
+pub type BrowsingResult {
+    kind str
+    outcome str
+    reason str
+}

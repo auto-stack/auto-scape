@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -124,6 +124,13 @@ widget App {
         var site_permission_kind str = ""
         var site_permission_error str = ""
         var site_permission_items List<SitePermissionItem> = []
+        var browsing_available bool = false
+        var browsing_open bool = false
+        var browsing_site str = ""
+        var browsing_error str = ""
+        var browsing_pending str = ""
+        var browsing_pending_id int = 0
+        var browsing_results List<BrowsingResult> = []
     }
 
     view {
@@ -220,6 +227,9 @@ widget App {
                     if .site_permissions_available {
                         button "站点权限" { onclick: .OpenSitePermissions, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     }
+                    if .browsing_available {
+                        button "浏览数据与隐私" { onclick: .OpenBrowsingData, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
@@ -272,7 +282,74 @@ widget App {
                             button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                         }
                     }
-                    if .site_permissions_open {
+                    if .browsing_open {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "浏览数据与隐私" { style: "text-lg font-semibold text-foreground" }
+                                button "关闭" { onclick: .CloseBrowsingData, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                            }
+                            if .browsing_error != "" {
+                                text .browsing_error { style: "text-sm text-destructive" }
+                            }
+                            if .browsing_site != "" {
+                                text f"当前站点 ${.browsing_site}" { style: "text-sm text-muted-foreground" }
+                            }
+                            if .browsing_pending == "" && .browsing_site != "" {
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-1") {
+                                        text "Cookies" { style: "text-sm font-medium text-foreground" }
+                                        text "仅本站（按主机与路径，不按端口区分）；共享域 Cookie 会保留" { style: "text-xs text-muted-foreground" }
+                                    }
+                                    button "清除" { onclick: .RequestBrowsingClear("cookies"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                }
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-1") {
+                                        text "站点存储" { style: "text-sm font-medium text-foreground" }
+                                        text "仅本站来源（含端口）的本地存储与 IndexedDB" { style: "text-xs text-muted-foreground" }
+                                    }
+                                    button "清除" { onclick: .RequestBrowsingClear("storage"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                }
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-1") {
+                                        text "网页缓存" { style: "text-sm font-medium text-foreground" }
+                                        text "本用户配置的整个网页缓存，不是单个站点" { style: "text-xs text-muted-foreground" }
+                                    }
+                                    button "清除" { onclick: .RequestBrowsingClear("cache"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                }
+                            }
+                            if .browsing_pending == "" && .browsing_site == "" {
+                                text "没有可清除的站点数据。" { style: "text-sm text-muted-foreground" }
+                            }
+                            if .browsing_pending != "" {
+                                col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                    text "确认清除" { style: "text-sm font-semibold text-foreground" }
+                                    if .browsing_pending == "cookies" {
+                                        text "将清除本站的 Cookies，可能使本站退出登录；共享域 Cookie 会保留。" { style: "text-sm" }
+                                    }
+                                    if .browsing_pending == "storage" {
+                                        text f"将清除 ${.browsing_site} 的本地存储与 IndexedDB，其他端口或站点不受影响。" { style: "text-sm" }
+                                    }
+                                    if .browsing_pending == "cache" {
+                                        text "将清除整个网页缓存。此操作与站点数据、历史、收藏和站点权限相互独立。" { style: "text-sm" }
+                                    }
+                                    row (style: "gap-1") {
+                                        button "确认清除" { onclick: .ConfirmBrowsingClear(.browsing_pending_id), style: "px-2 py-1 rounded bg-primary text-primary-foreground text-sm" }
+                                        button "取消" { onclick: .CancelBrowsingClear, style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
+                                    }
+                                }
+                            }
+                            for result in .browsing_results {
+                                row (style: "w-full p-3 gap-2 items-center rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-1") {
+                                        text f"${result.kind} · ${result.outcome}" { style: "text-sm font-medium text-foreground" }
+                                        if result.reason != "" {
+                                            text result.reason { style: "text-xs text-muted-foreground" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if .site_permissions_open {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "站点权限" { style: "text-lg font-semibold text-foreground" }
@@ -796,6 +873,46 @@ widget App {
         }
         .ClearSitePermissionItems -> {
             .site_permission_items = []
+        }
+        .OpenBrowsingData -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "browsing_data_open"
+        }
+        .CloseBrowsingData -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "browsing_data_close"
+        }
+        .RequestBrowsingClear(kind str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "browsing_data_request"
+            .cmd_arg = kind
+        }
+        .CancelBrowsingClear -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "browsing_data_cancel"
+        }
+        .ConfirmBrowsingClear(id int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "browsing_data_confirm"
+            .cmd_index = id
+        }
+        .SyncBrowsingData(available bool, open bool, site str, error str, pending str, pending_id int) -> {
+            .browsing_available = available
+            .browsing_open = open
+            .browsing_site = site
+            .browsing_error = error
+            .browsing_pending = pending
+            .browsing_pending_id = pending_id
+        }
+        .ClearBrowsingResults -> {
+            .browsing_results = []
+        }
+        .PushBrowsingResult(kind str, outcome str, reason str) -> {
+            .browsing_results.push(BrowsingResult {
+                kind: kind,
+                outcome: outcome,
+                reason: reason
+            })
         }
         .PushSitePermissionItem(origin str, kind int, label str, decision str) -> {
             .site_permission_items.push(SitePermissionItem {
