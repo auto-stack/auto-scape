@@ -505,6 +505,18 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                     std::process::exit(2);
                 }
             }),
+            "browsing" => {
+                let sub = rest.first().copied().unwrap_or("");
+                match sub {
+                    "open" => ShellAction::BrowsingOpen,
+                    "cancel" => ShellAction::BrowsingCancel,
+                    kind @ ("cookies" | "storage" | "cache") => ShellAction::BrowsingClear(kind.to_owned()),
+                    _ => {
+                        eprintln!("auto-scape: browsing needs open|cookies|storage|cache|cancel: {part}");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "dlwait" => {
                 let spec = rest.join(":");
                 let (step, size) = match spec.split_once(':') {

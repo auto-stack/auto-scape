@@ -166,6 +166,22 @@ struct SyncSnapshot {
     history: Vec<HistorySyncRow>,
     history_state: HistoryStateSyncRow,
     site_permissions: SitePermissionsSync,
+    browsing_data: BrowsingDataSync,
+}
+
+/// PLAN-019：浏览数据与隐私面板。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BrowsingDataSync {
+    available: bool,
+    open: bool,
+    /// The site the panel acts on, as text; empty when the page is no web site.
+    site: String,
+    error: String,
+    /// The category awaiting confirmation, if any.
+    pending: Option<crate::browsing_data::DataKind>,
+    pending_id: i32,
+    /// Per-category outcome lines of the newest report.
+    results: Vec<(String, String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -483,6 +499,26 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         history,
         history_state,
         site_permissions,
+        browsing_data: BrowsingDataSync {
+            available: host.browsing_data_available(),
+            open: host.browsing_panel(),
+            site: host.browsing_site().map_or_else(String::new, |site| site.origin()),
+            error: host.browsing_error().to_owned(),
+            pending: host.browsing_pending().map(|pending| pending.kinds[0]),
+            pending_id: host.browsing_pending().map_or(0, |pending| pending.id),
+            results: host
+                .browsing_report()
+                .map(|report| {
+                    report
+                        .results
+                        .iter()
+                        .map(|result| {
+                            (result.kind.label().to_owned(), result.outcome.label().to_owned(), result.reason.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
     }
 }
 
@@ -709,6 +745,35 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(snap.history_state.clear_confirm),
                 ],
             )?;
+        }
+
+        let browsing = &snap.browsing_data;
+        if prev.is_none_or(|previous| previous.browsing_data != *browsing) {
+            let pending = browsing.pending;
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncBrowsingData",
+                &[
+                    AceStateValue::Bool(browsing.available),
+                    AceStateValue::Bool(browsing.open),
+                    AceStateValue::Str(browsing.site.clone()),
+                    AceStateValue::Str(browsing.error.clone()),
+                    AceStateValue::Str(pending.map_or_else(String::new, |kind| kind.command().to_owned())),
+                    AceStateValue::Int(browsing.pending_id),
+                ],
+            )?;
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearBrowsingResults")?;
+            for (kind, outcome, reason) in &browsing.results {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushBrowsingResult",
+                    &[
+                        AceStateValue::Str(kind.clone()),
+                        AceStateValue::Str(outcome.clone()),
+                        AceStateValue::Str(reason.clone()),
+                    ],
+                )?;
+            }
         }
 
         let site = &snap.site_permissions;
@@ -963,6 +1028,9 @@ impl AutoShellRuntime {
             | ShellAction::WebViewClick(_)
             | ShellAction::DownloadAnswer(_)
             | ShellAction::DownloadWait { .. }
+            | ShellAction::BrowsingOpen
+            | ShellAction::BrowsingClear(_)
+            | ShellAction::BrowsingCancel
             | ShellAction::FocusWebView
             | ShellAction::ResizeWindow { .. }
             | ShellAction::WebViewCrashRenderer
@@ -1108,6 +1176,28 @@ impl AutoShellRuntime {
             }
             "site_permission_revoke" => {
                 host.revoke_site_permission(arg, index as i32);
+                Ok(())
+            }
+            "browsing_data_open" => {
+                host.open_browsing_data();
+                Ok(())
+            }
+            "browsing_data_close" => {
+                host.close_browsing_data();
+                Ok(())
+            }
+            "browsing_data_request" => {
+                if let Some(kind) = crate::browsing_data::DataKind::from_command(arg) {
+                    host.request_browsing_clear(kind);
+                }
+                Ok(())
+            }
+            "browsing_data_cancel" => {
+                host.cancel_browsing_clear();
+                Ok(())
+            }
+            "browsing_data_confirm" => {
+                host.confirm_browsing_clear(index as i32);
                 Ok(())
             }
             "site_permission_answer" => {

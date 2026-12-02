@@ -528,8 +528,11 @@ fn p001_v03_seven_regions_narrow_shortcuts_and_focus() {
         .iter()
         .filter(|item| matches!(item, WidgetViewItem::Element(el) if el.tag == "row"))
         .count();
-    assert_eq!(buttons, 9, "three grouped action sections: {menu:?}");
-    assert_eq!(dividers, 2, "two thin group dividers: {menu:?}");
+    // The menu's always-present actions: the three original groups. The
+    // site-permissions (PLAN-016) and browsing-data (PLAN-019) entries appear
+    // only when the window can host a WebView, which this host does not.
+    assert_eq!(buttons, 10, "grouped action sections: {menu:?}");
+    assert_eq!(dividers, 3, "thin group dividers: {menu:?}");
     fire_button(&mut rt, &mut host, true, "收藏栏", "ToggleFavoritesBar");
     assert!(!host.favorites_bar_visible());
     assert!(

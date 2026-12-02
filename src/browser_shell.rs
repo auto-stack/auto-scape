@@ -689,6 +689,11 @@ pub enum ShellAction {
     /// PLAN-015：真实鼠标点击页面元素；回答下载交接提示（仅 `--webview-probe`）。
     WebViewClick(String),
     DownloadAnswer(bool),
+    /// PLAN-019：`browsing:<kind>` 打开面板并确认清除该类别；`browsing:cancel`
+    /// 取消待确认操作。与外壳按钮走同一条宿主路径。
+    BrowsingOpen,
+    BrowsingClear(String),
+    BrowsingCancel,
     DownloadWait { step: String, size: Option<u64> },
     FocusAddressBar,
     FocusWebView,
@@ -735,6 +740,13 @@ pub struct AutoscapeHost {
     site_permission_prompt: Option<crate::site_permissions::PermissionPrompt>,
     site_permission_rules: Vec<crate::site_permissions::SiteRule>,
     site_permission_error: String,
+    /// PLAN-019：浏览数据与隐私面板的待确认操作、最近结果与站点范围。
+    browsing_panel: bool,
+    browsing_pending: Option<crate::browsing_data::ClearRequest>,
+    browsing_report: Option<crate::browsing_data::ClearReport>,
+    browsing_error: String,
+    browsing_site: Option<crate::browsing_data::SiteScope>,
+    browsing_next_id: i32,
     /// 地址栏编辑态（None = 显示已提交来源）。
     address_editing: Option<String>,
     /// 状态栏悬停目标（MouseArea enter/exit 驱动）。
@@ -945,6 +957,12 @@ impl AutoscapeHost {
             site_permission_prompt: None,
             site_permission_rules: Vec::new(),
             site_permission_error: String::new(),
+            browsing_panel: false,
+            browsing_pending: None,
+            browsing_report: None,
+            browsing_error: String::new(),
+            browsing_site: None,
+            browsing_next_id: 0,
             address_editing: None,
             hover_hint: None,
             web_options: AutowebNavOptions::default(),
@@ -2192,6 +2210,140 @@ impl AutoscapeHost {
         &self.site_permission_error
     }
 
+    // ----- PLAN-019：浏览数据与隐私 -----
+
+    pub(crate) fn browsing_data_available(&self) -> bool {
+        self.site_permissions_available()
+    }
+
+    pub(crate) fn browsing_panel(&self) -> bool {
+        self.browsing_panel
+    }
+
+    pub fn browsing_pending(&self) -> Option<&crate::browsing_data::ClearRequest> {
+        self.browsing_pending.as_ref()
+    }
+
+    pub(crate) fn browsing_report(&self) -> Option<&crate::browsing_data::ClearReport> {
+        self.browsing_report.as_ref()
+    }
+
+    pub(crate) fn browsing_error(&self) -> &str {
+        &self.browsing_error
+    }
+
+    /// Test and diagnostic hook: names the site the panel acts on without a
+    /// live page, so the scope rules can be checked on their own.
+    pub fn set_browsing_site_for_test(&mut self, address: &str) {
+        self.browsing_site = crate::browsing_data::SiteScope::parse(address);
+        if self.browsing_site.is_none() {
+            self.browsing_error = format!("{address} 不是网页站点");
+        }
+    }
+
+    /// The commands queued for the engine, without consuming them.
+    pub fn pending_webview_commands_for_test(&self) -> &[crate::webview_probe::WebViewCommand] {
+        &self.webview_commands
+    }
+
+    /// The site the panel acts on: the active page's committed site.
+    pub(crate) fn browsing_site(&self) -> Option<crate::browsing_data::SiteScope> {
+        self.browsing_site.clone()
+    }
+
+    /// Opens the panel for the active page. A page that is no ordinary web
+    /// site has no site data, which the panel says instead of guessing.
+    ///
+    /// These four entry points are what the shell's buttons and the tests
+    /// drive; the engine path is the same for both.
+    pub fn open_browsing_data(&mut self) {
+        self.close_menu();
+        #[cfg(windows)]
+        if self.browsing_data_available() {
+            self.browsing_panel = true;
+            self.browsing_pending = None;
+            self.browsing_report = None;
+            self.browsing_error.clear();
+            self.browsing_site = self
+                .active_tab()
+                .committed_address()
+                .and_then(crate::browsing_data::SiteScope::parse);
+            if self.browsing_site.is_none() {
+                self.browsing_error = "当前页签不是网页，没有可管理的站点数据".to_owned();
+            }
+        }
+    }
+
+    pub fn close_browsing_data(&mut self) {
+        self.browsing_panel = false;
+        // A request that was never confirmed never reached the engine.
+        self.browsing_pending = None;
+    }
+
+    /// Asks the user to confirm one category for the panel's site, or the
+    /// profile cache. Nothing reaches the engine before the confirmation.
+    pub fn request_browsing_clear(&mut self, kind: crate::browsing_data::DataKind) {
+        // Without an open panel there is no site to hold the request to.
+        if !self.browsing_panel {
+            self.browsing_error = "浏览数据面板未打开".to_owned();
+            return;
+        }
+        self.browsing_error.clear();
+        let site = match (kind, self.browsing_site.clone()) {
+            (crate::browsing_data::DataKind::DiskCache, some) => some.unwrap_or_else(|| crate::browsing_data::SiteScope {
+                scheme: String::new(),
+                host: String::new(),
+                port: None,
+            }),
+            (_, Some(site)) => site,
+            (_, None) => {
+                self.browsing_error = "没有可清除的站点".to_owned();
+                return;
+            }
+        };
+        self.browsing_next_id = self.browsing_next_id.wrapping_add(1).max(1);
+        self.browsing_pending = Some(crate::browsing_data::ClearRequest { id: self.browsing_next_id, site, kinds: vec![kind] });
+    }
+
+    pub fn cancel_browsing_clear(&mut self) {
+        self.browsing_pending = None;
+    }
+
+    /// Confirms the pending operation: exactly one request per confirmation,
+    /// bound to the site and category shown in the panel.
+    pub fn confirm_browsing_clear(&mut self, id: i32) {
+        #[cfg(not(windows))]
+        let _ = id;
+        #[cfg(windows)]
+        {
+            let Some(pending) = self.browsing_pending.as_ref().filter(|p| p.id == id).cloned() else {
+                return;
+            };
+            // The page may have changed while the dialog was open.
+            let still_same = match pending.kinds[0] {
+                crate::browsing_data::DataKind::DiskCache => true,
+                _ => self.browsing_site.as_ref() == Some(&pending.site),
+            };
+            if !still_same {
+                self.browsing_pending = None;
+                self.browsing_error = "页面已变化，操作已取消".to_owned();
+                return;
+            }
+            self.browsing_pending = None;
+            self.webview_commands.push(crate::webview_probe::WebViewCommand::ClearBrowsingData { request: pending });
+        }
+    }
+
+    /// Records the engine's answer. A report for another request is ignored, so
+    /// a late answer never lands on a newer operation.
+    #[cfg(windows)]
+    pub(crate) fn apply_browsing_report(&mut self, report: crate::browsing_data::ClearReport) {
+        let known = self.browsing_report.as_ref().is_none_or(|current| report.id >= current.id);
+        if known {
+            self.browsing_report = Some(report);
+        }
+    }
+
     pub(crate) fn open_site_permissions(&mut self) {
         self.close_menu();
         #[cfg(windows)]
@@ -2515,6 +2667,31 @@ impl AutoscapeHost {
                     }
                 }
                 Err("webview click refused outside --webview-probe".to_string())
+            }
+            ShellAction::BrowsingOpen => {
+                self.open_browsing_data();
+                Ok(())
+            }
+            ShellAction::BrowsingClear(kind) => {
+                // The panel is opened by `browsing:open`; a clear on a closed
+                // panel is a named refusal, not an implicit open.
+                if !self.browsing_panel {
+                    return Err("browsing data panel is not open".to_owned());
+                }
+                match crate::browsing_data::DataKind::from_command(kind) {
+                    Some(kind) => {
+                        self.request_browsing_clear(kind);
+                        if let Some(id) = self.browsing_pending.as_ref().map(|p| p.id) {
+                            self.confirm_browsing_clear(id);
+                        }
+                        Ok(())
+                    }
+                    None => Err(format!("browsing needs cookies|storage|cache: {kind}")),
+                }
+            }
+            ShellAction::BrowsingCancel => {
+                self.cancel_browsing_clear();
+                Ok(())
             }
             ShellAction::DownloadWait { .. } => Ok(()),
             ShellAction::DownloadAnswer(accept) => {
@@ -3498,6 +3675,7 @@ impl AutoscapeHost {
                             self.open_history();
                         }
                         "open_site_permissions" => self.open_site_permissions(),
+                        "open_browsing_data" => self.open_browsing_data(),
                         _ => {}
                     }
                 }
@@ -3509,6 +3687,9 @@ impl AutoscapeHost {
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionClicked { id, answer } => {
                     self.answer_site_permission(id, answer);
+                }
+                crate::webview_probe::WebViewOutcome::BrowsingDataReport(report) => {
+                    self.apply_browsing_report(report);
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
                     self.site_permission_error = format!("站点权限错误：{error}");
