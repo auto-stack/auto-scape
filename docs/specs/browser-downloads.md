@@ -1,6 +1,6 @@
 # AutoScape 统一下载前端规范（`browser-downloads`）
 
-Status: v1.0 active；由 [PLAN-017 r2](../plans/017-download-product-integration.md) 交付，取代已退役的 [`browser-download-handoff.md`](./browser-download-handoff.md)。
+Status: v1.0 active；由 [PLAN-017 r2](../plans/archived/017-download-product-integration.md) 交付，取代已退役的 [`browser-download-handoff.md`](./browser-download-handoff.md)。
 
 AutoOS 只有一个下载体系，权威任务服务是 AutoGet 的 `downloads-service`（接口版本 `downloads.fpack/1`）。AutoScape 是该体系的一个前端：浏览器中发起的下载直接成为体系里的任务，AutoScape 快速面板与 AutoGet 下载中心展示并控制同一批任务，不存在「交给 AutoGet」确认交接或页面内下载浮层。
 

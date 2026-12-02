@@ -1,6 +1,6 @@
 # AutoScape 网页下载交接规范（`browser-download-handoff`）
 
-Status: **retired**（2026-12-03，由 [PLAN-017 r2](../plans/017-download-product-integration.md) 取代）。AutoScape 不再使用交接提示窗或 `prepare`/`confirm` 路径；AutoScape 与 AutoGet 改为同一 AutoOS 下载体系的两个视图。继续有效的服务身份核验、凭据边界、文件名净化与失败回退已迁入 [`browser-downloads.md`](./browser-downloads.md)。以下保留为历史记录。
+Status: **retired**（2026-12-03，由 [PLAN-017 r2](../plans/archived/017-download-product-integration.md) 取代）。AutoScape 不再使用交接提示窗或 `prepare`/`confirm` 路径；AutoScape 与 AutoGet 改为同一 AutoOS 下载体系的两个视图。继续有效的服务身份核验、凭据边界、文件名净化与失败回退已迁入 [`browser-downloads.md`](./browser-downloads.md)。以下保留为历史记录。
 
 > 历史状态（r1）：v0.2 active; delivered by [PLAN-015](../plans/archived/015-browser-download-handoff.md) as the AutoScape half of [AutoGet PLAN-007](../../../auto-get/docs/plans/archived/007-browser-download-handoff.md), and extended with the native prompt and the service identity gate by PLAN-017 r1. The service contract (protocol `autoscape.handoff/1`) is the AutoGet [downloads-service 规范](../../../auto-get/docs/specs/downloads-service.md) §4.
 

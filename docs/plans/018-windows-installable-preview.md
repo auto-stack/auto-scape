@@ -134,3 +134,4 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 - 安装器工具暂不安装到本机；若走验机，优先在验机内准备 Inno Setup。`installer/autoscape.iss` 保持未经编译的草稿状态。
 - V-02/V-03 用用户提供的干净 Windows 虚拟机或另一台干净 Windows 机器验收安装、重启、升级和卸载；Windows Sandbox 仅作需另行同意的备选。本机的载荷加无工具链 PATH 运行只作预检，正式干净环境验收仍记为未完成。
 - 因此 T-02 的安装器产出、T-03 的干净系统验收，以及依赖它们的 T-04、T-05 都在本机轮次内无法闭环，保持未完成。
+- 2026-12-03（PLAN-017 r2 收尾）：此前落在 `codex/plan-017-dev` 上的 PLAN-018 提交 `6276efb9b4085044279ce0dc4cd9aa5daf94c1a2` 已独立保底到分支 `codex/plan-018-dev`；待干净 Windows 虚拟机到位后，在独立工作树 `D:/autostack/.wt/scape-018/auto-scape`（`codex/plan-018-dev`）接续。
