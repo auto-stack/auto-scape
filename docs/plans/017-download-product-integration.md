@@ -177,7 +177,7 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
   - owner_stage: work。结论仍然有效，见 r1 记录。
 - [x] T-02 实现下载交互并在隔离环境验证（r1）
   - owner_stage: work。其中身份核验、凭据约束、文件名净化、失败回退继续交付；原生确认与结果提示随 r2 撤销。
-- [ ] T-03 核请求上下文、授权、图标着色与 `app://` 现状
+- [x] T-03 核请求上下文、授权、图标着色与 `app://` 现状
   - owner_stage: work。只读核对与小型探针，每项有书面结论。
   - AutoGet：`submit` 增补请求头（Cookie、Referer、User-Agent）并交给下载引擎的改动点，在 `auto-get/src/http_api.rs` 的 `Envelope`、`service.rs` 的 `SubmitParams` 与 `engine.rs`。
   - 授权：为 `auto-scape` 主体增加 `submit`、暂停、继续、取消，在 `auto-os/apps.manifest` 与 `auto-get/src/policy.rs` 的签发脚本。
@@ -189,11 +189,12 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
     - 请求上下文（已确认）。`http_api.rs` 的 `Envelope` 没有请求头字段；`engine.rs` 取文件只带自己设置的 `Accept-Encoding` 与续传用的 `Range`/`If-Range`。支持受 Cookie 保护的下载必须改 AutoGet：`Envelope` 与 `SubmitParams` 增加请求头，`engine.rs` 取文件时带上，续传请求同样保留。安全约束：只接受 `Cookie`、`Referer`、`User-Agent`、`Accept` 这类白名单头，不接受调用方任意改写 `Host` 等。
     - 授权（已确认）。策略由 `auto-os/scripts/fp_provision_downloads_policy.ps1` 签发，主体与操作在该脚本里；`auto-scape` 需要 `submit`、`pause`、`resume`、`cancel`。本机策略文件要在改脚本后重新签发，运行中的服务是否热读策略由 T-04 首次联验时确认。
     - 图标着色（已确认）。`src/front/app.at` 的按钮已用条件样式着色（窗口菜单打开时菜单按钮为 `bg-accent text-primary`），下载按钮沿同一写法，「进行中」用 `text-primary`。
-    - `app://`（已确认，与设想不同）。现存两套相近但不同的东西：
-      1. AutoUI `ase_browser_shell.rs` 的 `app://<identity>/` 是 AutoScape 地址栏的规则，只认冻结注册表里的身份（Counter、Clock、Gallery、Todo），用途是把 Auto 应用开在 AutoScape 的页签里，未登记的身份被具名拒绝。它不启动别的桌面应用。
-      2. 桌面宿主 `session.rs` 有 `launch_app(name)`（可启动进程外的原生应用，AutoGet 即属此类）和一条 HTTP 反向代理（`back_proxy.rs`，有路由表）。本次检索没有找到让已启动的应用经反向代理调用 `launch_app` 的路由。
-      结论：「在 AutoGet 中查看」需要 AutoOS 侧新增一条宿主路由，语义为按 `apps.manifest` 的 id 启动或激发应用，再由 AutoScape 调用它。`app://` 作为这套路由的地址形式可以保留。这是 AutoOS 的改动，归属见 §10。若 AutoGet 的界面能作为 Auto 应用开在 AutoScape 页签里，则是另一条不需要宿主改动的路，但那不是用户要求的「启动或激发对应的应用」。
-    - 隐身页面的 Cookie 读取：尚未核实。
+    - 打开另一应用的通道（已确认，结论更正）。初查时以为宿主侧缺一条路由；对桌面协议的逐层追踪表明**宿主侧不需要改动**：
+      - AutoUI `ase_browser_shell.rs` 的 `app://<identity>/` 是 AutoScape 地址栏的规则，只认冻结注册表里的身份，用途是把 Auto 应用开在 AutoScape 的页签里，不启动别的桌面应用。
+      - 桌面总线对进程外的原生客户端已经端到端接通：窗口组件实现 `Component::drain_desktop_commands`（`auto-ui-runtime/src/ui/component.rs`）交出记录，`run_native_client` 的 `ClientPump::drain_desktop_commands` 把它作为 `ControlMsg::DesktopBus` 经命名管道送到宿主，`DesktopSession::broker_apply_actions` 解析后交 `execute_desktop_commands` 执行。此前 AutoScape 的窗口组件没有实现这个回调。
+      - 动词用 `activate`：它聚焦已运行的实例，没有才启动。`launch` 会开第二个实例。
+      - 顺带观察到（不属本计划）：`broker_apply_actions` 对任何已连接客户端的桌面总线记录都不做来源限制，特权动词对客户端同样可用。
+    - 隐身页面的 Cookie 读取：本计划没有隐身页面，未涉及。
 - [ ] T-04 以提交取代交接并验证直接开始
   - owner_stage: work。依赖 T-03 与 AutoGet 侧的提交接口、授权到位。
   - `src/download_handoff.rs`：`DownloadStarting` 改为取消浏览器传输并 `submit`，`request_id` 幂等，随任务带上 Cookie、Referer、User-Agent；移除提示窗、结果提示与 `prepare`/`confirm` 路径；保留身份核验、文件名净化、日志。
@@ -201,6 +202,16 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
   - 新增 `tests/autoscape_downloads_view.rs`：V-01、V-02、V-06、V-07。V-02 的来源站要求登录 Cookie。
   - 命令：`cargo test --offline --locked -j 4 --test autoscape_downloads_view -- --test-threads=1`，预期全部通过且单个不超过 10 秒。
   - 绑定 AC-01。
+  - 进展（2026-12-03，未完成）：
+    - 上游改动已交付并提交。AutoGet 工作树 `D:/autostack/.wt/scape-017/auto-get`（分支 `codex/plan-017-dev`，提交 `b1f8b7b`，基线 `c3ff7e2`）：`submit` 接受白名单请求头（`cookie`、`referer`、`user-agent`、`accept`、`accept-language`，其他名称返回 `invalid_request` 且不建任务）；服务按 `task_id` 把请求头放在内存里，该任务的每一次请求（单连接、范围探测、各分片、续传）都带上，不写任务库，完成或取消后丢弃，服务重启后续传的任务不带。`tests/test_service.py` 27/27（16.2 秒），新增 `RequestHeaderTests` 3 例。规范写入 `auto-get/docs/specs/download-center-and-featurepack.md`。AutoOS 工作树 `D:/autostack/.wt/scape-017/auto-os`（提交 `e5f0084`）：`fp_provision_downloads_policy.ps1` 给 `auto-scape` 主体 `submit`、`get`、`list`、`pause`、`resume`、`cancel`、`retry`、`receipt`，已重新签发。服务发布件 `auto-os/apps/auto-get/dist/downloads-service.exe` 换成新构建（`b4046e13…`，旧件备份在 `plan-artifacts/auto-scape/plan-017/auto-get/`）。
+    - AutoScape 分支提交 `bdcaeb0`（主干已合入，`323523f`）。`src/download_handoff.rs` 改写为 `src/downloads.rs`：`DownloadStarting` 到达即向服务 `submit`（`request_id` 幂等；请求上下文取自 `WebResourceRequested` 里该文档请求的 `Cookie` 与 `Referer`，`User-Agent` 取自页面），服务确认后才取消浏览器传输；服务拒绝或不可达时浏览器照常下载并具名记入 `downloads.jsonl`；提示窗、结果提示、`prepare`/`confirm` 状态机与启动时的交接恢复全部移除。任务列表按需读取（面板打开每秒、有任务在跑每两秒），每页 200 条并读完全部分页，否则历史任务超过一页后最新任务会被挤掉。新增 `src/app_link.rs`：「在 AutoGet 中查看」把 `activate\t<id>` 交桌面总线，仅桌面模式可用，应用标识只接受小写字母、数字与连字符。
+    - 验证结果（`tests/autoscape_downloads_view.rs`，对真实服务与真实策略，`t04/` 下的日志）：
+      - 机器空闲时（`run-16.log`）：V-01 直接开始 7.26 秒、V-02 带 Cookie 7.58 秒、V-07 同接口错误监听者 8.86 秒、V-06 投递后服务不可达 8.16 秒，4/4 通过。V-02 证明受 Cookie 保护的文件由服务自己取回，来源站看到的每一次请求都带着 Cookie。
+      - 随后机器进入高负载（CPU 96%、磁盘时间 120% 以上，来自资源管理器与系统管理类进程），同一个最小启动从 7 秒变为 22 秒，个别运行超过 100 秒（`run-19.log` 至 `run-27.log`）。这些轮次里失败全部是时限，没有功能断言失败。**计时结论只能在机器空闲时复核。**
+      - V-03/V-04：`run-27.log` 里第一段完整跑通——面板打开、对刚发起的下载点暂停、面板该行为 `paused`、服务确认同一任务为暂停——只败在时限（21.8 秒）。第二段（经服务恢复后面板显示完成）尚未在修好证据缓存之后重跑成功，未验。
+      - V-05 打开 AutoGet：只有单元测试（`app_link` 1 例）。没有在真实桌面上验证 `activate` 记录被宿主执行，未验。
+    - 过程中发现并修掉的问题（都在本仓新代码里）：每个界面节拍都核对一次监听进程，系统调用拖慢整个界面；下载前端只在第一个网页页签创建时才初始化，没有网页就没有任务列表；列表只读第一页；脚本的控制步骤没有任务时被丢弃；一个提前的「无操作」分支吞掉了控制步骤。
+    - 未完成：V-03/V-04 第二段；V-05 对真实桌面；机器空闲时整套复跑并记录每例耗时。
 - [ ] T-05 工具栏图标、快速面板、任务同步与打开 AutoGet
   - owner_stage: work。依赖 T-04 与 T-03 的结论。
   - `src/front/app.at`：工具栏下载按钮、下拉面板、`SyncDownloads` 一类消息与暂停/继续/取消的 `Download*` 消息。`src/front/types.at`：任务记录类型。
@@ -208,6 +219,11 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
   - `src/webview_probe.rs`：脚本动作 `downloads:open`、`downloads:toggle`、`downloads:wait`，证据键 `downloads_panel`。
   - 扩展 `tests/autoscape_downloads_view.rs`（V-03、V-04、V-05）与 `tests/autoscape_auto_shell.rs`（按钮计数）。
   - 绑定 AC-02、AC-03、AC-04、AC-05。
+  - 进展（2026-12-03，未完成）：
+    - 已写（`bdcaeb0`）。`src/front/app.at`：菜单按钮左侧的下载按钮，有任务进行中或面板打开时为 `bg-accent text-primary`，否则普通颜色，没有任务且没有错误时隐藏；按钮下方的下拉面板（最新 5 行：文件名、状态与进度、暂停/继续/取消）与「在 AutoGet 中查看」。消息 `ToggleDownloadsPanel`、`DownloadControl`、`OpenDownloadCenter`、`SyncDownloads`、`ClearDownloadTasks`、`PushDownloadTask`；类型 `DownloadTask`。`src/browser_shell.rs`、`src/auto_shell.rs`：面板状态同步、控制转发、脚本步骤 `dlpanel:open|close`、`dlctl:<行>|last:pause|resume|cancel`、`dlstate:<状态>`、`dlcenter`、`dlwait:<步骤>`，证据键 `downloads`。
+    - **尚未做，且是可用性缺口**：网页页签上，`.at` 的下拉面板会被网页窗口遮住（子窗口空域，见 `plan_005_interface_handoff.menu_overlay_limitation`）。窗口菜单与站点权限提示为此各有一个画在网页之上的原生浮层。下载面板在网页页签上现在看不到，必须补同样的原生浮层（T-05 剩余的主要工作）。
+    - 按钮着色只在 `.at` 里实现，没有自动化证据证明颜色确实随任务状态变化（需要渲染快照）。
+    - `tests/autoscape_auto_shell.rs`：9/10。`p001_v06_auto_os_desktop_protocol_launch` 在 6 秒内没等到客户端接入桌面；同一轮里最小启动也要 22 秒，与机器负载一致，但没有在空闲机器上复核，不能排除本分支的回归。
 - [ ] T-06 正式桌面联验
   - owner_stage: work。依赖 T-05。经正式解析入口对真实服务运行 V-01–V-07，记录真实命令、版本、逐项结果与适用范围。
   - 绑定 AC-01–05。
@@ -306,9 +322,13 @@ r1 的目标是「AutoGet 下载交接的界面与生产验收」。以下为 r1
 
 2026-12-03（r2）：
 
-- AutoGet 侧必须做的改动：`submit` 接受请求头并交给下载引擎；给 `auto-scape` 主体授予 `submit`、暂停、继续、取消。r1 时用户决定身份绑定不由本仓跨仓实施。这次的提交接口改动是 r2 交付的前提，需要用户确认是在本计划内由同一执行者修改 AutoGet，还是由 AutoGet 另立计划先行交付。
-- `app://` 规则属于 AutoOS。桌面宿主若尚无实现，需要用户决定由谁实现、是否先于本计划的链接交付。
-- 服务不可达或身份不符时回退为浏览器原下载，是沿用 r1 的行为，等待用户确认。
+- 已决定（用户，2026-12-03）：AutoGet 的提交接口与授权、打开另一应用的通道，都并入本计划执行。两者已实施，见 §8 T-03、T-04。
+- 服务不可达或身份不符时回退为浏览器原下载：沿用 r1 已验的行为并已实现（V-06、V-07），用户未对此单独表态。
+- 仍未验或未定：
+  - 计时。机器空闲时整套复跑并记录每例耗时（见 T-04 进展）。
+  - V-05 对真实桌面：「在 AutoGet 中查看」发出 `activate` 记录之后，桌面是否聚焦或启动 AutoGet。
+  - 网页页签上的面板可见性（见 T-05 进展）。
+  - 三仓的合入顺序：AutoGet 与 AutoOS 的提交在各自的工作树分支上，尚未合入各自主干；AutoScape 的 T-08 归档时一并处理。
 
 以下为 r1 的记录，仍然有效的条目保留：
 
