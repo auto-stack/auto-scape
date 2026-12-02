@@ -115,8 +115,30 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
       3. `ui::component::FocusRequest::new` — 由 `pub` 收窄为 `pub(crate)`，`browser_shell.rs` 的聚焦请求依赖它。
       同时交付版 AutoUI 需要 `auto-lang 69f5f23ad0`（含 `crates/auto-ape`），旧 pin `c2dc31a5` 无法满足。
     - 这三处是上游对公开面的收缩，不是本仓可以合法绕过的用法问题；在本仓改用未公开入口或复制实现都会绕过接口合同。已把可编译的 pin 恢复为 `b5874336` / `c2dc31a5`，并把写好的受管交接用例停在 `plan-artifacts/auto-scape/plan-017/t03/autoscape_managed_handoff.rs.draft`（SHA-256 `bbc5a523bfb22cab005466bf3aed985ec31b7ccf3524b40797af9f09d5947b6c`），待上游恢复导出后直接启用。
-    - **仍需**：AutoUI 恢复这三个入口的公开导出（或给出等价的公开替代），或由 AutoScape 正式改为新公开面并重新验收。在此之前 T-03 的 V-02/V-03 无法编译执行。
-    - 真实鼠标输入：本次会话桌面为 Active（`UserInteractive=True`），但 `AUTOSCAPE_REAL_INPUT=1` 下 `wvclick` 真实页面点击连续三次未能触发下载（提示窗未出现、交接记录为空），非真实输入路径稳定通过（7.46 秒）。据此仍按未验记录。
+    - **仍需**：AutoUI 恢复这三个入口的公开导出（或给出等价的公开替代），或由 AutoScape 正式改为新公开面并重新验收。在此之前 T-03 的 V-02/V-03 无法编译执行。（已由下述 UI-143 解除。）
+    - **上游兼容计划（已交付归档）**。由 [AutoUI 143「AutoScape 原生消费接口兼容」](../../../auto-ui/docs/plans/archived/143-autoscape-native-consumer-compat.md) 完成并归档：
+      - **可消费交付提交**：`auto-ui` `8f3bf058a53239c99fe181936d27585efe77e96b`（`master`，包含 UI-141 `56815f55` 与 PLAN-143 `34ef5cb9`+`8f3bf058`；规范合同落地于 `auto-ui/docs/specs/runtime/ase-m0-frame-consumption.md`，SHA-256 `7259b2863634f6718af142713da5451ac4a4ce0b34e862637e36a492da40a16a`）。
+      - **配套兄弟仓固定修订**：`auto-lang` `6fafd595aba7758e97fe0d5bc1e99728dc8bcb94`（含 `69f5f23ad0`）、`auto-web` `5d974063ba0d44c6052de0432c211595867f9d45`、`auto-down` `ab065c6aa3870c1450cc35fb21b945567784d81d`。
+      - **锁文件与接续说明**：已以 017 `d7aa133` 源码零修改验证外部锁定构建（`cargo check --offline --locked --all-targets` 通过，`Cargo.lock` 仅新增 3 个本地 path crate `ace-session-host`/`auto-ace-session`/`auto-ape`，SHA-256 `b40100df605f9b15318df9569b82e190a8a53a59a6c16374555b606a530f322b`），`autoscape_auto_shell`（3/3）、`autoscape_native_gallery`（`p1128_v01` 1/1）、`autoscape_plan012_omnibox_focus_and_select`（2/2）及 UI-141 `plan141_v`（3/3）全绿。017 T-03 可在 `D:/autostack/.wt/scape-017/auto-scape` 按以上修订更新 `upstreams.json`、离线刷新 `Cargo.lock` 并启用 `autoscape_managed_handoff.rs.draft` 恢复正式桌面联验。
+    - **T-03 执行（2026-12-03，提交 `b70485e`）**。工作树按 UI-143 接续入口切换：`upstreams.json` 固定 auto-lang `6fafd595`、auto-ui `8f3bf058`、auto-web `5d97406`、auto-down `ab065c6`，`Cargo.lock` 离线最小刷新后 SHA-256 `b40100df605f9b15318df9569b82e190a8a53a59a6c16374555b606a530f322b`（与 143 收据逐字一致，只增 `ace-session-host`/`auto-ace-session`/`auto-ape`）。AutoScape 业务源码零修改。`scripts/setup-upstreams.ps1 -CheckOnly` 通过。debug/test，rustc 1.98.0，app SHA-256 `467ce6a4953e4619257088db62266cee583e3e4e001c1202cfc409404f00c8bd`。
+    - 新增 `tests/autoscape_managed_handoff.rs`（SHA-256 `ed131437d1ceff9f945f5ade34660da1740cf90dc5dda6c9295cc26317d6d74f`）：用 AutoUI 正式入口 `resolve_manifest_host_shared_for_app(AutoOS 根, "auto-get", "auto-scape")` 取得宿主投递的三键，再运行真实 `auto-scape.exe` 与真实 `downloads-service.exe`（`D:/autostack/auto-os/apps/auto-get/dist`，`ef826185…`）及真实 `fp-policy.json`。需 `AUTO_OS_ROOT` 与 `ACE_NODE_DESKTOP_PREPARED_RUSTC`。来源站是回环桩，文件 65,536 字节、分块发送。
+
+      | 用例 | 实际断言 | 结果 |
+      |---|---|---|
+      | `p017_v03_managed_host_delivers_verified_identity_and_auto_scape_hands_off` | 宿主核验通过并投递 `AUTO_GET_DAEMON`/`AUTO_GET_DAEMON_PID`/`AUTOGET_HANDOFF_CRED`；客户端核对监听进程后记录 `seen → accepting → prepared → browser_cancelled → confirmed`，带真实 `task_id`；`POST /api/list` 中该文件恰好一个任务；AutoGet 自行取回文件落到 `Downloads\AutoScape\file.bin`，字节逐一致；来源站看到浏览器的请求在 16 KB 处中止，随后 AutoGet 请求两次 | 通过，6.4–7.9 秒 |
+      | `p017_v02_same_interface_listener_is_refused_with_the_vouched_process_elsewhere` | 地址指向同接口（`downloads.fpack/1`）的另一监听者、担保进程另在：记录 `service_identity_mismatch → seen → released(service_identity_mismatch) → finished`，从未显示提示，该监听者收到的请求数为零，浏览器下载完整落盘 | 通过 |
+      | `p017_v02_service_gone_after_delivery_keeps_the_browser_download` | 三键投递后停掉受管服务（确认端口无应答）：同样具名拒绝、无提示、无交接，浏览器下载完整落盘，来源站只有浏览器那一次请求；下一用例的正式入口自动把服务重新拉起 | 通过 |
+
+      合计（`cargo test --offline --locked -j 4 --test autoscape_download_handoff --test autoscape_managed_handoff --test autoscape_windows_browser_mvp -- --test-threads=1`）：12/12（81.46 秒）、3/3（19.24 秒）、7/7（58.51 秒），含此前受窗口遮挡波动的 `p008_v03a/b`。日志 `D:/autostack/plan-artifacts/auto-scape/plan-017/t03/final-t03.log`，SHA-256 `83f43d051f54301c9daf6b1530d9dacfe920e8c56eb3c463c9b126c756479db3`。
+    - 实施中得到的两条生产事实：
+      - 受管服务按策略限定落点作用域。把 `AUTOSCAPE_HANDOFF_DIR` 指到 `Downloads\AutoScape` 之外时，`prepare` 返回 `permission_denied`，浏览器继续下载。受管用例因此使用浏览器默认目录，并在核对后删除落盘文件。
+      - 正式入口在服务未运行时会启动它；「服务不可达」的负控只能在投递后制造。
+    - 用例草稿自身的三处缺陷已修（不属产品）：桩的接受套接字继承了监听器的非阻塞模式；一行同线程重复加锁造成死锁；脚本按固定 tick 点击早于页面提交。
+    - 仍未验：
+      - 真实鼠标输入第四次复跑仍不触发下载（`AUTOSCAPE_REAL_INPUT=1`，`t03/real-input-4.log`）。提示窗与页面的点击仍走投递消息。
+      - 下载中心界面对该任务的实际显示没有自动化证据；本节只验了任务列表接口。「打开/定位」接口不存在，见 §10。
+      - 真实桌面进程（AutoOS `ui-desktop.exe`）投递三键这一步由正式入口函数代跑，没有启动桌面壳本身。
+      - 「下载先完成」「未证实取消」「关闭页签」三条竞态只在隔离套件（015 与 T-02）验证过，未对真实服务复跑。
 - [ ] T-04 复审产品入口及证据
   - owner_stage: review。依赖 T-03。核真实入口、负控和规范增量。AC-04。
 - [ ] T-05 落地并归档
