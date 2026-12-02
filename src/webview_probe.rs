@@ -14,6 +14,7 @@
 
 mod permissions;
 mod browsing_data_platform;
+mod downloads_popup;
 use crate::site_permissions::{PermissionAnswer, PermissionPrompt};
 use serde_json::json;
 use std::cell::RefCell;
@@ -217,6 +218,8 @@ pub enum WebViewOutcome {
     SitePermissionPrompt(Option<PermissionPrompt>),
     SitePermissionClicked { id: i32, answer: PermissionAnswer },
     SitePermissionError(String),
+    DownloadControl { task_id: String, action: String },
+    DownloadOpenCenter,
     BrowsingDataReport(crate::browsing_data::ClearReport),
     ProcessFailed {
         tab_id: usize,
@@ -321,6 +324,7 @@ struct ProbeReport {
     handoff_events: Vec<serde_json::Value>,
     bounds_history: Vec<serde_json::Value>,
     menu_overlay_observation: Option<serde_json::Value>,
+    downloads_overlay_observation: Option<serde_json::Value>,
     focus_transitions: Vec<serde_json::Value>,
     script_results: BTreeMap<String, serde_json::Value>,
     closed_cleanly: bool,
@@ -346,6 +350,7 @@ struct ProbeState {
     last_host_visible: bool,
     menu_popup: Option<MenuPopupState>,
     permission_popup: Option<permissions::Popup>,
+    downloads_popup: Option<downloads_popup::Popup>,
     menu_clicked_dismissed: bool,
     com_initialized: bool,
     env: Option<ICoreWebView2Environment>,
@@ -382,6 +387,7 @@ impl ProbeState {
             last_host_visible: false,
             menu_popup: None,
             permission_popup: None,
+            downloads_popup: None,
             menu_clicked_dismissed: false,
             com_initialized: false,
             env: None,
@@ -1461,13 +1467,13 @@ unsafe fn configure_security_and_handlers(
     settings.SetIsWebMessageEnabled(false)?;
     settings.SetAreDefaultScriptDialogsEnabled(false)?;
     settings.SetIsBuiltInErrorPageEnabled(false)?;
-    // PLAN-015: page downloads may be handed to AutoGet; inert without managed configuration.
+    // PLAN-017: page downloads become tasks of the download service; inert without managed configuration.
     if let Some((tab_host, webview_host)) = with_probe(|state| {
         state.webview_host_hwnd.map(|webview_host| (state.host_hwnd.unwrap_or(webview_host), webview_host))
     })
     .flatten()
     {
-        crate::download_handoff::platform::install(tab_id, tab_host, webview_host, webview);
+        crate::downloads::platform::install(tab_id, tab_host, webview_host, webview);
     }
     let mut host_allowed = BOOL(1);
     let mut msg_enabled = BOOL(1);
@@ -2798,6 +2804,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             rect,
             scale,
             client_w,
+            client_h,
             wv_host,
             screen_rect,
             host_visible,
@@ -2812,6 +2819,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         rect,
         scale,
         client_w,
+        client_h,
         wv_host,
         screen_rect,
         host_visible,
@@ -2860,6 +2868,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
     }
     sync_menu_popup(hwnd, &layout, scale, client_w, &rect);
     permissions::sync_popup(hwnd, &layout, scale, client_w, &rect);
+    downloads_popup::sync_popup(hwnd, &layout, scale, client_w, client_h, &rect);
 }
 
 fn drive_pending_evals() {
@@ -3128,6 +3137,8 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
+                        // The tab's undecided downloads end with its WebView.
+                        crate::downloads::platform::forget_tab(tab_id);
                         if state.com_tabs.is_empty()
                             && !state.tabs.values().any(|tab| !tab.closed && tab.controller_pending)
                         {
@@ -3398,7 +3409,7 @@ pub fn sync_on_ui_thread(
     drive_pending_controllers();
     apply_layout_outside_borrow(layout);
     drive_pending_evals();
-    crate::download_handoff::platform::on_tick();
+    crate::downloads::platform::on_tick();
 
     with_probe(|state| {
         if let Some(prompt) = state.permissions.project() {
@@ -3417,7 +3428,7 @@ pub fn sync_on_ui_thread(
 }
 
 pub fn close_all_on_ui_thread() {
-    crate::download_handoff::platform::on_webviews_closing();
+    crate::downloads::platform::on_webviews_closing();
     uninstall_frameless_titlebar();
     let taken = with_probe(|state| {
         state.closing_all = true;
@@ -3428,6 +3439,7 @@ pub fn close_all_on_ui_thread() {
         }
         let popup = state.menu_popup.take().map(|p| p.hwnd);
         let permission_popup = state.permission_popup.take().map(|p| p.hwnd);
+        let downloads_popup = state.downloads_popup.take().map(|p| p.hwnd);
         let wv_host = state.webview_host_hwnd.take();
         state.last_host_screen_rect = None;
         state.last_host_visible = false;
@@ -3435,13 +3447,35 @@ pub fn close_all_on_ui_thread() {
         let created = state.report.webview_created;
         let permissions = state.permissions.forget_all();
         state.browsing_data.forget_all();
-        (coms, popup, permission_popup, wv_host, env, created, permissions)
+        (
+            coms,
+            popup,
+            permission_popup,
+            downloads_popup,
+            wv_host,
+            env,
+            created,
+            permissions,
+        )
     });
-    let Some((coms, popup, permission_popup, wv_host, env, created, pending_permissions)) = taken else {
+    let Some((
+        coms,
+        popup,
+        permission_popup,
+        downloads_popup,
+        wv_host,
+        env,
+        created,
+        pending_permissions,
+    )) = taken
+    else {
         return;
     };
     permissions::deny_all(pending_permissions, "window_close");
-    for p_hwnd in [popup, permission_popup].into_iter().flatten() {
+    for p_hwnd in [popup, permission_popup, downloads_popup]
+        .into_iter()
+        .flatten()
+    {
         if unsafe { IsWindow(Some(p_hwnd)).as_bool() } {
             let _ = unsafe { DestroyWindow(p_hwnd) };
         }
@@ -3485,6 +3519,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "live_controllers": state.com_tabs.len(),
             "fault_events": r.fault_events,
             "site_permissions": state.permissions.evidence(),
+            "downloads": crate::downloads::platform::evidence(),
             "browsing_data": state.browsing_data.evidence(),
             "browsing_data_report": state.browsing_data.report(),
             "process_snapshots": r.process_snapshots,
@@ -3496,6 +3531,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "handoff_events": r.handoff_events,
             "bounds_history": r.bounds_history,
             "menu_overlay_observation": r.menu_overlay_observation,
+            "downloads_overlay_observation": r.downloads_overlay_observation,
             "focus_transitions": r.focus_transitions,
             "script_results": r.script_results,
             "closed_cleanly": r.closed_cleanly,
@@ -3520,6 +3556,17 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             },
         })
     })
+}
+
+/// Whether the native download quick panel popup is currently visible with `what`
+/// (`visible`, `center`, `pause`, `resume` or `cancel`).
+pub fn downloads_popup_has(what: &str) -> bool {
+    downloads_popup::has_target(what)
+}
+
+/// Posts a Win32 click on the native download quick panel popup target.
+pub fn click_downloads_popup(what: &str) -> bool {
+    downloads_popup::click_target(what)
 }
 
 /// 生成测试脚本使用的安全 DOM 探针 JS（禁止在产品默认路径执行）。

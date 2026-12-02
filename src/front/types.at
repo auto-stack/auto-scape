@@ -48,3 +48,14 @@ pub type BrowsingResult {
     outcome str
     reason str
 }
+
+// PLAN-017: one row of the download quick panel.
+pub type DownloadTask {
+    index int
+    name str
+    state str
+    detail str
+    can_pause bool
+    can_resume bool
+    can_cancel bool
+}

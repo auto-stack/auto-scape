@@ -686,9 +686,19 @@ pub enum ShellAction {
         key: String,
         script: String,
     },
-    /// PLAN-015：真实鼠标点击页面元素；回答下载交接提示（仅 `--webview-probe`）。
+    /// 真实鼠标点击页面元素（仅 `--webview-probe`）。
     WebViewClick(String),
-    DownloadAnswer(bool),
+    /// PLAN-017：打开或关闭下载快速面板、控制其中一个任务、打开下载中心
+    /// （与外壳按钮走同一条宿主路径）。
+    DownloadsPanel(bool),
+    /// 等到刚发起的那个下载（没有则面板第一行）处于给定状态。
+    DownloadState(String),
+    DownloadControlLast(String),
+    DownloadControl { index: usize, action: String },
+    /// 等到网页上的原生下载浮层可见且包含目标按钮，再对其投递点击消息。
+    DownloadPopupWait(String),
+    DownloadPopupClick(String),
+    DownloadCenter,
     /// PLAN-019：`browsing:<kind>` 打开面板并确认清除该类别；`browsing:cancel`
     /// 取消待确认操作。与外壳按钮走同一条宿主路径。
     BrowsingOpen,
@@ -741,7 +751,12 @@ pub struct AutoscapeHost {
     site_permission_panel: bool,
     site_permission_prompt: Option<crate::site_permissions::PermissionPrompt>,
     site_permission_rules: Vec<crate::site_permissions::SiteRule>,
+    /// The last download panel seen on the UI thread, for evidence gathered elsewhere.
+    downloads_seen: std::sync::RwLock<crate::downloads::Panel>,
+    /// Test-only override for `.at` shell rendering checks without a live service.
+    downloads_override: Option<crate::downloads::Panel>,
     site_permission_error: String,
+    /// PLAN-017：待决的下载候选与最近一条结果提示。
     /// PLAN-019：浏览数据与隐私面板的待确认操作、最近结果与站点范围。
     browsing_panel: bool,
     browsing_pending: Option<crate::browsing_data::ClearRequest>,
@@ -958,6 +973,8 @@ impl AutoscapeHost {
             site_permission_panel: false,
             site_permission_prompt: None,
             site_permission_rules: Vec::new(),
+            downloads_seen: std::sync::RwLock::new(crate::downloads::platform::snapshot()),
+            downloads_override: None,
             site_permission_error: String::new(),
             browsing_panel: false,
             browsing_pending: None,
@@ -2179,6 +2196,10 @@ impl AutoscapeHost {
         self.open_menu = if self.open_menu == Some(menu) {
             None
         } else {
+            crate::downloads::platform::set_panel_open(false);
+            if let Some(panel) = self.downloads_override.as_mut() {
+                panel.open = false;
+            }
             Some(menu)
         };
     }
@@ -2210,6 +2231,56 @@ impl AutoscapeHost {
 
     pub(crate) fn site_permission_error(&self) -> &str {
         &self.site_permission_error
+    }
+
+    /// PLAN-017：工具栏下载按钮与快速面板的现状。
+    pub fn downloads_panel(&self) -> crate::downloads::Panel {
+        let panel = self
+            .downloads_override
+            .clone()
+            .unwrap_or_else(crate::downloads::platform::snapshot);
+        // The evidence is gathered on another thread, which cannot see the
+        // UI thread's state: keep the last panel seen here.
+        *self.downloads_seen.write().unwrap_or_else(|p| p.into_inner()) = panel.clone();
+        panel
+    }
+
+    /// Test hook: drive `.at` toolbar button states and quick panel without a service.
+    pub fn set_downloads_panel_for_test(&mut self, panel: Option<crate::downloads::Panel>) {
+        self.downloads_override = panel;
+    }
+
+    /// PLAN-017：打开面板时立即读取任务列表，并把未读标记清掉。
+    pub(crate) fn set_downloads_panel(&mut self, open: bool) {
+        if open {
+            self.close_menu();
+        }
+        if let Some(panel) = self.downloads_override.as_mut() {
+            panel.open = open;
+            if open {
+                panel.unread = false;
+            }
+        }
+        crate::downloads::platform::set_panel_open(open);
+        if open {
+            crate::downloads::platform::refresh();
+        }
+    }
+
+    /// PLAN-017：对外壳上第 `index` 行的任务执行暂停、继续或取消。
+    pub(crate) fn control_download(&mut self, index: usize, action: &str) {
+        if let Some(task) = crate::downloads::platform::snapshot().tasks.get(index) {
+            crate::downloads::platform::control(&task.task_id, action);
+        }
+    }
+
+    /// PLAN-017：「在 AutoGet 中查看」：请桌面宿主启动或激发 AutoGet。
+    pub(crate) fn open_download_center(&mut self) {
+        if let Err(reason) = crate::downloads::platform::open_app("auto-get") {
+            self.log("download-center", "auto-get", reason.to_owned());
+        } else {
+            self.log("download-center", "auto-get", "requested".to_owned());
+        }
     }
 
     // ----- PLAN-019：浏览数据与隐私 -----
@@ -2540,10 +2611,27 @@ impl AutoscapeHost {
                     .is_some_and(|f| substr == "*" || f.message.contains(substr.as_str()))
             }
             ShellAction::BrowsingWaitReport => self.browsing_report.is_some(),
+            ShellAction::DownloadState(wanted) => {
+                let state = crate::downloads::platform::last_task()
+                    .and_then(|(_, known)| known)
+                    .or_else(|| crate::downloads::platform::snapshot().tasks.first().map(|task| task.state.clone()));
+                state.as_deref() == Some(wanted.as_str())
+            }
+            ShellAction::DownloadPopupWait(what) => {
+                #[cfg(windows)]
+                {
+                    crate::webview_probe::downloads_popup_has(what)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = what;
+                    true
+                }
+            }
             ShellAction::DownloadWait { step, size } => {
                 #[cfg(windows)]
                 {
-                    crate::download_handoff::journal_wait(
+                    crate::downloads::journal_wait(
                         &crate::browser_shell::autoscape_config_root().unwrap_or_default(),
                         step,
                         *size,
@@ -2665,7 +2753,7 @@ impl AutoscapeHost {
                 #[cfg(windows)]
                 {
                     if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
-                        let clicked = crate::download_handoff::platform::real_click(selector);
+                        let clicked = crate::downloads::platform::real_click(selector);
                         self.log("webview-click", selector, clicked.to_string());
                         return Ok(());
                     }
@@ -2699,17 +2787,32 @@ impl AutoscapeHost {
             }
             ShellAction::BrowsingWaitReport => Ok(()),
             ShellAction::DownloadWait { .. } => Ok(()),
-            ShellAction::DownloadAnswer(accept) => {
+            ShellAction::DownloadState(_) => Ok(()),
+            ShellAction::DownloadsPanel(open) => {
+                self.set_downloads_panel(*open);
+                Ok(())
+            }
+            ShellAction::DownloadControl { index, action } => {
+                self.control_download(*index, action);
+                Ok(())
+            }
+            ShellAction::DownloadControlLast(action) => {
+                crate::downloads::platform::control_last(action);
+                Ok(())
+            }
+            ShellAction::DownloadPopupWait(_) => Ok(()),
+            ShellAction::DownloadPopupClick(what) => {
                 #[cfg(windows)]
-                {
-                    if self.webview_options.as_ref().is_some_and(|o| o.probe_mode) {
-                        let answered = crate::download_handoff::platform::answer(*accept);
-                        self.log("download-answer", "prompt", answered.to_string());
-                        return Ok(());
-                    }
+                if !crate::webview_probe::click_downloads_popup(what) {
+                    return Err(format!("downloads popup target not available: {what}"));
                 }
-                #[allow(unreachable_code)]
-                Err("download answer refused outside --webview-probe".to_string())
+                #[cfg(not(windows))]
+                let _ = what;
+                Ok(())
+            }
+            ShellAction::DownloadCenter => {
+                self.open_download_center();
+                Ok(())
             }
             ShellAction::FocusAddressBar => {
                 #[cfg(windows)]
@@ -3699,6 +3802,13 @@ impl AutoscapeHost {
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
                     self.site_permission_error = format!("站点权限错误：{error}");
                 }
+                crate::webview_probe::WebViewOutcome::DownloadControl { task_id, action } => {
+                    crate::downloads::platform::control(&task_id, &action);
+                }
+                crate::webview_probe::WebViewOutcome::DownloadOpenCenter => {
+                    self.set_downloads_panel(false);
+                    self.open_download_center();
+                }
                 other @ (crate::webview_probe::WebViewOutcome::ProcessFailed { .. }
                 | crate::webview_probe::WebViewOutcome::BrowserProcessExited { .. }) => {
                     self.apply_webview_outcome(other);
@@ -4383,6 +4493,7 @@ impl AutoscapeHost {
                 "action": e.action, "address": e.address, "outcome": e.outcome,
             })).collect::<Vec<_>>(),
             "webview_probe": self.webview_evidence_json(),
+            "downloads": crate::downloads::panel_evidence(&self.downloads_seen.read().unwrap_or_else(|p| p.into_inner())),
             "session_recovery": {
                 "is_writer": self.is_session_writer,
                 "load_state": self.session_load_state,

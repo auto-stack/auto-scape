@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -66,7 +66,13 @@ widget App {
         PushSitePermissionItem(str, int, str, str),
         WindowMinimize,
         WindowMaximizeToggle,
-        WindowClose
+        WindowClose,
+        ToggleDownloadsPanel,
+        DownloadControl(int, str),
+        OpenDownloadCenter,
+        SyncDownloads(bool, bool, bool, bool, bool, str),
+        ClearDownloadTasks,
+        PushDownloadTask(int, str, str, str, bool, bool, bool)
     }
 
     bind {
@@ -124,6 +130,14 @@ widget App {
         var site_permission_kind str = ""
         var site_permission_error str = ""
         var site_permission_items List<SitePermissionItem> = []
+        var downloads_available bool = false
+        var downloads_open bool = false
+        var downloads_inline_open bool = false
+        var downloads_active bool = false
+        var downloads_unread bool = false
+        var downloads_error str = ""
+        var downloads_panel_style str = "absolute top-[89px] right-[52px] w-80 p-2 gap-1 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50"
+        var download_tasks List<DownloadTask> = []
         var browsing_available bool = false
         var browsing_open bool = false
         var browsing_site str = ""
@@ -206,6 +220,19 @@ widget App {
                 if !.narrow {
                     button "bookmark收藏面板" { onclick: .ToggleFavoritesPanel, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
+                if .download_tasks.len() > 0 || .downloads_open || .downloads_error != "" {
+                    // A running task colours the button; there is no animation.
+                    if .downloads_active || .downloads_open {
+                        button "download下载" { onclick: .ToggleDownloadsPanel, style: "h-8 w-8 p-0 rounded-md bg-accent text-primary" }
+                    } else if .downloads_unread {
+                        row (style: "relative h-8 w-8 items-center justify-center") {
+                            button "download下载" { onclick: .ToggleDownloadsPanel, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
+                            text "•" { style: "absolute top-0 right-0.5 text-xs font-bold text-primary pointer-events-none" }
+                        }
+                    } else {
+                        button "download下载" { onclick: .ToggleDownloadsPanel, style: "h-8 w-8 p-0 rounded-md bg-transparent text-foreground hover:bg-accent hover:text-accent-foreground" }
+                    }
+                }
                 if .open_menu == "window" {
                     button "more-vertical菜单" { onclick: .MenuToggle("window"), style: "h-8 w-8 p-0 rounded-md bg-accent text-primary" }
                 } else {
@@ -246,6 +273,38 @@ widget App {
                         button "允许该站点" { onclick: .AnswerSitePermission(.site_permission_prompt, "allow"), style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
                         button "拒绝" { onclick: .AnswerSitePermission(.site_permission_prompt, "deny"), style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
                     }
+                }
+            }
+            // PLAN-017：下载快速面板。有网页 HWND 时网页会遮住这一区域，宿主用同一样式的浮层呈现并回传同一操作。
+            if .downloads_inline_open {
+                col (style: .downloads_panel_style) {
+                    text "下载" { style: "px-2 py-1 text-sm font-semibold" }
+                    if .downloads_error != "" {
+                        text .downloads_error { style: "px-2 py-1 text-sm text-muted-foreground" }
+                    } else if .download_tasks.len() == 0 {
+                        text "还没有下载" { style: "px-2 py-1 text-sm text-muted-foreground" }
+                    }
+                    for item in .download_tasks {
+                        if 5 > item.index {
+                            col (style: "px-2 py-1 gap-0.5") {
+                                text item.name { style: "text-sm break-all" }
+                                text f"${item.state} · ${item.detail}" { style: "text-xs text-muted-foreground" }
+                                row (style: "gap-1") {
+                                    if item.can_pause {
+                                        button "暂停" { onclick: .DownloadControl(item.index, "pause"), style: "px-2 py-0.5 rounded bg-transparent text-xs hover:bg-accent" }
+                                    }
+                                    if item.can_resume {
+                                        button "继续" { onclick: .DownloadControl(item.index, "resume"), style: "px-2 py-0.5 rounded bg-transparent text-xs hover:bg-accent" }
+                                    }
+                                    if item.can_cancel {
+                                        button "取消" { onclick: .DownloadControl(item.index, "cancel"), style: "px-2 py-0.5 rounded bg-transparent text-xs hover:bg-accent" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row (style: "my-1 border-t border-border") {}
+                    button "在 AutoGet 中查看" { onclick: .OpenDownloadCenter, style: "w-full px-2 py-1.5 rounded-md bg-transparent text-sm text-left text-primary hover:bg-accent" }
                 }
             }
 
@@ -766,6 +825,11 @@ widget App {
             .preview_error = preview_error
             .custom_titlebar = custom_titlebar
             .window_maximized = window_maximized
+            if narrow {
+                .downloads_panel_style = "absolute top-[89px] left-0 w-full p-2 gap-1 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50"
+            } else {
+                .downloads_panel_style = "absolute top-[89px] right-[52px] w-80 p-2 gap-1 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50"
+            }
         }
         .SyncViewport(show_outlet bool, show_gallery bool, catalog_filter str, address_fallback str) -> {
             .show_outlet = show_outlet
@@ -920,6 +984,43 @@ widget App {
                 kind: kind,
                 label: label,
                 decision: decision
+            })
+        }
+        .ToggleDownloadsPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "download_panel"
+            .cmd_arg = "toggle"
+        }
+        .DownloadControl(index int, action str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "download_control"
+            .cmd_arg = action
+            .cmd_index = index
+        }
+        .OpenDownloadCenter -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "download_center"
+        }
+        .SyncDownloads(available bool, open bool, inline_open bool, active bool, unread bool, error str) -> {
+            .downloads_available = available
+            .downloads_open = open
+            .downloads_inline_open = inline_open
+            .downloads_active = active
+            .downloads_unread = unread
+            .downloads_error = error
+        }
+        .ClearDownloadTasks -> {
+            .download_tasks = []
+        }
+        .PushDownloadTask(index int, name str, state str, detail str, can_pause bool, can_resume bool, can_cancel bool) -> {
+            .download_tasks.push(DownloadTask {
+                index: index,
+                name: name,
+                state: state,
+                detail: detail,
+                can_pause: can_pause,
+                can_resume: can_resume,
+                can_cancel: can_cancel
             })
         }
     }

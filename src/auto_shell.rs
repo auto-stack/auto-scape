@@ -166,6 +166,7 @@ struct SyncSnapshot {
     history: Vec<HistorySyncRow>,
     history_state: HistoryStateSyncRow,
     site_permissions: SitePermissionsSync,
+    downloads: DownloadsSync,
     browsing_data: BrowsingDataSync,
 }
 
@@ -191,6 +192,13 @@ struct SitePermissionsSync {
     inline_prompt: Option<crate::site_permissions::PermissionPrompt>,
     error: String,
     rules: Vec<crate::site_permissions::SiteRule>,
+}
+
+/// PLAN-017：工具栏下载按钮与快速面板。有网页 HWND 时由宿主浮层呈现，这里同步状态与非网页页签内联面板。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DownloadsSync {
+    panel: crate::downloads::Panel,
+    inline_open: bool,
 }
 
 pub struct AutoShellRuntime {
@@ -499,6 +507,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         history,
         history_state,
         site_permissions,
+        // The trusted owned popup covers the WebView HWND once it is visible.
+        downloads: {
+            let panel = host.downloads_panel();
+            let inline_open = panel.open && !has_webview;
+            DownloadsSync { panel, inline_open }
+        },
         browsing_data: BrowsingDataSync {
             available: host.browsing_data_available(),
             open: host.browsing_panel(),
@@ -541,9 +555,32 @@ fn state_str(states: &[(String, AceStateValue)], name: &str) -> String {
 
 impl AutoShellRuntime {
     pub fn new() -> Result<Self, String> {
+        // Both `extract_shortcuts` and `PackageStateEngine::new` compile the same
+        // static embedded `.at` sources independently. Cache the extracted bind
+        // map once per process and overlap the first extraction with engine
+        // compilation so startup pays one compile pass instead of two serially.
+        static SHORTCUTS_CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
         let units = package_units();
-        let shortcuts = extract_shortcuts(&units)?;
-        let mut engine = PackageStateEngine::new(units, "app::main", LegacyWidgetAlias::Accept)?;
+        let (shortcuts, engine_res) = if let Some(cached) = SHORTCUTS_CACHE.get() {
+            (
+                Ok(cached.clone()),
+                PackageStateEngine::new(units, "app::main", LegacyWidgetAlias::Accept),
+            )
+        } else {
+            let shortcut_units = units.clone();
+            std::thread::scope(|s| {
+                let handle = s.spawn(|| extract_shortcuts(&shortcut_units));
+                let engine = PackageStateEngine::new(units, "app::main", LegacyWidgetAlias::Accept);
+                let shortcuts = handle
+                    .join()
+                    .map_err(|_| "shortcut extraction thread panicked".to_string())
+                    .and_then(|res| res);
+                (shortcuts, engine)
+            })
+        };
+        let shortcuts = shortcuts?;
+        let _ = SHORTCUTS_CACHE.set(shortcuts.clone());
+        let mut engine = engine_res?;
         engine.mount(SHELL_INSTANCE_ID, Vec::new())?;
         Ok(Self {
             engine,
@@ -825,6 +862,38 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.downloads != snap.downloads) {
+            let panel = &snap.downloads.panel;
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDownloads",
+                &[
+                    AceStateValue::Bool(panel.available),
+                    AceStateValue::Bool(panel.open),
+                    AceStateValue::Bool(snap.downloads.inline_open),
+                    AceStateValue::Bool(panel.active()),
+                    AceStateValue::Bool(panel.unread),
+                    AceStateValue::Str(panel.error.clone()),
+                ],
+            )?;
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearDownloadTasks")?;
+            for (index, task) in panel.tasks.iter().enumerate() {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushDownloadTask",
+                    &[
+                        AceStateValue::Int(index as i32),
+                        AceStateValue::Str(task.file_name()),
+                        AceStateValue::Str(task.label().to_owned()),
+                        AceStateValue::Str(crate::downloads::progress_label(task)),
+                        AceStateValue::Bool(task.in_progress()),
+                        AceStateValue::Bool(task.can_resume()),
+                        AceStateValue::Bool(!task.is_final()),
+                    ],
+                )?;
+            }
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1026,8 +1095,14 @@ impl AutoShellRuntime {
             | ShellAction::WebViewWaitEval(_)
             | ShellAction::WebViewEval { .. }
             | ShellAction::WebViewClick(_)
-            | ShellAction::DownloadAnswer(_)
+            | ShellAction::DownloadsPanel(_)
             | ShellAction::DownloadWait { .. }
+            | ShellAction::DownloadControl { .. }
+            | ShellAction::DownloadState(_)
+            | ShellAction::DownloadControlLast(_)
+            | ShellAction::DownloadPopupWait(_)
+            | ShellAction::DownloadPopupClick(_)
+            | ShellAction::DownloadCenter
             | ShellAction::BrowsingOpen
             | ShellAction::BrowsingClear(_)
             | ShellAction::BrowsingCancel
@@ -1054,6 +1129,14 @@ impl AutoShellRuntime {
             )
         {
             host.close_menu();
+        }
+        if host.downloads_panel().open
+            && !matches!(
+                kind,
+                "download_panel" | "download_control" | "download_center" | "hover_in" | "hover_out"
+            )
+        {
+            host.set_downloads_panel(false);
         }
         match kind {
             "menu_toggle" => {
@@ -1205,6 +1288,21 @@ impl AutoShellRuntime {
                 if let Some(answer) = crate::site_permissions::PermissionAnswer::from_command(arg) {
                     host.answer_site_permission(index as i32, answer);
                 }
+                Ok(())
+            }
+            "download_panel" => {
+                if arg == "toggle" {
+                    host.set_downloads_panel(!host.downloads_panel().open);
+                }
+                Ok(())
+            }
+            "download_control" => {
+                // `index` is the task's row in the panel as the shell last saw it.
+                host.control_download(index, arg);
+                Ok(())
+            }
+            "download_center" => {
+                host.open_download_center();
                 Ok(())
             }
             other => Err(format!("unknown auto-shell host command `{other}`")),
@@ -1584,6 +1682,12 @@ impl Component for AutoscapeAutoWindow {
 
     fn tick_interval_ms(&self) -> Option<u32> {
         Some(20)
+    }
+
+    /// Requests for the desktop bus, such as "open AutoGet", leave through
+    /// here: the desktop client forwards them to the host.
+    fn drain_desktop_commands(&mut self) -> Vec<String> {
+        crate::app_link::take()
     }
 
     fn tick_msg(&self) -> Option<ShellAutoMsg> {

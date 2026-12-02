@@ -151,6 +151,7 @@ const ICON_STOP: &str = "\u{ee01}x\u{ee02}\u{ee03}停止";
 const ICON_STAR: &str = "\u{ee01}star\u{ee02}\u{ee03}收藏当前页";
 const ICON_BOOKMARK: &str = "\u{ee01}bookmark\u{ee02}\u{ee03}收藏面板";
 const ICON_MENU: &str = "\u{ee01}more-vertical\u{ee02}\u{ee03}菜单";
+const ICON_DOWNLOAD: &str = "\u{ee01}download\u{ee02}\u{ee03}下载";
 const ICON_PLUS: &str = "\u{ee01}plus\u{ee02}\u{ee03}新建页签";
 const ICON_CLOSE: &str = "\u{ee01}x\u{ee02}\u{ee03}关闭页签";
 
@@ -1147,6 +1148,182 @@ fn p001_v06_auto_os_desktop_protocol_launch() {
         "p001_v06_auto_os_desktop_protocol_launch elapsed: {:?}",
         started.elapsed()
     );
+}
+
+fn element_style(el: &WidgetElement) -> &str {
+    el.properties
+        .iter()
+        .find_map(|(k, v)| (k == "style" || k == "class").then_some(v.as_str()))
+        .unwrap_or_default()
+}
+
+/// PLAN-017 V-03 (`.at` shell): toolbar download icon visibility, active color,
+/// unread dot lifecycle, inline quick panel rows/actions/limit and narrow layout.
+#[test]
+fn p017_v03_toolbar_download_button_states_and_inline_panel() {
+    use auto_scape::downloads::{Panel, Task};
+
+    let tmp = scratch("p017-v03-shell");
+    let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().to_path_buf());
+    let mut rt = AutoShellRuntime::from_host(&host, false).expect("mount .at shell");
+
+    // 1. No tasks, closed, no error -> toolbar download button is hidden.
+    let frame = rt.frame().expect("frame");
+    assert!(
+        element_by_label(frame.view(), ICON_DOWNLOAD).is_none(),
+        "toolbar download button must be hidden with no tasks"
+    );
+
+    // 2. Active task -> button appears left of menu in active color (`text-primary`).
+    let running = Task {
+        task_id: "tsk_run".to_owned(),
+        state: "running".to_owned(),
+        bytes_written: 256_000,
+        total_bytes: Some(1_024_000),
+        managed_target: r"C:\Users\u\Downloads\AutoScape\archive.bin".to_owned(),
+        updated_at: 20,
+    };
+    host.set_downloads_panel_for_test(Some(Panel {
+        available: true,
+        open: false,
+        unread: false,
+        tasks: vec![running.clone()],
+        error: String::new(),
+    }));
+    rt.sync_from_host(&host, false).unwrap();
+    let frame = rt.frame().expect("frame");
+    let (_, toolbar) = browser_rows(frame.view());
+    let dl_pos = toolbar
+        .children
+        .iter()
+        .position(|item| matches!(item, WidgetViewItem::Element(el) if el.label.as_deref() == Some(ICON_DOWNLOAD)))
+        .expect("download button present in toolbar");
+    let menu_pos = toolbar
+        .children
+        .iter()
+        .position(|item| matches!(item, WidgetViewItem::Element(el) if el.label.as_deref() == Some(ICON_MENU)))
+        .expect("menu button present in toolbar");
+    assert_eq!(dl_pos + 1, menu_pos, "download button sits directly left of menu");
+    let dl_btn = element_by_label(frame.view(), ICON_DOWNLOAD).unwrap();
+    assert!(
+        element_style(dl_btn).contains("text-primary"),
+        "running download colours button with text-primary: {}",
+        element_style(dl_btn)
+    );
+
+    // 3. Click toolbar button -> opens inline panel showing filename, state+progress,
+    //    pause/cancel (not resume) and "在 AutoGet 中查看".
+    fire_button(&mut rt, &mut host, false, ICON_DOWNLOAD, "ToggleDownloadsPanel");
+    let texts = frame_texts(&rt);
+    assert!(texts.iter().any(|t| t == "下载"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "archive.bin"), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("下载中") && t.contains("25%")),
+        "row carries state word and progress: {texts:?}"
+    );
+    let frame = rt.frame().expect("frame");
+    assert!(find_frame_event(frame.view(), "onclick", "DownloadControl", Some("暂停")).is_some());
+    assert!(find_frame_event(frame.view(), "onclick", "DownloadControl", Some("取消")).is_some());
+    assert!(find_frame_event(frame.view(), "onclick", "DownloadControl", Some("继续")).is_none());
+    assert!(
+        find_frame_event(
+            frame.view(),
+            "onclick",
+            "OpenDownloadCenter",
+            Some("在 AutoGet 中查看"),
+        )
+        .is_some()
+    );
+    // Wide mode places panel below the toolbar button.
+    let wide_panel = element_by_style_contains(frame.view(), "right-[52px] w-80")
+        .expect("wide inline download panel");
+    assert_eq!(wide_panel.tag, "col");
+
+    // 4. Narrow mode stretches the inline panel across the window width.
+    rt.sync_from_host(&host, true).unwrap();
+    let narrow_frame = rt.frame().expect("narrow frame");
+    assert!(
+        element_by_style_contains(narrow_frame.view(), "left-0 w-full").is_some(),
+        "narrow inline panel fills width"
+    );
+
+    // 5. More than 5 tasks -> panel caps visible rows at 5.
+    let six_tasks: Vec<Task> = (0..6)
+        .map(|i| Task {
+            task_id: format!("tsk_{i}"),
+            state: "completed".to_owned(),
+            bytes_written: 100,
+            total_bytes: Some(100),
+            managed_target: format!(r"C:\Downloads\item-{i}.bin"),
+            updated_at: 100 - i as i64,
+        })
+        .collect();
+    host.set_downloads_panel_for_test(Some(Panel {
+        available: true,
+        open: true,
+        unread: false,
+        tasks: six_tasks,
+        error: String::new(),
+    }));
+    rt.sync_from_host(&host, false).unwrap();
+    let texts = frame_texts(&rt);
+    assert!(texts.iter().any(|t| t == "item-0.bin"));
+    assert!(texts.iter().any(|t| t == "item-4.bin"));
+    assert!(
+        !texts.iter().any(|t| t == "item-5.bin"),
+        "at most 5 rows in the quick panel: {texts:?}"
+    );
+
+    // 6. Finished task while panel is closed + unread -> normal color button + unread dot.
+    let done = Task {
+        state: "completed".to_owned(),
+        bytes_written: 1_024_000,
+        ..running
+    };
+    host.set_downloads_panel_for_test(Some(Panel {
+        available: true,
+        open: false,
+        unread: true,
+        tasks: vec![done],
+        error: String::new(),
+    }));
+    rt.sync_from_host(&host, false).unwrap();
+    let frame = rt.frame().expect("unread frame");
+    let dl_btn = element_by_label(frame.view(), ICON_DOWNLOAD).expect("button stays visible");
+    assert!(
+        element_style(dl_btn).contains("text-foreground")
+            && !element_style(dl_btn).contains("text-primary"),
+        "finished download uses normal button colour: {}",
+        element_style(dl_btn)
+    );
+    assert!(
+        element_by_label(frame.view(), "•").is_some(),
+        "unread dot shown for finished download"
+    );
+
+    // 7. Opening the panel clears the unread dot; closing leaves plain normal color.
+    fire_button(&mut rt, &mut host, false, ICON_DOWNLOAD, "ToggleDownloadsPanel");
+    assert!(!host.downloads_panel().unread);
+    fire_button(&mut rt, &mut host, false, ICON_DOWNLOAD, "ToggleDownloadsPanel");
+    let frame = rt.frame().expect("read frame");
+    assert!(
+        element_by_label(frame.view(), "•").is_none(),
+        "unread dot cleared after opening the panel"
+    );
+    let dl_btn = element_by_label(frame.view(), ICON_DOWNLOAD).unwrap();
+    assert!(element_style(dl_btn).contains("text-foreground"));
+
+    // 8. Service unavailable -> panel shows "下载服务不可用".
+    host.set_downloads_panel_for_test(Some(Panel {
+        available: false,
+        open: true,
+        unread: false,
+        tasks: Vec::new(),
+        error: "下载服务不可用".to_owned(),
+    }));
+    rt.sync_from_host(&host, false).unwrap();
+    let texts = frame_texts(&rt);
+    assert!(texts.iter().any(|t| t == "下载服务不可用"), "{texts:?}");
 }
 
 // Unused import guard check

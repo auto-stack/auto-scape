@@ -222,6 +222,9 @@ fn main() {
         install_auto_shell(runtime);
     }
     install_shell_host(host);
+    // The download service front end starts with the application, not with the
+    // first page: its task list is there before any page is open.
+    auto_scape::downloads::platform::start();
 
     if exit_on_script {
         let observer_path = evidence_path
@@ -282,6 +285,7 @@ fn main() {
     let window_result = match (shell_kind, desktop_endpoint) {
         (ShellKind::Auto, Some(endpoint)) => {
             let (width, height) = vm_window_size();
+            auto_scape::app_link::mark_desktop();
             run_native_client(
                 AutoscapeAutoWindow::default(),
                 ClientOpts {
@@ -491,20 +495,56 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                 }
             }
             "wvclick" => {
-                let Some(selector) = rest.first() else {
+                if rest.is_empty() {
                     eprintln!("auto-scape: wvclick needs <css selector>: {part}");
                     std::process::exit(2);
-                };
+                }
                 ShellAction::WebViewClick(rest.join(":"))
             }
-            "dlanswer" => ShellAction::DownloadAnswer(match rest.first().copied() {
-                Some("yes") => true,
-                Some("no") => false,
+            "dlpanel" => ShellAction::DownloadsPanel(match rest.first().copied() {
+                Some("open") => true,
+                Some("close") => false,
                 _ => {
-                    eprintln!("auto-scape: dlanswer needs yes|no: {part}");
+                    eprintln!("auto-scape: dlpanel needs open|close: {part}");
                     std::process::exit(2);
                 }
             }),
+            "dlctl" => match (rest.first().copied(), rest.get(1).copied()) {
+                (Some("last"), Some(action @ ("pause" | "resume" | "cancel"))) => {
+                    ShellAction::DownloadControlLast(action.to_owned())
+                }
+                (Some(index), Some(action @ ("pause" | "resume" | "cancel"))) => match index.parse::<usize>() {
+                    Ok(index) => ShellAction::DownloadControl { index, action: action.to_owned() },
+                    Err(_) => {
+                        eprintln!("auto-scape: dlctl needs <row>|last pause|resume|cancel: {part}");
+                        std::process::exit(2);
+                    }
+                },
+                _ => {
+                    eprintln!("auto-scape: dlctl needs <row> pause|resume|cancel: {part}");
+                    std::process::exit(2);
+                }
+            },
+            "dlcenter" => ShellAction::DownloadCenter,
+            "dlstate" => ShellAction::DownloadState(rest.join(":")),
+            "dlpopupwait" => match rest.first().copied() {
+                Some(what @ ("visible" | "center" | "pause" | "resume" | "cancel")) => {
+                    ShellAction::DownloadPopupWait(what.to_owned())
+                }
+                _ => {
+                    eprintln!("auto-scape: dlpopupwait needs visible|center|pause|resume|cancel: {part}");
+                    std::process::exit(2);
+                }
+            },
+            "dlpopup" => match rest.first().copied() {
+                Some(what @ ("center" | "pause" | "resume" | "cancel")) => {
+                    ShellAction::DownloadPopupClick(what.to_owned())
+                }
+                _ => {
+                    eprintln!("auto-scape: dlpopup needs center|pause|resume|cancel: {part}");
+                    std::process::exit(2);
+                }
+            },
             "browsing" => {
                 let sub = rest.first().copied().unwrap_or("");
                 match sub {
