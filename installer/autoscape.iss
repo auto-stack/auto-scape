@@ -9,8 +9,9 @@
 ; Per user, no administrator: the program goes to %LOCALAPPDATA%\Programs\AutoScape
 ; and the profile stays in %USERPROFILE%\.config\autoos\apps\autoscape, outside
 ; the install directory, so an upgrade keeps it and the uninstaller leaves it.
-; NOT YET COMPILED: this definition was written without Inno Setup on the
-; build machine. Compile and run it before relying on it.
+; Compiled with Inno Setup 6 (ISCC.exe). Missing-runtime online bootstrapper
+; branches (WebView2 / VC++ 2015-2022) remain to be tested on a bare Windows
+; machine without those system runtimes.
 
 #ifndef AppVersion
   #define AppVersion "0.0.0.0"
@@ -55,7 +56,7 @@ CloseApplications=yes
 CloseApplicationsFilter=*.exe,*.dll
 RestartApplications=no
 SetupLogging=yes
-UninstallDisplayName=AutoScape {#AppVersion}
+UninstallDisplayName=AutoScape {#AppVersion} ({#SourceShort})
 VersionInfoVersion={#AppVersion}
 VersionInfoDescription=AutoScape {#AppVersion} ({#SourceRevision})
 
