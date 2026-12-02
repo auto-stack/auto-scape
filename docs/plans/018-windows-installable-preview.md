@@ -4,7 +4,7 @@ status: executing
 feature_name: Windows 可安装预览版
 author: [Codex]
 created_at: 2026-12-01
-updated_at: 2026-12-02
+updated_at: 2026-12-03
 plan_revision: 1
 current_step: 1
 total_steps: 5
@@ -99,6 +99,18 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     | `p018_v01_version_names_the_build` | `--version` 以 `auto-scape <Cargo 版本>` 开头 | <0.1 |
 
     单元 `cargo test --locked --offline -j 6 --lib install_layout` 2/2（`p018_v05` 命名）：provider 身份取自 stamp 第三行、缺失为具名失败；安装路径位于 `resources/` 下。
+  - 2026-12-03 变基与修复重验：已在独立工作树 `D:/autostack/.wt/scape-018/auto-scape`（分支 `codex/plan-018-dev`）将 `6276efb` 干净变基到含 PLAN-019 与 PLAN-017 r2 的最新 `main`（`ffb92ad`）生成 `4d54cda`，并补充提交 `cc1922ba96c8b43647476ea0c50ba7e336095ba0` 修复安装器/打包缺陷：
+    - `installer/autoscape.iss`：补 `/DSourceShort` 对齐输出文件名 `AutoScapeSetup-<ver>.0-<short>.exe`；将 VC++ 2015–2022（x64）检测改为真实注册表 DWORD（`Installed=1`、`Major/Minor >= 14.20`）加 `System32` DLL 回退、`vc_redist.x64.exe` 走 `ShellExec('runas', ...)` 提权、`DownloadTemporaryFile` 加 `try..except`、`WizardSilent` 防卡弹窗、增加 `[InstallDelete]`/`[UninstallDelete]` 清理 `{app}\resources` 与 `SetupLogging=yes`（仍保持未编译草稿状态）。
+    - `scripts/package-preview.ps1`：兼容自带 Windows PowerShell 5.1 与 PowerShell 7；新增 `-FromPayload <dir>` 模式，可在无 Git/Rust 的干净 Windows 验机内逐文件复核 `release-manifest.json` 全部 SHA-256 后直接调用 `ISCC.exe` 编译安装器。
+    - `src/install_layout.rs` / `src/main.rs` / `src/webview_probe.rs`：修正 `ASE_M0_TEXT_ROOT` 环境变量优先于包内 `resources/ase-m0/fixtures` 并补单测；清除缺失 WebView2 提示串多余空格。
+    - 重跑验证（`upstreams.json` 固定 `auto-lang 6fafd595` / `auto-ui 8f3bf058` / `auto-web 5d97406` / `auto-down ab065c6`）：
+      - V-01 干净打包：`pwsh -NoProfile -File scripts/package-preview.ps1 -MirrorRoot D:/autostack -Offline -SkipInstaller`（3m 17s，日志 `D:/autostack/plan-artifacts/auto-scape/plan-018/package-2.log`），出件 `dist/autoscape-0.1.0-cc1922ba96c8.zip`（SHA-256 `e036927e169d03ec0d496a0d927d689d441ab92b84059825863e8abd97e1e3da`，清单 34 文件、181,587,164 字节）。
+      - 自带 Windows PowerShell 5.1 复核：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-preview.ps1 -FromPayload ...\payload -SkipInstaller` 全部 34 项哈希零不符；包内 `ase-m0/fixtures`（8 文件）与 `auto-lang 6fafd595`、`ui/013-todo`（16 文件）与 `auto-ui 8f3bf058` 逐字节完全一致。
+      - 零工具链实跑载荷 `auto-scape.exe`（`PATH=C:\Windows\System32;C:\Windows`）：
+        - 基础启动：`--version` 输出 `auto-scape 0.1.0 (cc1922ba96c8b43647476ea0c50ba7e336095ba0)`；打开 Counter、Clock、Todo 与 Todo 教程 `README.md` 全部提交、0 错误、5.89s（证据 `D:/autostack/plan-artifacts/auto-scape/plan-018/payload-smoke-cc1922b.json`）。
+        - WebView2 缺失对照（`--webview-runtime-dir` 指空目录）：6.13s，exit 0，返回 `Install the Microsoft Edge WebView2 Runtime from https://developer.microsoft.com/microsoft-edge/webview2/ and open the page again.`，不崩溃，同进程内 Counter / Todo / Todo 源码预览 `src/front/app.at` 全部成功（证据 `payload-missing-wv2-cc1922b.json`）。
+        - 有 WebView2 本地网页与用户配置落盘：4.62s，exit 0，本地 HTTP 网页打开并落盘 `history.json`（1 条）、`bookmarks.json`、`session.json`，历史页 `app://auto.history/` 打开正常（证据 `payload-web-persist-cc1922b.json`）。
+      - `codex/plan-018-dev` 回归全绿（51/51，日志 `D:/autostack/plan-artifacts/auto-scape/plan-018/regress-cc1922b.log`）：`--lib` 20/20（0.42s）、`autoscape_install_preview` 3/3（11.29s，payload 5.93s / control 5.24s，两条均加 `<=10s` 断言）、`autoscape_windows_browser_mvp` 7/7（46.39s）、`autoscape_browsing_history` 14/14（23.39s）、`autoscape_browsing_data` 7/7（36.10s）。
   - 未完成：
     - 安装器没有产出。本机无 Inno Setup，`installer/autoscape.iss`（按用户安装、固定 AppId、升级前关闭程序、卸载保留用户数据、WebView2 与 VC++ 运行库前置检测与安装）是未经编译的草稿，文件头已注明。AC-01 的「Windows 安装候选」目前只有载荷与 zip。
     - 自动化用例暂存的是开发树的构建产物，不是打包脚本的输出；脚本输出另由上面的手工运行核对。
@@ -116,6 +128,10 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 2026-12-02 · stage: goal | plan_id: PLAN-018 | plan_revision: r1 | round: 1 | from: drafting | to: work | status: executing | outcome: pass | worktree: D:/autostack/.wt/scape-017/auto-scape | commit: 0475f0d | next: work。用户以「按顺序完成计划 017、018、019」授权执行。
 
 2026-12-02 · stage: work | plan_id: PLAN-018 | plan_revision: r1 | outcome: blocked | worktree_path: D:/autostack/.wt/scape-017/auto-scape | branch: codex/plan-017-dev | base_commit: 0475f0d | code_commit: 6276efb、ed6de0f | dependency_revisions: upstreams.json 固定（auto-lang c2dc31a / auto-ui b587433 / auto-web 0cfc7c7 / auto-down 456c86a） | task_ids: T-01 完成；T-02 部分；T-03、T-04、T-05 未开始 | acceptance_results: AC-01 的载荷身份与内容对照已验，安装器未产出；AC-02、AC-03 未验 | evidence: §8，日志在 D:/autostack/plan-artifacts/auto-scape/plan-018/ | blockers: 是否允许在本机安装 Inno Setup 6；V-02/V-03 需要独立 Windows 环境，本机没有 Windows Sandbox 与 Hyper-V | next_responsible_role: 用户决定后回到 work
+
+2026-12-03 · stage: work | plan_id: PLAN-018 | plan_revision: r1 | outcome: blocked | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad | code_commit: 4d54cda、cc1922b | dependency_revisions: upstreams.json 固定（auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6） | task_ids: T-01 完成；T-02 载荷/清单/PS 5.1 `-FromPayload` 与 51/51 回归已在含 017 r2+019 主干重验，安装器编译未完成；T-03、T-04、T-05 未开始 | acceptance_results: AC-01 载荷与 zip（SHA-256 `e036927e…`）、上游 blob 对照、缺 WebView2 恢复与本地网页落盘均已验，安装器待 Inno Setup 编译；AC-02、AC-03 待干净 Windows 虚拟机 | evidence: §8，日志/证据在 D:/autostack/plan-artifacts/auto-scape/plan-018/（package-2.log、payload-smoke-cc1922b.json、payload-missing-wv2-cc1922b.json、payload-web-persist-cc1922b.json、regress-cc1922b.log） | blockers: 用户 2026-12-02 决定本机暂不安装 Inno Setup 6，且 V-02/V-03 须在用户提供的干净 Windows 虚拟机或独立干净 Windows 机器上验收（本机无 Windows Sandbox/Hyper-V） | next_responsible_role: user
+
+2026-12-03 · stage: goal | plan_id: PLAN-018 | plan_revision: r1 | round: 2 | from: work | to: user | status: executing | outcome: blocked | worktree: D:/autostack/.wt/scape-018/auto-scape | commit: cc1922b | next: user。PLAN-019（0f403bb）与 PLAN-017 r2（ffb92ad）已归档；PLAN-018 本机可执行项已收口，等待用户提供干净 Windows 虚拟机（含 Inno Setup 6）或调整验收方案后继续。
 
 ## 10. 待澄清事项
 
