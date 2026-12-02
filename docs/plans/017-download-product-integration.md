@@ -15,65 +15,204 @@ touched_goals: []
 affects: [autoscape]
 ---
 
-# [PLAN-017] AutoGet 下载交接的界面与生产验收
+---
+plan_id: PLAN-017
+status: executing
+feature_name: 统一下载视图：点击即开始、工具栏下载入口与快速面板
+author: [Codex]
+created_at: 2026-12-01
+updated_at: 2026-12-03
+plan_revision: 2
+current_step: 3
+total_steps: 7
+depends_on: [PLAN-015]
+supersedes_spec_components: [docs/specs/browser-download-handoff.md]
+new_spec_components: [docs/specs/browser-downloads.md]
+touched_goals: []
+affects: [autoscape, auto-get, auto-os]
+---
+
+# [PLAN-017] 统一下载视图：点击即开始、工具栏下载入口与快速面板
 
 ## 0. 变更摘要
 
-见 [ASE 日用浏览与并行依赖](../design/strategy/ase-m0-delivery-roadmap.md#45-windows-日用浏览与并行依赖)。本计划是独立的 Windows 产品交付切片。
+AutoOS 只有一个下载体系。在 AutoScape 里发起的下载是体系里的一个任务，AutoScape 的下载面板和 AutoGet 下载中心是同一批任务的两个视图，不存在「交给 AutoGet」。点击下载不确认、直接开始；进度收进右上角工具栏的下载图标，点击图标得到简略面板，面板里有打开 AutoGet 的链接。
+
+r2（2026-12-03）以此取代 r1 的浏览器下载交接模型。r1 已完成的身份核验、凭据约束与失败回退继续有效；交接提示与 `prepare`/`confirm` 路径保留为历史，不再交付。
 
 ## 1. 目标
 
-将 015 的系统消息框替换为 AutoScape 原生下载确认与结果提示。继续消费 AutoGet `downloads.fpack/1` 和 `autoscape.handoff/1`。生产接入后验证实际托管、服务身份、唯一任务和浏览器继续下载路径。
+- 在 AutoScape 中点击下载链接，任务立即开始，没有确认提示，页面上没有任何下载浮层。
+- 工具栏右侧有下载图标；有任务进行时用特定颜色表示，不用动画。
+- 点击图标展开下拉快速面板，列出本应用发起的任务：文件名、状态、进度、大小，以及暂停、继续、取消。
+- 面板底部有「在 AutoGet 中查看」链接，经 AutoOS 的 `app://` 规则打开 AutoGet 下载中心。
+- 受 Cookie 保护的下载同样由体系完成：浏览器把该地址的 Cookie 与请求上下文交给下载服务。
+- 同一任务在 AutoScape 面板与 AutoGet 中显示一致的状态与进度，在任一侧的操作对另一侧可见。
+
+非目标：AutoGet 下载中心的界面改造；在 AutoScape 里嵌入 AutoGet；继续交付浏览器下载交接。
 
 ## 2. 架构方案
 
-Auto 壳显示候选和选择，既有 `src/download_handoff.rs` 保有事件、任务状态、交接日志和异步交接顺序。AutoGet 下载中心及其 FeaturePack 仍负责队列与控制。AutoOS/AutoUI 管理按 App 授权、可信服务实例和生产投递。
+下载服务（AutoGet `downloads-service`）是任务唯一的权威：保存任务、执行传输、提供状态。AutoScape 是它的一个前端：
+
+- **提交**：WebView2 的 `DownloadStarting` 到达时，宿主取消浏览器传输，向服务 `POST /api/submit`，带上 URI、建议文件名，以及该地址的 Cookie、Referer、User-Agent。
+- **读取**：宿主按固定间隔 `POST /api/list`（按 `source_app_id` 限定本应用），结果同步给 Auto 壳。
+- **展示**：Auto 壳（`src/front/app.at`）持有工具栏按钮与下拉面板，沿 016 站点权限面板的接缝实现。
+- **操作**：面板的暂停、继续、取消调用服务的对应接口。
+- **跳转**：面板链接指向 AutoOS 的 `app://` 地址，由桌面宿主启动或激发对应应用。
+
+凭据与身份沿用 r1：只向宿主核验过监听进程的服务发送凭据。
 
 ## 3. 技术栈
 
-AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 `D:/autostack/.wt/scape-017/auto-scape`、`codex/plan-017-dev`，材料位于 `D:/autostack/plan-artifacts/auto-scape/plan-017/`。固定依赖按 `upstreams.json` 实际版本记录。
+AutoScape 的 Auto 外壳、Windows 宿主、WebView2（`webview2-com 0.39.1`，`ICoreWebView2CookieManager`）、AutoGet `downloads.fpack/1` 接口、AutoOS 的 `app://` 启动规则。实施沿用 `D:/autostack/.wt/scape-017/auto-scape`、`codex/plan-017-dev`，材料位于 `D:/autostack/plan-artifacts/auto-scape/plan-017/`。固定依赖：auto-lang `6fafd595`、auto-ui `8f3bf058`、auto-web `5d97406`、auto-down `ab065c6`。
 
 ## 4. 需求分析与背景调查
 
-用户授权规划后续方案，本轮只更新文档。开始实施时按实际接入版本确认依赖。
+基线 `0475f0d`，r1 记录见 §8。r1 的 T-01 调查（服务身份、交接合同、下载中心入口、托管入口）仍然有效。
 
-基线 `130b327`。[AutoScape 015](archived/015-browser-download-handoff.md)、[GET-007](../../../auto-get/docs/plans/archived/007-browser-download-handoff.md)、[OS-083](../../../auto-os/docs/plans/archived/083-autoscape-autosget-handoff-consumer.md) 已归档，已验候选、决定、部分真实点击与回退。GET-007 的终态记录确认服务身份门仍开放，见 [OS082-DAEMON-IDENTITY](../../../auto-os/docs/plans/DEBTS.md#os-082-下载服务身份核验open)。`pac.at` 已声明 `daemon: "auto-get"`。当前 `MessageBoxW`、本地日志、`DownloadStarting` 接线与测试位于 `src/download_handoff.rs`、`tests/autoscape_download_handoff.rs`。
+**r2 授权**（2026-12-03 用户决定）：
+
+- AutoGet 与 AutoScape 只是同一批下载任务的不同视图，没有「交给 AutoGet 下载」；整个 AutoOS 的下载在同一个体系里进行。
+- 点击下载不确认、直接开始（同 Chrome）；不在页面上展示下载面板，进度进入右上角工具栏的下载图标，点击图标得到简略的下拉面板，面板上的链接可打开 AutoGet 查看详情。
+- 受 Cookie 保护的下载本来就要支持，由浏览器与下载服务互相沟通实现。
+- 应用间跳转用 AutoOS 的 URL 规则：`app://` 链接打开时启动或激发对应应用；也可以做成类似 Android intent、由注册的应用接洽。
+- 图标先不用动画，用特定颜色表示。
+- 在本计划内修订执行，不另立计划。
+
+**已观察事实**（只读核对，2026-12-03）：
+
+| 来源 | 事实 |
+|---|---|
+| `auto-get/src/http_api.rs` | `submit` 需 `request_id`、`url`、`target`，可选 `checksum`、`source_app_id`。信封没有任何请求头或 Cookie 字段。`list` 可按 `scope`、`state`、`states`、`source_app_id` 过滤。 |
+| `auto-get/src/engine.rs` | 取文件时只带自己设置的 `Accept-Encoding`、续传用的 `Range`/`If-Range`。 |
+| `auto-get/src/policy.rs`、本机 `fp-policy.json` | `auto-scape` 主体现有 `handoff_prepare/confirm/get/abandon`、`get`、`list`、`receipt`，目录作用域 `Downloads\AutoScape`。没有 `submit`、暂停、继续、取消。 |
+| `src/front/app.at` 工具栏 | 地址栏右侧依次是收藏、收藏面板（非窄窗）、菜单三个图标按钮；站点权限入口在菜单里（016）。 |
+| auto-ui-runtime | r2 起草时的检索没有找到应用内打开另一应用的入口。`app://` 规则是新设计，T-01 核实现状。 |
+| `src/download_handoff.rs` | 已有：监听进程身份核验、`DownloadStarting` 延迟处理、文件名净化、日志、认证客户端。 |
+| WebView2 | `ICoreWebView2CookieManager::GetCookies(uri)` 可读该地址的全部 Cookie，包括 HttpOnly。 |
+
+**待核实的假设**（由 T-03 落实）：
+
+- Auto 壳按钮的着色写法与「进行中」颜色的取值。
+- 隐身或无痕页面的 Cookie 如何随任务提交。
+- `app://` 在 AutoOS 桌面宿主里从应用内发起时的处理路径；不存在时的最小实现。
 
 ## 5. 详细设计
 
-- T-01/02 可先用隔离测试身份、受控 AutoGet 或已审测试替身验证界面。原生提示显示文件名、来源、已知大小、交给 AutoGet 或继续浏览器下载。网页 HWND 上及窄窗真点可见。沿用已验交接顺序、截止与幂等规则，提示关闭、页签退出、超时均走同一状态机。
-- 下载列表、任务控制和结果以 AutoGet 为权威。浏览器提示可引导到下载中心，稳定定位接缝先由 T-01 核正式接口；采用存在的支持范围并记录需独立立项的嵌入 FeaturePack 或任务深链接差额。
-- 正式生产开关必须等待 AutoOS/AutoUI 提供已验证的下载服务身份绑定。客户端在可识别被托管服务身份后才使用受管凭据。服务缺失或身份不匹配时走浏览器原下载，并具名记录。不用本地地址或 health protocol 版本单独代表服务身份。正式桌面启动须绑定受管服务、消费 app ID、用户配置和固定各仓版本。
+### 下载的发起
+
+- `DownloadStarting` 到达即接管：取消浏览器传输，向服务提交任务。没有提示窗；`DownloadPrompt`/`DownloadNotice` 浮层及其 Auto 壳镜像移除。
+- 随任务提交的请求上下文：该 URI 的 Cookie、发起页的 Referer、浏览器的 User-Agent。服务把它们交给下载引擎。
+- 不合格的下载（非 GET、非 http/https、POST 表单）不提交，保持浏览器原下载，落在既有目录，具名记入日志。
+- 提交幂等：宿主为每次 `DownloadStarting` 生成 `request_id`，重复提交不产生第二个任务。
+- 文件名取事件的建议名，经既有净化；落点在策略授权的目录内。
+- 服务不可达或身份不符：不提交，凭据零外发，具名记入日志，该下载回退为浏览器原下载（沿用 r1 已验行为，待用户确认，见 §10）。
+
+### 工具栏图标
+
+- 位置：菜单按钮左侧，与收藏按钮同尺寸同样式。
+- 没有任务：隐藏。
+- 有进行中的任务：用「进行中」颜色着色，不用动画。
+- 只有已结束的任务：普通颜色，带未读点，用户打开面板后清除。
+
+### 快速面板
+
+- 点击图标在按钮下方展开，再次点击或点击面板外关闭；窄窗下占满宽度。
+- 每行：文件名、状态文字（等待、下载中、已暂停、已完成、失败、已取消）、已下载/总大小、进度条。按最近更新倒序，最多显示 5 条。
+- 进行中的行有暂停，已暂停的行有继续，未完成的行有取消。
+- 底部一行「在 AutoGet 中查看」。
+
+### 打开 AutoGet
+
+- 链接是 AutoOS 的 `app://` 地址，指向 AutoGet。桌面宿主收到后启动 AutoGet，或激发已运行的实例。
+- 这套规则属于 AutoOS：地址格式、注册表（各应用的 `pac.at`）、未注册地址的处理，由 AutoOS 的规范定义。本计划是它的第一个消费者；若宿主侧尚无实现，T-03 记录缺口并给出最小实现方案交用户决定，链接在此之前显示为不可用。
+
+### 与服务同步
+
+- 面板打开时每秒读取一次列表；面板关闭而仍有进行中任务时每 2 秒读取一次，只用于驱动图标；没有进行中任务时不读取。
+- 服务不可达时面板显示「下载服务不可用」并停止读取。
 
 ### 规范增量
 
-| delta_id | 操作 | 目标 | 交付后规则 | 验收 |
-|---|---|---|---|---|
-| SD-01 | modify | `docs/specs/browser-download-handoff.md` | 记录 Auto 原生确认、产品事件收口，以及经验证的生产启用和失败回退条件。 | AC-01–04 |
+| delta_id | 操作 | 目标 | 交付后规则 | 理由 | 验收 |
+|---|---|---|---|---|---|
+| SD-01 | retire | `docs/specs/browser-download-handoff.md` | 交接合同不再描述 AutoScape 的产品行为；身份核验与凭据约束迁入 SD-02 | 产品模型改为单一体系 | AC-01、AC-05 |
+| SD-02 | add | `docs/specs/browser-downloads.md` | AutoScape 是统一下载体系的前端：发起即提交、请求上下文随任务、无确认、无页面浮层；工具栏图标、快速面板、打开 AutoGet；凭据只发给核验过的服务 | 现行规范缺失 | AC-01–04 |
+| SD-03 | modify | `docs/specs/auto-shell.md` | 工具栏新增下载按钮、下拉面板及其状态同步消息 | 外壳布局与消息合同变更 | AC-02、AC-03 |
 
 ## 6. 测试设计
 
-下列验证尚未执行。拟复用 `cargo test --offline --locked -j 4 --test autoscape_download_handoff --test autoscape_windows_browser_mvp -- --test-threads=1`。正式桌面联验的注册、启动与受管配置由 T-01 在实际 AutoOS/AutoUI 文件和发布件上钉定，测试替身结果只用于 T-02。 记录真实命令、版本、逐项结果与适用范围。
+下列 r2 验证尚未执行。拟复用 `cargo test --offline --locked -j 4 --test autoscape_downloads_view --test autoscape_auto_shell -- --test-threads=1`；正式联验沿用 r1 T-03 的做法（`AUTO_OS_ROOT` 指向 AutoOS 检出，经正式解析入口取得受管服务）。新用例单个不超过 10 秒。
 
 | 用例 | 验收 / 所有者 | 区分性验证 |
 |---|---|---|
-| V-01 | AC-01 · T-02 | 真网页点 GET 下载，验证真窗确认、继续、超时和关页；覆盖窄窗和原生提示遮挡。记录每个候选的终态及落盘结果，回归 015 原有取消/确认顺序。 |
-| V-02 | AC-02 · T-03 | 通过交付后的 AutoOS 正式入口验证可信服务正控、同接口错误监听者与服务不可达负控。失败时与受管凭据相关的请求数为零，浏览器原下载仍可完成。 |
-| V-03 | AC-03 · T-03 | 正式桌面验真实点击接受、受管来源唯一 task_id、AutoGet 下载中心实际显示/定位及最终文件校验。复跑下载先完成、未证实取消和关闭页签，必要时复核真实重启恢复。 |
+| V-01 直接开始 | AC-01 · T-04 | 真网页点下载。断言：不出现任何提示窗；服务收到一条 `submit`，没有 `handoff/*` 请求；浏览器没有落盘文件。对照反例：实现若仍走交接，日志里会出现 `prepare`。 |
+| V-02 带 Cookie 的下载 | AC-01 · T-04 | 来源站只在对应用户发放文件。断言任务成功且文件字节正确；不带 Cookie 的对照请求被来源站拒绝。 |
+| V-03 图标与面板 | AC-02、AC-03 · T-05 | 脚本驱动：提交后工具栏出现下载按钮并呈「进行中」颜色；点开面板，行内文件名与进度和服务 `list` 的返回一致；窄窗下面板完整位于窗口内。 |
+| V-04 双向一致 | AC-04 · T-05 | 面板里暂停后，服务 `list` 的状态为暂停；经服务接口恢复后，面板在两次读取之内显示下载中。 |
+| V-05 打开 AutoGet | AC-05 · T-05 | 点「在 AutoGet 中查看」后 AutoGet 下载中心出现在前台，或宿主收到对应 `app://` 激发请求并被记录。 |
+| V-06 服务不可达 | AC-01 · T-04 | 停掉服务后点下载：凭据零外发，行为与 §5 一致并具名记入日志。 |
+| V-07 身份不符 | AC-01 · T-04 | 地址指向同接口的另一监听者：不提交，该监听者收到的请求为零，浏览器下载完成。沿用 r1 的负控。 |
+
+角色：实施与内部自检由执行本计划的代理在同一工作树完成；最终复审使用独立上下文。真实鼠标点击仍受 r1 记录的桌面环境限制，需用户在可交互桌面上完成或确认。
 
 ## 7. 验收标准
 
-- AC-01 · work。AutoScape 原生确认及结果提示通过 V-01，现有交接契约和文件落点可观察。
-- AC-02 · work。只向可验证的受管 AutoGet 服务使用凭据；真实负控明确回退。此验收随上游身份接口关闭。
-- AC-03 · work。正式桌面生产入口通过 V-03，证据涵盖一个候选、一个任务及真实下载中心。
-- AC-04 · review。核对冻结实现、产物与实际结果，确认 SD-01 只陈述已验能力。
-- AC-05 · merge。归档经审交付、规范和验证范围，登记可消费版本及遗留边界。
+r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以下为 r2 的验收标准。
+
+- AC-01 · work。点击下载直接开始，没有确认、没有页面浮层；任务由服务执行，带该地址的请求上下文，文件落到授权目录；服务不可达或身份不符时凭据零外发并回退浏览器下载。经 V-01、V-02、V-06、V-07。
+- AC-02 · work。工具栏下载图标按任务状态隐藏、着色或带未读点。经 V-03。
+- AC-03 · work。快速面板显示本应用任务的文件名、状态、进度，暂停、继续、取消生效。经 V-03、V-04。
+- AC-04 · work。AutoScape 面板与 AutoGet 对同一任务显示一致，任一侧的操作对另一侧可见。经 V-04。
+- AC-05 · work。面板的链接经 AutoOS 的 `app://` 规则打开 AutoGet；宿主侧尚无实现时缺口具名记录且链接不假装可用。经 V-05。
+- AC-06 · review。核对冻结实现、产物与实际结果，确认 SD-01–03 只陈述已验能力。
+- AC-07 · merge。归档经审交付、规范和验证范围，登记可消费版本及遗留边界。
 
 ## 8. 执行步骤
 
+开始实施时，如当前工具提供任务列表，先登记以下 ID。r1 的 T-01、T-02 已完成并保留；r1 的 T-03 已完成其自动化部分，证据在下方「r1 记录」里。r2 从 T-03 接续。
+
+- [x] T-01 核托管身份与提示接口（r1）
+  - owner_stage: work。结论仍然有效，见 r1 记录。
+- [x] T-02 实现下载交互并在隔离环境验证（r1）
+  - owner_stage: work。其中身份核验、凭据约束、文件名净化、失败回退继续交付；原生确认与结果提示随 r2 撤销。
+- [ ] T-03 核请求上下文、授权、图标着色与 `app://` 现状
+  - owner_stage: work。只读核对与小型探针，每项有书面结论。
+  - AutoGet：`submit` 增补请求头（Cookie、Referer、User-Agent）并交给下载引擎的改动点，在 `auto-get/src/http_api.rs` 的 `Envelope`、`service.rs` 的 `SubmitParams` 与 `engine.rs`。
+  - 授权：为 `auto-scape` 主体增加 `submit`、暂停、继续、取消，在 `auto-os/apps.manifest` 与 `auto-get/src/policy.rs` 的签发脚本。
+  - Auto 壳：按钮着色的写法与「进行中」颜色的取值，探针验证。
+  - 隐身或无痕页面的 Cookie 读取方式。
+  - `app://`：AutoOS 桌面宿主是否已有处理；没有则写出地址格式、注册表与激发语义的最小方案，交用户决定由谁实现。
+  - 产出：结论表写入本节，决定 V-02、V-05 的判据。绑定 AC-01、AC-05。
+- [ ] T-04 以提交取代交接并验证直接开始
+  - owner_stage: work。依赖 T-03 与 AutoGet 侧的提交接口、授权到位。
+  - `src/download_handoff.rs`：`DownloadStarting` 改为取消浏览器传输并 `submit`，`request_id` 幂等，随任务带上 Cookie、Referer、User-Agent；移除提示窗、结果提示与 `prepare`/`confirm` 路径；保留身份核验、文件名净化、日志。
+  - `src/front/app.at`、`src/auto_shell.rs`、`src/browser_shell.rs`：移除 `SyncDownload`、`AnswerDownload` 及对应状态。
+  - 新增 `tests/autoscape_downloads_view.rs`：V-01、V-02、V-06、V-07。V-02 的来源站要求登录 Cookie。
+  - 命令：`cargo test --offline --locked -j 4 --test autoscape_downloads_view -- --test-threads=1`，预期全部通过且单个不超过 10 秒。
+  - 绑定 AC-01。
+- [ ] T-05 工具栏图标、快速面板、任务同步与打开 AutoGet
+  - owner_stage: work。依赖 T-04 与 T-03 的结论。
+  - `src/front/app.at`：工具栏下载按钮、下拉面板、`SyncDownloads` 一类消息与暂停/继续/取消的 `Download*` 消息。`src/front/types.at`：任务记录类型。
+  - `src/browser_shell.rs`、`src/auto_shell.rs`：任务列表状态、读取节流、操作转发、「在 AutoGet 中查看」的 `app://` 地址。
+  - `src/webview_probe.rs`：脚本动作 `downloads:open`、`downloads:toggle`、`downloads:wait`，证据键 `downloads_panel`。
+  - 扩展 `tests/autoscape_downloads_view.rs`（V-03、V-04、V-05）与 `tests/autoscape_auto_shell.rs`（按钮计数）。
+  - 绑定 AC-02、AC-03、AC-04、AC-05。
+- [ ] T-06 正式桌面联验
+  - owner_stage: work。依赖 T-05。经正式解析入口对真实服务运行 V-01–V-07，记录真实命令、版本、逐项结果与适用范围。
+  - 绑定 AC-01–05。
+- [ ] T-07 复审
+  - owner_stage: review。独立上下文核对冻结实现、真实服务结果与规范增量。绑定 AC-06。
+- [ ] T-08 落地并归档
+  - owner_stage: merge。归档实际交付范围、版本和规范，收尾专属工作树。绑定 AC-07。
+
+### r1 记录（截至 2026-12-03，保留为历史）
+
+r1 的目标是「AutoGet 下载交接的界面与生产验收」。以下为 r1 的任务与证据原文；其中交接提示、`prepare`/`confirm` 与 V-02/V-03 的结果不再作为 r2 的验收依据。
 开始实施时，如当前工具提供任务列表，先登记以下 ID。
 
-- [x] T-01 核托管身份与提示接口
+- r1 已完成：T-01 核托管身份与提示接口
   - owner_stage: work。读 015、GET-007、OS-083、身份债务及实际接口。圈定可独立验证的 Auto 层和生产联验入口。AC-01–03。
   - 证据（2026-12-02，只读核对源码与文档）：
     - 服务身份。桌面宿主投递凭据前只做健康探测：`auto-ui/crates/auto-ui-runtime/src/ui/osconfig_daemon.rs` 的 `probe_health` 比对 `interface` 字符串，健康即经 `host_backend_env_for_consumer` 注入 `AUTO_GET_DAEMON` 与凭据；`daemon_instance.rs::verify_owner` 的标记文件不参与身份判定。同接口版本的其他监听者会收到凭据。auto-os、auto-ui、auto-get 的现行与归档计划都没有认领 `OS082-DAEMON-IDENTITY`，该债务仍开放。
@@ -81,7 +220,7 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     - 下载中心入口。`http_api.rs` 路由表是完整列表，没有打开、定位或深链接接口；`pac.at` 只声明应用本身，任务列表是 `POST /api/list`。按计划采用现有支持范围：结果提示不提供跳转，差额记入 §10。
     - 托管入口。`D:/autostack/auto-os/apps.manifest` 的 `auto-get` 条目给出 `host.consumer_credentials["auto-scape"]`；`pac.at` 的 `daemon: "auto-get"` 触发 `ensure_daemon_if_declared`。本机 `%APPDATA%/auto-get/data/fp-policy.json` 尚不存在。
     - 决定。Auto 层沿用 016 的自有浮层接缝（叠在网页 HWND 上的 owned popup），宿主持有候选与结果并校验回答，进入 015 的同一状态机。客户端身份合同定为：宿主投递 `AUTO_GET_DAEMON_PID`（它担保的服务进程号），客户端每次带凭据发请求前按系统 TCP 表核对回环端口的监听进程。
-- [x] T-02 实现下载交互并在隔离环境验证
+- r1 已完成：T-02 实现下载交互并在隔离环境验证
   - owner_stage: work。依赖 T-01，Auto 层与现有交接入口联验 V-01。生产身份尚未交付时可提交该阶段证据。AC-01。
   - 证据（2026-12-02）：工作树 `D:/autostack/.wt/scape-017/auto-scape`，分支 `codex/plan-017-dev`，基线 `0475f0d`，提交 `f61756f5002db4ad0b5092dd474a32b94c7b5eb7`。固定依赖由 `setup-upstreams.ps1 -MirrorRoot D:/autostack` 检出：auto-lang `c2dc31a5`、auto-ui `b5874336`、auto-web `0cfc7c78`、auto-down `456c86ac`。debug/test，rustc 1.98.0，Webview2 `webview2-com 0.39.1`。app SHA-256 `88fc284b7852bb7aa1362feee3bd2f11a9c6c2afe30d40900a9a0e742e7a7f2a`。
   - 实现。`src/download_handoff.rs`：系统消息框换成 owned popup（类 `AutoScapeDownloadPromptClass`，所有者为主窗口，页面区域底部居中），显示文件名、来源与已知大小；选择经 `WebViewOutcome::DownloadPromptClicked` 回到 `AutoscapeHost::answer_download`，宿主核对候选编号后下发 `AnswerDownload`。提示只属于发起页签：切页记 `released`（`tab_inactive`），关页记 `interrupted`。决定后浮层显示结果提示。`AUTO_GET_DAEMON_PID` 缺失或为 0 时交接关闭；端口监听者不是担保进程时不提问、服务零请求、记 `released`（`service_identity_mismatch`），启动时另记一行同名说明。`webview_probe.rs` 在布局同步时驱动浮层，关页时通知交接模块。`auto_shell.rs` 与 `src/front/app.at` 同步并定义同一样式的提示与结果。规范 SD-01 写入 `docs/specs/browser-download-handoff.md`（v0.2，SHA-256 `04abb2a56924cb2e7d2fe912feb8b781ee6f87387439f64ae3a5d483281b330c`）。
@@ -104,7 +243,7 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     - 本会话的桌面不交付真实鼠标输入：`WindowFromPoint` 在提示窗位置返回空句柄，`SendInput` 不到达。七个新例的点击都走提示窗自身的输入处理器（向同一窗口投递消息），日志逐例标明 `PostedMessage`。页面由脚本触发下载。`AUTOSCAPE_REAL_INPUT=1` 保留真实输入路径（页面 `wvclick` 加提示窗真实点击，未送达即失败），待桌面可交互时执行。
     - 既有套件。`autoscape_windows_browser_mvp` 首轮 7/7（`regress-1.log`，SHA-256 `57a427b600555aeacfb57609f28c785985eadb5145d723d5cdfecc3b18b5e39a`）；`p008_v03a/b` 依赖真实输入落到原生菜单，被其他窗口覆盖时失败（日志中 `hit_pid` 不是被测进程），与基线 exe 交错对照无一致差异（最后一次交错基线 5/5、本分支 5/5）。`autoscape_auto_shell` 7/10，另两例需 `ACE_NODE_DESKTOP_PREPARED_RUSTC`，设后 2/2 通过；`p001_v03_seven_regions_narrow_shortcuts_and_focus` 在基线 `0475f0d` 上同样失败（菜单按钮 10≠9、分隔线 3≠2，是 016 加入「站点权限」后遗留的断言），不属本计划。`autoscape_site_permissions` 12/13，`revoking_from_settings_reprompts_the_site` 在基线上也要 8.4–8.7 秒（截止 9.1 秒），与基线 exe 交错对照两者都是 8.6–12.7 秒，随当时负载变化。
     - 测试准备：新工作树需先 `auto-scape.exe --prep-only` 并向被测进程传 `ACE_NODE_DESKTOP_PREPARED_RUSTC`，否则应用启动时自行调用 rustc，页面迟迟不加载。
-- [ ] T-03 消费受管身份并运行正式桌面联验
+- r1 未完成：T-03 消费受管身份并运行正式桌面联验
   - owner_stage: work。依赖 T-02 与 OS082-DAEMON-IDENTITY 的实际交付。按 V-02/03 逐项验真实桌面。AC-02、AC-03。
   - 进展（2026-12-02，上游交付后）：
     - **上游已交付**。`auto-ui 56815f55`（PLAN-141 T-02）与 `auto-os c4cbf85d`（T-03）已合入各自主干；`OS082-DAEMON-IDENTITY` 在 `auto-os/docs/plans/DEBTS.md` 记为 closed；`apps.manifest` 的 `auto-get.daemon` 已启用 `"strict_identity": true`。宿主 `osconfig_daemon.rs` 只在核验通过后投递 `AUTO_GET_DAEMON_PID`（键名与 T-02 客户端判据逐字一致），拒绝时经 `host_strip_env` 连地址键一并剔除。
@@ -139,12 +278,14 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
       - 下载中心界面对该任务的实际显示没有自动化证据；本节只验了任务列表接口。「打开/定位」接口不存在，见 §10。
       - 真实桌面进程（AutoOS `ui-desktop.exe`）投递三键这一步由正式入口函数代跑，没有启动桌面壳本身。
       - 「下载先完成」「未证实取消」「关闭页签」三条竞态只在隔离套件（015 与 T-02）验证过，未对真实服务复跑。
-- [ ] T-04 复审产品入口及证据
+- r1 未完成：T-04 复审产品入口及证据
   - owner_stage: review。依赖 T-03。核真实入口、负控和规范增量。AC-04。
-- [ ] T-05 落地并归档
+- r1 未完成：T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实际交付范围、版本和规范，收尾专属工作树。AC-05。
 
 ## 9. 复审记录
+
+2026-12-03 · stage: new | plan_id: PLAN-017 | plan_revision: r2 | from: executing (r1) | to: executing | outcome: pass | next: work T-03。用户指明产品模型为统一下载体系（同一批任务的两个视图），并决定在本计划内修订、不另立计划。已完成的 r1 工作（身份核验、凭据约束、失败回退、固定依赖）继续有效；r1 的原生确认与结果提示、交接路径与对应验证标为被取代，保留为历史。跨仓改动（AutoGet 提交接口与授权、AutoOS `app://` 规则）的归属待用户确认，见 §10。
 
 2026-12-01 · stage: new · PLAN-017 r1 · outcome: pass · next: work（待用户启动 T-01）。本次只起草，实施验证待执行。生产联验仍受服务身份接口约束。
 
@@ -154,13 +295,16 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 
 ## 10. 待澄清事项
 
-T-01、T-02 可先行。T-03 等服务身份绑定证据及正式组合产物。由于 015/GET-007 已归档，本计划保留其原记录，用新证据补齐真实桌面验收与残余分支。
+2026-12-03（r2）：
 
-2026-12-02：
+- AutoGet 侧必须做的改动：`submit` 接受请求头并交给下载引擎；给 `auto-scape` 主体授予 `submit`、暂停、继续、取消。r1 时用户决定身份绑定不由本仓跨仓实施。这次的提交接口改动是 r2 交付的前提，需要用户确认是在本计划内由同一执行者修改 AutoGet，还是由 AutoGet 另立计划先行交付。
+- `app://` 规则属于 AutoOS。桌面宿主若尚无实现，需要用户决定由谁实现、是否先于本计划的链接交付。
+- 服务不可达或身份不符时回退为浏览器原下载，是沿用 r1 的行为，等待用户确认。
 
-- 2026-12-02 用户决定：`OS082-DAEMON-IDENTITY` 由 AutoUI 与 AutoOS 各自交付，017 先不跨仓实施。桌面宿主按正式接口在凭据投递前核验受管下载服务进程，并交付可消费的进程身份及按 App 授权。等接口交付后由 AutoScape 实施 T-03 的正式桌面联验。缺少已核验身份时继续走浏览器下载。
-- AutoGet 没有打开或定位下载中心的接口。结果提示里跳转到下载中心或具体任务需要 AutoGet 独立立项（任务深链接，或可嵌入的 FeaturePack）。
-- 真实输入未验：本会话桌面不交付鼠标输入。V-01 的「真网页点 GET 下载」要在可交互桌面上以 `AUTOSCAPE_REAL_INPUT=1` 复跑。
+以下为 r1 的记录，仍然有效的条目保留：
+
+- AutoGet 没有打开或定位下载中心的接口。r2 用 AutoOS 的 `app://` 规则取代「任务深链接」的提法。
+- 真实输入未验：本会话桌面不交付鼠标输入。要在可交互桌面上复跑。
 - 两个既有用例的问题不属本计划，供其所有者处理：`p001_v03_seven_regions_narrow_shortcuts_and_focus` 的菜单计数自 016 起过期；`revoking_from_settings_reprompts_the_site` 贴近自己的 9.1 秒截止。
 
-2026-12-02 · 用户决定：身份绑定留给 AutoUI / AutoOS 两仓负责（受管服务身份与凭据投递），AutoScape 只负责消费接口、身份核验失败后的浏览器下载回退以及正式桌面联验。本计划停在 T-01、T-02 的交付范围，T-03 及之后的复审、合入、归档待上游交付后在独立轮次继续；不跨仓实施，也不由本仓代为关闭 `OS082-DAEMON-IDENTITY`。
+r1 用户决定（2026-12-02）：身份绑定留给 AutoUI / AutoOS 两仓负责（受管服务身份与凭据投递），AutoScape 只负责消费接口、身份核验失败后的浏览器下载回退以及正式桌面联验。不跨仓实施，也不由本仓代为关闭 `OS082-DAEMON-IDENTITY`。
