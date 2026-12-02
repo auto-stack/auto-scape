@@ -1163,6 +1163,7 @@ fn element_style(el: &WidgetElement) -> &str {
 fn p017_v03_toolbar_download_button_states_and_inline_panel() {
     use auto_scape::downloads::{Panel, Task};
 
+    let test_started = Instant::now();
     let tmp = scratch("p017-v03-shell");
     let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().to_path_buf());
     let mut rt = AutoShellRuntime::from_host(&host, false).expect("mount .at shell");
@@ -1234,10 +1235,14 @@ fn p017_v03_toolbar_download_button_states_and_inline_panel() {
         )
         .is_some()
     );
-    // Wide mode places panel below the toolbar button.
+    // Wide mode places panel below the toolbar button and renders a progress bar per row.
     let wide_panel = element_by_style_contains(frame.view(), "right-[52px] w-80")
         .expect("wide inline download panel");
     assert_eq!(wide_panel.tag, "col");
+    assert!(
+        element_by_style_contains(frame.view(), "w-[70px]").is_some(),
+        "inline panel renders 25% progress bar fill (70px of 280px)"
+    );
 
     // 4. Narrow mode stretches the inline panel across the window width.
     rt.sync_from_host(&host, true).unwrap();
@@ -1324,6 +1329,16 @@ fn p017_v03_toolbar_download_button_states_and_inline_panel() {
     rt.sync_from_host(&host, false).unwrap();
     let texts = frame_texts(&rt);
     assert!(texts.iter().any(|t| t == "下载服务不可用"), "{texts:?}");
+    let total = test_started.elapsed();
+    eprintln!(
+        "p017_v03_toolbar_download_button_states_and_inline_panel total wall elapsed: {:.2}s",
+        total.as_secs_f64()
+    );
+    assert!(
+        total <= Duration::from_secs(10),
+        "p017_v03 inline shell test exceeded 10s budget: {:.2}s",
+        total.as_secs_f64()
+    );
 }
 
 // Unused import guard check

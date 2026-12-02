@@ -19,6 +19,7 @@ use auto_ui_runtime::ui::session::DesktopCommand;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +30,190 @@ const BODY_LEN: usize = 65_536;
 const TRICKLE_LEN: usize = 600_000;
 const CHUNK: usize = 100_000;
 const CHUNK_EVERY: Duration = Duration::from_millis(220);
-/// One browser run must settle well inside the ten-second budget of a case.
-/// Loading a page takes this debug build about seven seconds on its own.
-const RUN_LIMIT: Duration = Duration::from_millis(9_500);
+/// Full test-case wall-time budget (from test entry through all cleanup & assertions).
+const CASE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Win32 Job Object that tears down WebView2 child processes immediately when
+/// a browser run exits, without spawning PowerShell/WMI.
+struct JobGuard(*mut std::ffi::c_void);
+
+impl JobGuard {
+    fn for_child(child: &std::process::Child) -> Option<Self> {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        #[repr(C)]
+        #[derive(Default)]
+        struct BasicLimitInfo {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_ops: u64,
+            write_ops: u64,
+            other_ops: u64,
+            read_bytes: u64,
+            write_bytes: u64,
+            other_bytes: u64,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct ExtendedLimitInfo {
+            basic: BasicLimitInfo,
+            io: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                attrs: *mut std::ffi::c_void,
+                name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                job: *mut std::ffi::c_void,
+                class: u32,
+                info: *const std::ffi::c_void,
+                len: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(
+                job: *mut std::ffi::c_void,
+                process: *mut std::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info = ExtendedLimitInfo::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const ExtendedLimitInfo).cast(),
+                std::mem::size_of::<ExtendedLimitInfo>() as u32,
+            ) == 0
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Immediately terminate `root_pid` and all its descendant processes using
+/// Win32 Toolhelp snapshot (<5ms, zero PowerShell/WMI overhead).
+fn kill_process_tree(root_pid: u32) {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessEntry32W {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        default_heap_id: usize,
+        module_id: u32,
+        threads: u32,
+        parent_pid: u32,
+        pri_class_base: i32,
+        flags: u32,
+        exe_file: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut std::ffi::c_void;
+        fn Process32FirstW(snap: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: *mut std::ffi::c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    edges.push((entry.pid, entry.parent_pid));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+    let mut targets = vec![root_pid];
+    let mut i = 0;
+    while i < targets.len() {
+        let parent = targets[i];
+        for &(pid, ppid) in &edges {
+            if ppid == parent && !targets.contains(&pid) {
+                targets.push(pid);
+            }
+        }
+        i += 1;
+    }
+    // Kill children first, then the browser root process.
+    for pid in targets.into_iter().rev() {
+        let _ = kill_pid(pid);
+    }
+}
+
+/// Immediately terminate a process by PID and wait for its exit (<10ms).
+fn kill_pid(pid: u32) -> bool {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 1) != 0;
+        let _ = WaitForSingleObject(handle, 5_000);
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
 
 fn os_root() -> PathBuf {
     std::env::var_os("AUTO_OS_ROOT")
@@ -314,6 +496,12 @@ impl Fixture {
         Fixture::with_hold(false)
     }
 
+    fn release_hold(&self) {
+        if let Some(hold) = &self.origin._hold {
+            hold.release();
+        }
+    }
+
     /// With `hold`, the big file waits after its first chunk until the service
     /// reports the task paused (or six seconds pass).
     fn with_hold(hold: bool) -> Self {
@@ -336,11 +524,15 @@ impl Fixture {
         let managed = managed_for_scape();
         if let Some(hold) = hold {
             let url = origin.url("/file.bin");
+            let stop = Arc::clone(&origin.stop);
             let daemon = key_of(&managed, "AUTO_GET_DAEMON").to_owned();
             let cred = key_of(&managed, "AUTOGET_HANDOFF_CRED").to_owned();
             std::thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < deadline {
+                while Instant::now() < deadline
+                    && !stop.load(Ordering::Relaxed)
+                    && !*hold.released.lock().unwrap()
+                {
                     let paused = service_call(&daemon, &cred, "/api/list", json!({ "limit": 200 }))
                         ["tasks"]
                         .as_array()
@@ -401,8 +593,9 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .expect("start auto-scape");
+        let job = JobGuard::for_child(&output);
         // Pipes are drained on their own threads: WebView2 children may hold
-        // the handles for a while after the browser itself has exited.
+        // the handles until the job closes right after the browser exits.
         let drained = |pipe: Option<Box<dyn Read + Send>>| {
             let (sent, seen) = std::sync::mpsc::channel();
             if let Some(mut pipe) = pipe {
@@ -427,8 +620,27 @@ impl Fixture {
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
         );
         let status = output.wait().expect("auto-scape exits");
-        // The browser's own lifetime: WebView2 children may hold the pipes
-        // for a while after it is gone.
+        // Close the Job Object and also tear down the WebView2 browser process
+        // tree named in evidence (WebView2 uses CREATE_BREAKAWAY_FROM_JOB).
+        drop(job);
+        let evidence_json: Value =
+            serde_json::from_slice(&std::fs::read(&evidence).unwrap_or_default())
+                .unwrap_or(Value::Null);
+        if let Some(wv_pid) = evidence_json["webview_probe"]["browser_process_id"]
+            .as_u64()
+            .or_else(|| {
+                evidence_json["before_window_close"]["webview_probe"]["browser_process_id"]
+                    .as_u64()
+            })
+        {
+            kill_process_tree(wv_pid as u32);
+        }
+        let stdout = stdout
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
+        let stderr = stderr
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or_default();
         let seen_after_ms = std::fs::read_to_string(self.home.join("downloads.jsonl"))
             .unwrap_or_default()
             .lines()
@@ -437,49 +649,20 @@ impl Fixture {
             .and_then(|e| e["at_ms"].as_u64())
             .map(|at| (at as u128).saturating_sub(started_ms));
         let elapsed = started.elapsed();
-        self.wait_webviews_gone();
         Run {
             ok: status.success(),
             seen_after_ms,
             status: status.to_string(),
             elapsed,
-            // Not part of the measured time, but the next case waits for it:
-            // WebView2 children exit only some seconds after the browser, and a
-            // browser started while they linger takes far longer to load a page.
-            stdout: stdout
-                .recv_timeout(Duration::from_secs(20))
-                .unwrap_or_default(),
-            stderr: stderr
-                .recv_timeout(Duration::from_secs(20))
-                .unwrap_or_default(),
+            stdout,
+            stderr,
             journal: std::fs::read_to_string(self.home.join("downloads.jsonl"))
                 .unwrap_or_default()
                 .lines()
                 .filter_map(|line| serde_json::from_str(line).ok())
                 .collect(),
-            evidence: serde_json::from_slice(&std::fs::read(&evidence).unwrap_or_default())
-                .unwrap_or(Value::Null),
+            evidence: evidence_json,
         }
-    }
-
-    /// WebView2 child processes outlive the browser by some seconds, and a
-    /// browser started while they linger takes far longer to load a page. The
-    /// ones of this run, named by its home folder, are stopped before the next
-    /// run starts; this is not part of the measured time.
-    fn wait_webviews_gone(&self) {
-        let marker = self
-            .home
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let script = format!(
-            "for($i=0;$i -lt 60;$i++){{$p=Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | Where-Object {{$_.CommandLine -like '*{marker}*'}};if(-not $p){{exit 0}};$p|ForEach-Object{{Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}};Start-Sleep -m 500}};exit 1"
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
     }
 
     /// The managed keys of this machine's real service.
@@ -620,19 +803,24 @@ impl Run {
             self.stderr
         );
         eprintln!(
-            "{what}: {:.2}s, first seen after {:?} ms; steps={:?}; panel={}",
+            "{what}: browser={:.2}s, first seen after {:?} ms; steps={:?}; panel={}",
             self.elapsed.as_secs_f64(),
             self.seen_after_ms,
             self.steps(),
             self.downloads(),
         );
-        assert!(
-            self.elapsed < RUN_LIMIT,
-            "{what} took {:.2}s",
-            self.elapsed.as_secs_f64()
-        );
         self
     }
+}
+
+fn finish_case(name: &str, test_started: Instant) {
+    let total = test_started.elapsed();
+    eprintln!("{name} total wall elapsed: {:.2}s", total.as_secs_f64());
+    assert!(
+        total <= CASE_LIMIT,
+        "{name} exceeded 10s wall-time budget: {:.2}s",
+        total.as_secs_f64()
+    );
 }
 
 /// Where the browser's downloads land by default, the one directory the
@@ -650,6 +838,7 @@ fn landed(name: &str) -> PathBuf {
 
 #[test]
 fn p017_v01_a_click_starts_the_task_without_a_prompt() {
+    let test_started = Instant::now();
     let f = Fixture::new();
     let url = f.origin.url("/file.bin");
     // The service is told about the task and takes it over before the script moves on.
@@ -691,11 +880,12 @@ fn p017_v01_a_click_starts_the_task_without_a_prompt() {
         browser.len() >= 2,
         "the browser's request and the service's own: {browser:?}"
     );
-    eprintln!("p017_v01 elapsed {:.2}s", run.elapsed.as_secs_f64());
+    finish_case("p017_v01", test_started);
 }
 
 #[test]
 fn p017_v02_a_cookie_protected_download_is_completed_by_the_service() {
+    let test_started = Instant::now();
     let f = Fixture::new();
     let url = f.origin.url("/member.bin");
     // Negative control: the same URL without the login cookie is refused by the origin.
@@ -736,15 +926,16 @@ fn p017_v02_a_cookie_protected_download_is_completed_by_the_service() {
         requests.len() >= 3 && !requests[0].cookie && requests[1..].iter().all(|s| s.cookie),
         "probe lacked cookie (403); browser and service requests all carried it: {requests:?}"
     );
-    eprintln!("p017_v02 elapsed {:.2}s", run.elapsed.as_secs_f64());
+    finish_case("p017_v02", test_started);
 }
 
 #[test]
-fn p017_v03_v04_the_panel_shows_and_controls_the_same_task() {
+fn p017_v03_popup_pause_and_service_agreement() {
+    let test_started = Instant::now();
     let f = Fixture::with_hold(true);
-    // Stage 1: on a real web page, open the quick panel and pause THROUGH the
-    // Win32 owned popup that renders over the WebView HWND. Both the panel and
-    // the real service then report the same task as paused.
+    // On a real web page, open the quick panel and pause THROUGH the Win32
+    // owned popup that renders over the WebView HWND. Both the panel and the
+    // real service must report the exact same task as paused mid-transfer.
     let script = format!(
         "1:open:{},2:wvwait:Download Page,{},4:dlwait:submitted,5:dlpanel:open,6:dlpopupwait:pause,7:dlpopup:pause,8:dlstate:paused",
         f.origin.url("/page"),
@@ -785,42 +976,76 @@ fn p017_v03_v04_the_panel_shows_and_controls_the_same_task() {
     assert_eq!(popup_row["has_progress_bar"], true, "{popup_row}");
     // AutoGet sees the same task: the service's own answer names it paused.
     assert_eq!(f.wait_task(task_id, &["paused"])["state"], "paused");
+    // Tidy up the paused task in the service.
+    let _ = service_call(daemon, cred, "/api/cancel", json!({ "task_id": task_id }));
+    finish_case("p017_v03", test_started);
+}
 
-    // Stage 2: resumed from the service side (as AutoGet's window would), a
-    // narrow browser window (520x700) on a web page opens the panel, fits the
-    // popup completely inside the window, and sees the same task reach completed.
+#[test]
+fn p017_v04_service_resume_and_narrow_popup() {
+    let test_started = Instant::now();
+    let f = Fixture::with_hold(true);
+    let (daemon, pid, cred) = f.real();
+    // Create and pause a task on the real service (as a mid-flight download),
+    // then resume it from the service side (as AutoGet's window would).
+    let submitted = service_call(
+        daemon,
+        cred,
+        "/api/submit",
+        json!({
+            "request_id": format!("p017-v04-{}", now_ns()),
+            "url": f.origin.url("/file.bin"),
+            "target": landed("file.bin").to_string_lossy(),
+        }),
+    );
+    let task_id = submitted["task"]["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("submit created task: {submitted}"))
+        .to_owned();
+    let _ = f.wait_task(&task_id, &["running", "paused"]);
+    let paused = service_call(daemon, cred, "/api/pause", json!({ "task_id": task_id }));
+    assert_eq!(paused["task"]["state"], "paused", "{paused}");
+    f.release_hold();
     let resumed = service_call(daemon, cred, "/api/resume", json!({ "task_id": task_id }));
     assert!(resumed["task"]["state"].is_string(), "{resumed}");
+
+    // A narrow browser window (520x700) on a live web page opens the panel,
+    // fits the owned popup completely inside the window, and sees the same task
+    // converge to completed after the service-side resume.
     let script = format!(
         "1:resize:520x700,2:open:{},3:wvwait:Download Page,4:dlpanel:open,5:dlpopupwait:visible,6:dlstate:completed",
         f.origin.url("/page")
     );
     let run = f
         .run(&script, daemon, pid, cred)
-        .settled("panel follows the service (narrow)");
+        .settled("panel follows service resume (narrow)");
     let panel = run.downloads();
     let row = panel["tasks"]
         .as_array()
         .unwrap()
         .iter()
         .find(|task| task["task_id"] == task_id)
-        .unwrap_or_else(|| panic!("the task is still in the panel: {panel}"));
+        .unwrap_or_else(|| panic!("the resumed task is in the panel: {panel}"));
     assert_eq!(row["state"], "completed", "{row}");
     let overlay = run.downloads_overlay();
     assert_eq!(overlay["mechanism"], "win32_owned_popup_hwnd", "{overlay}");
     assert_eq!(overlay["narrow"], true, "{overlay}");
     assert_eq!(overlay["popup_hwnd_visible"], true, "{overlay}");
-    assert_eq!(overlay["inside_owner"], true, "narrow popup fits inside 520px window: {overlay}");
+    assert_eq!(
+        overlay["inside_owner"], true,
+        "narrow popup fits inside 520px window: {overlay}"
+    );
     assert_eq!(overlay["overlaps_webview"], true, "{overlay}");
     assert_eq!(
         f.wait_file("file.bin", TRICKLE_LEN),
         body_bytes(TRICKLE_LEN)
     );
-    eprintln!("p017_v03_v04 stage 2 elapsed {:.2}s", run.elapsed.as_secs_f64());
+    finish_case("p017_v04", test_started);
 }
 
 #[test]
 fn p017_v05_open_download_center_sends_activate_on_desktop_bus() {
+    let test_started = Instant::now();
     let temp = tempfile::Builder::new()
         .prefix("p017-v05-desktop-")
         .tempdir()
@@ -833,7 +1058,6 @@ fn p017_v05_open_download_center_sends_activate_on_desktop_bus() {
         now_ns()
     );
     let (serve, _claim) = RqServe::start(&pipe).expect("start desktop broker pipe");
-    let started = Instant::now();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_auto-scape"))
         .arg("--render-mode=desktop")
@@ -937,13 +1161,8 @@ fn p017_v05_open_download_center_sends_activate_on_desktop_bus() {
         vec![DesktopCommand::ActivateApp("auto-get".to_owned())],
         "desktop host parses the record as ActivateApp(auto-get)"
     );
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < RUN_LIMIT,
-        "p017_v05 took {:.2}s",
-        elapsed.as_secs_f64()
-    );
-    eprintln!("p017_v05 elapsed {:.2}s; bus={bus_records:?}", elapsed.as_secs_f64());
+    eprintln!("p017_v05 bus={bus_records:?}");
+    finish_case("p017_v05", test_started);
 }
 
 /// A listener that answers the managed interface but is not the vouched process.
@@ -999,6 +1218,7 @@ fn assert_browser_download(f: &Fixture, run: Run, what: &str) {
 
 #[test]
 fn p017_v07_same_interface_listener_is_refused_with_the_vouched_process_elsewhere() {
+    let test_started = Instant::now();
     let f = Fixture::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let foreign = spawn_same_interface_listener(Arc::clone(&calls));
@@ -1015,24 +1235,19 @@ fn p017_v07_same_interface_listener_is_refused_with_the_vouched_process_elsewher
         calls.lock().unwrap().is_empty(),
         "the foreign listener is never contacted, credential included"
     );
+    finish_case("p017_v07", test_started);
 }
 
 #[test]
 fn p017_v06_service_gone_after_delivery_keeps_the_browser_download() {
+    let test_started = Instant::now();
     let f = Fixture::new();
     let (daemon, pid, cred) = f.real();
-    let status = Command::new("taskkill")
-        .args(["/PID", pid, "/F"])
-        .output()
-        .expect("stop the service");
-    assert!(
-        status.status.success(),
-        "taskkill: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let pid_num: u32 = pid.parse().expect("numeric daemon pid");
+    assert!(kill_pid(pid_num), "terminate managed service pid {pid_num}");
+    let deadline = Instant::now() + Duration::from_secs(3);
     while service_answers(daemon) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
         !service_answers(daemon),
@@ -1048,6 +1263,7 @@ fn p017_v06_service_gone_after_delivery_keeps_the_browser_download() {
     assert_browser_download(&f, run, "service gone");
     // Only the browser asked for the file: there was nobody to hand it to.
     assert_eq!(requests, 1);
+    finish_case("p017_v06", test_started);
 }
 
 fn service_answers(daemon: &str) -> bool {

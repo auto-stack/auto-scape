@@ -756,7 +756,6 @@ pub struct AutoscapeHost {
     /// Test-only override for `.at` shell rendering checks without a live service.
     downloads_override: Option<crate::downloads::Panel>,
     site_permission_error: String,
-    /// PLAN-017：待决的下载候选与最近一条结果提示。
     /// PLAN-019：浏览数据与隐私面板的待确认操作、最近结果与站点范围。
     browsing_panel: bool,
     browsing_pending: Option<crate::browsing_data::ClearRequest>,

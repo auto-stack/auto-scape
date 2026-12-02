@@ -72,7 +72,7 @@ widget App {
         OpenDownloadCenter,
         SyncDownloads(bool, bool, bool, bool, bool, str),
         ClearDownloadTasks,
-        PushDownloadTask(int, str, str, str, bool, bool, bool)
+        PushDownloadTask(int, str, str, str, str, bool, bool, bool)
     }
 
     bind {
@@ -289,6 +289,9 @@ widget App {
                             col (style: "px-2 py-1 gap-0.5") {
                                 text item.name { style: "text-sm break-all" }
                                 text f"${item.state} · ${item.detail}" { style: "text-xs text-muted-foreground" }
+                                row (style: "w-full h-1 rounded bg-muted") {
+                                    row (style: item.bar_style) {}
+                                }
                                 row (style: "gap-1") {
                                     if item.can_pause {
                                         button "暂停" { onclick: .DownloadControl(item.index, "pause"), style: "px-2 py-0.5 rounded bg-transparent text-xs hover:bg-accent" }
@@ -1012,12 +1015,13 @@ widget App {
         .ClearDownloadTasks -> {
             .download_tasks = []
         }
-        .PushDownloadTask(index int, name str, state str, detail str, can_pause bool, can_resume bool, can_cancel bool) -> {
+        .PushDownloadTask(index int, name str, state str, detail str, bar_style str, can_pause bool, can_resume bool, can_cancel bool) -> {
             .download_tasks.push(DownloadTask {
                 index: index,
                 name: name,
                 state: state,
                 detail: detail,
+                bar_style: bar_style,
                 can_pause: can_pause,
                 can_resume: can_resume,
                 can_cancel: can_cancel

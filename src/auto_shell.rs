@@ -886,6 +886,7 @@ impl AutoShellRuntime {
                         AceStateValue::Str(task.file_name()),
                         AceStateValue::Str(task.label().to_owned()),
                         AceStateValue::Str(crate::downloads::progress_label(task)),
+                        AceStateValue::Str(crate::downloads::progress_bar_style(task)),
                         AceStateValue::Bool(task.in_progress()),
                         AceStateValue::Bool(task.can_resume()),
                         AceStateValue::Bool(!task.is_final()),

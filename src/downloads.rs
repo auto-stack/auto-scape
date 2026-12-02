@@ -297,11 +297,6 @@ fn percent_decode_lossy(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// One line of the handoff journal. Steps, in order for one download:
-/// `seen` → (`released` | `prepared`) → (`browser_cancelled` | `browser_completed`
-/// | `cancel_unconfirmed`) → `confirmed` | `closed` | `confirm_unknown`.
-/// A restart writes `recovered_confirmed` or `recovered_closed`.
-
 /// One task as the service reports it. Only what the panel shows is read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -398,6 +393,37 @@ pub fn progress_label(task: &Task) -> String {
         (false, Some(percent)) => format!("{percent}% · {size}"),
         (false, None) => size,
     }
+}
+
+/// The width style for the `.at` inline panel's progress bar fill (0..=280px).
+pub fn progress_bar_style(task: &Task) -> String {
+    let ratio = if task.state == "completed" {
+        1.0
+    } else if let Some(total) = task.total_bytes.filter(|total| *total > 0) {
+        (task.bytes_written as f64 / total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let width = (ratio * 280.0).round() as u32;
+    if width == 0 {
+        String::from("h-1 rounded bg-transparent w-0")
+    } else {
+        format!("h-1 rounded bg-primary w-[{width}px]")
+    }
+}
+
+/// Visits every element in `items` once in original order, keeping those for
+/// which `step` returns `false` and preserving any items pushed while stepping.
+fn step_all_in_order<T>(items: &mut Vec<T>, mut step: impl FnMut(&mut T) -> bool) {
+    let current = std::mem::take(items);
+    let mut kept = Vec::with_capacity(current.len());
+    for mut item in current {
+        if !step(&mut item) {
+            kept.push(item);
+        }
+    }
+    kept.append(items);
+    *items = kept;
 }
 
 /// `B`, `KB`, `MB` or `GB`, with one decimal from KB up.
@@ -793,7 +819,10 @@ pub mod platform {
     pub fn refresh() {}
     pub fn start() {}
     pub fn control_last(_action: &str) {}
-    pub fn open_app(_app: &str) -> Result<(), String> {
+    pub fn last_task() -> Option<(String, Option<String>)> {
+        None
+    }
+    pub fn open_app(app: &str) -> Result<(), String> {
         crate::app_link::open_app(app)
     }
 }
@@ -1204,6 +1233,19 @@ mod tests {
         tracker.on_list(&[mk("t2", "completed"), mk("t1", "completed")], false);
         assert!(!tracker.unread());
     }
+
+    #[test]
+    fn p017_stepping_candidates_visits_each_once_in_order() {
+        let mut items = vec![("a", false), ("b", true), ("c", false)];
+        let mut visited = Vec::new();
+        step_all_in_order(&mut items, |item| {
+            visited.push(item.0);
+            item.1
+        });
+        assert_eq!(visited, ["a", "b", "c"]);
+        let remaining: Vec<&str> = items.into_iter().map(|(name, _)| name).collect();
+        assert_eq!(remaining, ["a", "c"]);
+    }
 }
 
 #[cfg(windows)]
@@ -1480,13 +1522,17 @@ pub mod platform {
                 return;
             }
             state.next_poll = now + std::time::Duration::from_millis(POLL_EVERY_MS);
-            // A finished candidate is not put back, so `index` then names the next one.
-            let mut index = 0;
-            while index < state.candidates.len() {
-                if !step(state, index, now) {
-                    index += 1;
+            // Drain once so every candidate is stepped once in original order,
+            // and any new download added re-entrantly stays at the back.
+            let candidates = std::mem::take(&mut state.candidates);
+            let mut kept = Vec::with_capacity(candidates.len());
+            for mut candidate in candidates {
+                if !advance(state, &mut candidate, now) {
+                    kept.push(candidate);
                 }
             }
+            kept.append(&mut state.candidates);
+            state.candidates = kept;
         });
     }
 
@@ -1610,17 +1656,6 @@ pub mod platform {
             }
         });
         slot
-    }
-
-    /// Advance one candidate; `true` when it is finished and may be dropped.
-    /// It is held apart from the vector so the rest of the state stays usable.
-    fn step(state: &mut State, index: usize, now: Instant) -> bool {
-        let mut candidate = state.candidates.remove(index);
-        let finished = advance(state, &mut candidate, now);
-        if !finished {
-            state.candidates.push(candidate);
-        }
-        finished
     }
 
     fn advance(state: &mut State, candidate: &mut Candidate, now: Instant) -> bool {
@@ -1962,7 +1997,10 @@ pub mod platform {
             url: Some(uri.clone()),
             file_name: Some(file_name.clone()),
             task_id: None,
-            reason: Some(format!("context:cookie={}", !candidate.headers.is_empty())),
+            reason: Some(format!(
+                "context:cookie={}",
+                candidate.headers.iter().any(|(name, _)| name == "cookie")
+            )),
             at_ms: now_ms(),
         });
         if !is_eligible(&uri, method) {

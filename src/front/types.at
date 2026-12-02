@@ -55,6 +55,7 @@ pub type DownloadTask {
     name str
     state str
     detail str
+    bar_style str
     can_pause bool
     can_resume bool
     can_cancel bool
