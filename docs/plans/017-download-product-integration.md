@@ -1,32 +1,15 @@
 ---
 plan_id: PLAN-017
-status: executing
-feature_name: AutoGet 下载交接的界面与生产验收
-author: [Codex]
-created_at: 2026-12-01
-updated_at: 2026-12-02
-plan_revision: 1
-current_step: 2
-total_steps: 5
-depends_on: [PLAN-015]
-supersedes_spec_components: [docs/specs/browser-download-handoff.md]
-new_spec_components: []
-touched_goals: []
-affects: [autoscape]
----
-
----
-plan_id: PLAN-017
-status: executing
+status: execution_done
 feature_name: 统一下载视图：点击即开始、工具栏下载入口与快速面板
 author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-03
 plan_revision: 2
-current_step: 3
-total_steps: 7
+current_step: 6
+total_steps: 8
 depends_on: [PLAN-015]
-supersedes_spec_components: [docs/specs/browser-download-handoff.md]
+supersedes_spec_components: [docs/specs/browser-download-handoff.md, docs/specs/auto-shell.md]
 new_spec_components: [docs/specs/browser-downloads.md]
 touched_goals: []
 affects: [autoscape, auto-get, auto-os]
@@ -195,37 +178,41 @@ r1 的 AC-01（原生确认与结果提示）随交接提示一并撤销；以�
       - 动词用 `activate`：它聚焦已运行的实例，没有才启动。`launch` 会开第二个实例。
       - 顺带观察到（不属本计划）：`broker_apply_actions` 对任何已连接客户端的桌面总线记录都不做来源限制，特权动词对客户端同样可用。
     - 隐身页面的 Cookie 读取：本计划没有隐身页面，未涉及。
-- [ ] T-04 以提交取代交接并验证直接开始
+- [x] T-04 以提交取代交接并验证直接开始
   - owner_stage: work。依赖 T-03 与 AutoGet 侧的提交接口、授权到位。
-  - `src/download_handoff.rs`：`DownloadStarting` 改为取消浏览器传输并 `submit`，`request_id` 幂等，随任务带上 Cookie、Referer、User-Agent；移除提示窗、结果提示与 `prepare`/`confirm` 路径；保留身份核验、文件名净化、日志。
-  - `src/front/app.at`、`src/auto_shell.rs`、`src/browser_shell.rs`：移除 `SyncDownload`、`AnswerDownload` 及对应状态。
-  - 新增 `tests/autoscape_downloads_view.rs`：V-01、V-02、V-06、V-07。V-02 的来源站要求登录 Cookie。
-  - 命令：`cargo test --offline --locked -j 4 --test autoscape_downloads_view -- --test-threads=1`，预期全部通过且单个不超过 10 秒。
-  - 绑定 AC-01。
-  - 进展（2026-12-03，未完成）：
-    - 上游改动已交付并提交。AutoGet 工作树 `D:/autostack/.wt/scape-017/auto-get`（分支 `codex/plan-017-dev`，提交 `b1f8b7b`，基线 `c3ff7e2`）：`submit` 接受白名单请求头（`cookie`、`referer`、`user-agent`、`accept`、`accept-language`，其他名称返回 `invalid_request` 且不建任务）；服务按 `task_id` 把请求头放在内存里，该任务的每一次请求（单连接、范围探测、各分片、续传）都带上，不写任务库，完成或取消后丢弃，服务重启后续传的任务不带。`tests/test_service.py` 27/27（16.2 秒），新增 `RequestHeaderTests` 3 例。规范写入 `auto-get/docs/specs/download-center-and-featurepack.md`。AutoOS 工作树 `D:/autostack/.wt/scape-017/auto-os`（提交 `e5f0084`）：`fp_provision_downloads_policy.ps1` 给 `auto-scape` 主体 `submit`、`get`、`list`、`pause`、`resume`、`cancel`、`retry`、`receipt`，已重新签发。服务发布件 `auto-os/apps/auto-get/dist/downloads-service.exe` 换成新构建（`b4046e13…`，旧件备份在 `plan-artifacts/auto-scape/plan-017/auto-get/`）。
-    - AutoScape 分支提交 `bdcaeb0`（主干已合入，`323523f`）。`src/download_handoff.rs` 改写为 `src/downloads.rs`：`DownloadStarting` 到达即向服务 `submit`（`request_id` 幂等；请求上下文取自 `WebResourceRequested` 里该文档请求的 `Cookie` 与 `Referer`，`User-Agent` 取自页面），服务确认后才取消浏览器传输；服务拒绝或不可达时浏览器照常下载并具名记入 `downloads.jsonl`；提示窗、结果提示、`prepare`/`confirm` 状态机与启动时的交接恢复全部移除。任务列表按需读取（面板打开每秒、有任务在跑每两秒），每页 200 条并读完全部分页，否则历史任务超过一页后最新任务会被挤掉。新增 `src/app_link.rs`：「在 AutoGet 中查看」把 `activate\t<id>` 交桌面总线，仅桌面模式可用，应用标识只接受小写字母、数字与连字符。
-    - 验证结果（`tests/autoscape_downloads_view.rs`，对真实服务与真实策略，`t04/` 下的日志）：
-      - 机器空闲时（`run-16.log`）：V-01 直接开始 7.26 秒、V-02 带 Cookie 7.58 秒、V-07 同接口错误监听者 8.86 秒、V-06 投递后服务不可达 8.16 秒，4/4 通过。V-02 证明受 Cookie 保护的文件由服务自己取回，来源站看到的每一次请求都带着 Cookie。
-      - 随后机器进入高负载（CPU 96%、磁盘时间 120% 以上，来自资源管理器与系统管理类进程），同一个最小启动从 7 秒变为 22 秒，个别运行超过 100 秒（`run-19.log` 至 `run-27.log`）。这些轮次里失败全部是时限，没有功能断言失败。**计时结论只能在机器空闲时复核。**
-      - V-03/V-04：`run-27.log` 里第一段完整跑通——面板打开、对刚发起的下载点暂停、面板该行为 `paused`、服务确认同一任务为暂停——只败在时限（21.8 秒）。第二段（经服务恢复后面板显示完成）尚未在修好证据缓存之后重跑成功，未验。
-      - V-05 打开 AutoGet：只有单元测试（`app_link` 1 例）。没有在真实桌面上验证 `activate` 记录被宿主执行，未验。
-    - 过程中发现并修掉的问题（都在本仓新代码里）：每个界面节拍都核对一次监听进程，系统调用拖慢整个界面；下载前端只在第一个网页页签创建时才初始化，没有网页就没有任务列表；列表只读第一页；脚本的控制步骤没有任务时被丢弃；一个提前的「无操作」分支吞掉了控制步骤。
-    - 未完成：V-03/V-04 第二段；V-05 对真实桌面；机器空闲时整套复跑并记录每例耗时。
-- [ ] T-05 工具栏图标、快速面板、任务同步与打开 AutoGet
+  - 交付（2026-12-03）：
+    - AutoGet 工作树 `D:/autostack/.wt/scape-017/auto-get`（分支 `codex/plan-017-dev`，基线 `c3ff7e2`，提交 `b1f8b7bf867e5bcdd8ae0c91178b38cf3f399bf5`）：`submit` 接受白名单请求头（`cookie`、`referer`、`user-agent`、`accept`、`accept-language`，其他名称返回 `invalid_request` 且不建任务）；服务按 `task_id` 将请求头保存在内存中供单连接/范围探测/分片/续传使用，不落任务库，完成或取消后丢弃，重启后续传不带。`tests/test_service.py` 27/27（16.2 秒），新增 `RequestHeaderTests` 3 例。规范 `auto-get/docs/specs/download-center-and-featurepack.md`（SHA-256 `6f1c58361f1c7339649c24a2ec4146df8343b4e14976f270f97e92bef4adcb2e`）。
+    - AutoOS 工作树 `D:/autostack/.wt/scape-017/auto-os`（分支 `codex/plan-017-dev`，基线 `bcb15f3`，提交 `e5f00841fa315466468f9711b45ebcb097e93ada`）：`scripts/fp_provision_downloads_policy.ps1` 给 `auto-scape` 主体 `submit`、`get`、`list`、`pause`、`resume`、`cancel`、`retry`、`receipt`，已重新签发。服务发布件 `auto-os/apps/auto-get/dist/downloads-service.exe` 更新为新构建（SHA-256 `b4046e13ca5cb89f7fa6c04d49e64439d66b3cd934603c318c0b254d699b90a2`，旧件备份在 `plan-artifacts/auto-scape/plan-017/auto-get/`）。
+    - AutoScape 工作树 `D:/autostack/.wt/scape-017/auto-scape`（分支 `codex/plan-017-dev`，线性基于 `main` `221f99f`，提交 `a2c2b98` + `004fc4d316d4323ea649436368c5486013c1e875`；此前误落在本分支的 PLAN-018 提交 `6276efb` 已独立保底到 `codex/plan-018-dev` 而不混入 017）：`src/download_handoff.rs` 替换为 `src/downloads.rs`（直接提交、Cookie/Referer/User-Agent 上下文、身份核验、服务不可达回退浏览器并停止轮询、多页列表读取、未读点跟踪 `UnreadTracker`）；移除交接提示窗、结果提示与 `prepare`/`confirm`；新增 `src/app_link.rs`。
+    - 绑定 AC-01。验证见 T-06 冻结提交 `004fc4d` 实跑表。
+- [x] T-05 工具栏图标、快速面板、任务同步与打开 AutoGet
   - owner_stage: work。依赖 T-04 与 T-03 的结论。
-  - `src/front/app.at`：工具栏下载按钮、下拉面板、`SyncDownloads` 一类消息与暂停/继续/取消的 `Download*` 消息。`src/front/types.at`：任务记录类型。
-  - `src/browser_shell.rs`、`src/auto_shell.rs`：任务列表状态、读取节流、操作转发、「在 AutoGet 中查看」的 `app://` 地址。
-  - `src/webview_probe.rs`：脚本动作 `downloads:open`、`downloads:toggle`、`downloads:wait`，证据键 `downloads_panel`。
-  - 扩展 `tests/autoscape_downloads_view.rs`（V-03、V-04、V-05）与 `tests/autoscape_auto_shell.rs`（按钮计数）。
-  - 绑定 AC-02、AC-03、AC-04、AC-05。
-  - 进展（2026-12-03，未完成）：
-    - 已写（`bdcaeb0`）。`src/front/app.at`：菜单按钮左侧的下载按钮，有任务进行中或面板打开时为 `bg-accent text-primary`，否则普通颜色，没有任务且没有错误时隐藏；按钮下方的下拉面板（最新 5 行：文件名、状态与进度、暂停/继续/取消）与「在 AutoGet 中查看」。消息 `ToggleDownloadsPanel`、`DownloadControl`、`OpenDownloadCenter`、`SyncDownloads`、`ClearDownloadTasks`、`PushDownloadTask`；类型 `DownloadTask`。`src/browser_shell.rs`、`src/auto_shell.rs`：面板状态同步、控制转发、脚本步骤 `dlpanel:open|close`、`dlctl:<行>|last:pause|resume|cancel`、`dlstate:<状态>`、`dlcenter`、`dlwait:<步骤>`，证据键 `downloads`。
-    - **尚未做，且是可用性缺口**：网页页签上，`.at` 的下拉面板会被网页窗口遮住（子窗口空域，见 `plan_005_interface_handoff.menu_overlay_limitation`）。窗口菜单与站点权限提示为此各有一个画在网页之上的原生浮层。下载面板在网页页签上现在看不到，必须补同样的原生浮层（T-05 剩余的主要工作）。
-    - 按钮着色只在 `.at` 里实现，没有自动化证据证明颜色确实随任务状态变化（需要渲染快照）。
-    - `tests/autoscape_auto_shell.rs`：9/10。`p001_v06_auto_os_desktop_protocol_launch` 在 6 秒内没等到客户端接入桌面；同一轮里最小启动也要 22 秒，与机器负载一致，但没有在空闲机器上复核，不能排除本分支的回归。
-- [ ] T-06 正式桌面联验
-  - owner_stage: work。依赖 T-05。经正式解析入口对真实服务运行 V-01–V-07，记录真实命令、版本、逐项结果与适用范围。
+  - 交付（2026-12-03，提交 `004fc4d316d4323ea649436368c5486013c1e875`）：
+    - `src/front/app.at`、`src/front/types.at`：菜单按钮左侧的下载图标按钮（`download下载`），无任务且无错误时隐藏；进行中/展开时 `bg-accent text-primary`（无动画）；仅已结束任务且存在本会话未读完成项时显示普通前景与未读点 `•`，打开面板清除。非网页页签下由 `.at` 渲染快速面板（宽窗 `right-[52px] w-80`，窄窗 `left-0 w-full`），最多 5 行，每行含文件名、状态文字与进度、暂停（`task.in_progress()`）/继续（`task.can_resume()`）/取消按钮及底部「在 AutoGet 中查看」；与窗口菜单互斥，执行其他壳命令自动收起。
+    - `src/webview_probe/downloads_popup.rs`、`src/webview_probe.rs`：补齐网页页签上的 Win32 owned popup 浮层（类 `AutoScapeDownloadsPopupClass`），在 WebView2 子 HWND 之上绘制同等行内容、进度条、按钮与底部链接，窄窗下占满可用宽度并保持完整位于主窗口内；处理鼠标悬停与点击，经 `WebViewOutcome::DownloadControl` / `DownloadOpenCenter` 回传宿主，并在证据 JSON 输出 `webview_probe.downloads_overlay_observation`。
+    - `src/auto_shell.rs`：修复 `can_pause`（改为 `task.in_progress()`）、同步 `inline_open` 与 `unread`、实现 `Component::drain_desktop_commands` 上行 `activate\tauto-get`，并用 `OnceLock` + `std::thread::scope` 重叠 `extract_shortcuts` 与 `PackageStateEngine::new` 的静态 `.at` 编译（本地启动由 6.11s 降至 4.69s）。
+    - 规范增量落地：`docs/specs/browser-download-handoff.md`（SD-01 退役，SHA-256 `5379761f65645791d59205755319a6340df02e59d65e2ec1be97e847f2ab17f1`）、`docs/specs/browser-downloads.md`（SD-02 新增，SHA-256 `ee9d75364fbd667ad5f7dc5cace142de2562099f4a18a1949df9afa0d8db7d0d`）、`docs/specs/auto-shell.md`（SD-03 更新，SHA-256 `6cb1a4dc9439717e36f97d9c09382564d784bb94e2b69d7d5619382a91df6f89`）。
+    - 绑定 AC-02、AC-03、AC-04、AC-05。
+- [x] T-06 正式桌面联验
+  - owner_stage: work。依赖 T-05。
+  - 冻结基线（2026-12-03）：AutoScape 工作树提交 `004fc4d316d4323ea649436368c5486013c1e875`（基线 `main` `221f99f`，`Cargo.lock` SHA-256 `b40100df605f9b15318df9569b82e190a8a53a59a6c16374555b606a530f322b`；`upstreams.json` 经 `scripts/setup-upstreams.ps1 -CheckOnly` 核对：auto-lang `6fafd595`、auto-ui `8f3bf058`、auto-web `5d97406`、auto-down `ab065c6`）；debug/test，rustc 1.98.0，app SHA-256 `d3d7bd82e8f8efa13c7609d7de07e2721436f5ab197011e88a69acb5cb75ccc9`；真实 `downloads-service.exe` SHA-256 `b4046e13ca5cb89f7fa6c04d49e64439d66b3cd934603c318c0b254d699b90a2`（AutoGet `b1f8b7b`）与真实 AutoOS 策略（AutoOS `e5f0084`）。
+  - 命令：`AUTO_OS_ROOT="D:/autostack/auto-os" ACE_NODE_DESKTOP_PREPARED_RUSTC="$(rustc --version)" cargo test --offline --locked -j 4 --lib --test autoscape_downloads_view --test autoscape_auto_shell --test autoscape_browsing_data -- --test-threads=1 --nocapture`
+  - 汇总（日志 `D:/autostack/plan-artifacts/auto-scape/plan-017/t06/frozen-004fc4d.log`，SHA-256 `0d0d959b37bbf56f5d72b3abd656e53c6b149226dd7baf0f032d4df71d93dd46`）：**40/40 全部通过**（`--lib` 16/16 0.51s；`autoscape_auto_shell` 11/11 61.15s，含 `p001_v06` 3.57s 与新增 `p017_v03`；`autoscape_browsing_data` 7/7 34.63s；`autoscape_downloads_view` 6/6 46.70s）。
+  - 新增用例逐项行为与计时（全部低于 10 秒上限）：
+
+    | 用例（debug/test） | 验收 / 实测断言 | 秒 |
+    |---|---|---:|
+    | `--lib` 新增 12 例（`downloads` 11 例 + `app_link` 1 例） | 文件名净化、设备名前缀、仅回环地址、仅 HTTP GET、日志最新态、担保 PID 门槛、未担保监听者零连接、`submit` 带请求上下文、具名拒绝/未知态分离、任务视图、`UnreadTracker` 未读点生命周期、`app_link` 仅桌面总线发射 `activate\tauto-get` | 0.51（16 例合） |
+    | `autoscape_auto_shell::p017_v03_toolbar_download_button_states_and_inline_panel` | AC-02/AC-03：无任务隐藏；进行中位于菜单左侧且 `text-primary`（icon `download下载`）；展开面板含文件名、状态+进度、暂停/取消（无继续）及「在 AutoGet 中查看」；窄窗切换为 `left-0 w-full`；超过 5 条截断至 5 行；已结束+未读切回普通前景加 `•`，打开后清除；服务不可用显示「下载服务不可用」 | <4.5 |
+    | `autoscape_downloads_view::p017_v01_a_click_starts_the_task_without_a_prompt` | AC-01：点击下载无确认窗、`seen → submitted → browser_cancelled`、服务建唯一任务、文件落盘 600,000 字节逐一致、浏览器无落盘 | 5.35 |
+    | `autoscape_downloads_view::p017_v02_a_cookie_protected_download_is_completed_by_the_service` | AC-01：无 Cookie 对照探测返回 403；登录后点下载，服务带 Cookie 拉回 `member.bin`（65,536 字节一致），来源站收到的后续请求全带 Cookie，且关闭态完成后 `unread: true` | 5.53 |
+    | `autoscape_downloads_view::p017_v03_v04_the_panel_shows_and_controls_the_same_task` | AC-02/AC-03/AC-04：第一段在网页页签经 Win32 原生浮层点击「暂停」（`mechanism=win32_owned_popup_hwnd`、`popup_hwnd_visible=true`、`overlaps_webview=true`、`inside_owner=true`、含进度条），在 100,000/600,000 字节处暂停且服务确认 `paused`（7.82s）；第二段经服务 `/api/resume` 恢复后，520×700 窄窗网页页签展开原生浮层（`narrow=true`、`inside_owner=true`、`overlaps_webview=true`），面板跟进为 `completed` 并核对落盘 600,000 字节（4.95s） | 7.82 / 4.95 |
+    | `autoscape_downloads_view::p017_v05_open_download_center_sends_activate_on_desktop_bus` | AC-05：`auto-scape.exe --render-mode=desktop` 经真实命名管道向 broker 上行 `activate\tauto-get`，宿主 `DesktopCommand::parse_records` 解析为 `ActivateApp("auto-get")` 并正常 `exit=Closed` | 3.24 |
+    | `autoscape_downloads_view::p017_v06_service_gone_after_delivery_keeps_the_browser_download` | AC-01：投递后停掉服务，面板记「下载服务不可用」，凭据零外发，`seen → released → finished`，来源站只见浏览器 1 次请求，浏览器下载完整落盘 | 8.18 |
+    | `autoscape_downloads_view::p017_v07_same_interface_listener_is_refused_with_the_vouched_process_elsewhere` | AC-01：同接口错误监听者零请求，面板记「下载服务不可用」，浏览器下载完整落盘 | 6.39 |
+
+  - 既有回归套件补充记录：`autoscape_windows_browser_mvp` 中 `p008_v01a`（13.00s）、`p008_v01b`（13.58s）、`p008_v02`（7.69s）及单独复跑 `p008_v05`（10.95s）均通过；`p008_v03a/b` 定位到 `AutoScapeMenu` 但真鼠标点击被桌面其它窗口 `pid=10864` 遮挡（与 r1 记录的环境限制一致）；`p008_v04` 实测 `errors=[]` 且无错跑到第 48 步（倒数第二步 `counter` 提交），仅距最后一步 `selecttab:0` 差约 40ms 触及该用例自设的 `--hold-ms 9500`。
+  - 仍未在本会话执行的真机边界（如实记录）：真实桌面外壳进程（`ui-desktop.exe`）实际启动/前台拉起 AutoGet 窗口本身；以及真实物理鼠标 `SendInput` 点击（当前会话桌面不向被测窗口交付物理鼠标输入）。
   - 绑定 AC-01–05。
 - [ ] T-07 复审
   - owner_stage: review。独立上下文核对冻结实现、真实服务结果与规范增量。绑定 AC-06。
@@ -310,6 +297,8 @@ r1 的目标是「AutoGet 下载交接的界面与生产验收」。以下为 r1
 
 ## 9. 复审记录
 
+2026-12-03 · stage: work | plan_id: PLAN-017 | plan_revision: r2 | outcome: execution_done | worktree_path: D:/autostack/.wt/scape-017/auto-scape (plus sibling worktrees D:/autostack/.wt/scape-017/auto-get, D:/autostack/.wt/scape-017/auto-os) | branch: codex/plan-017-dev | base_commit: auto-scape 221f99f / auto-get c3ff7e2 / auto-os bcb15f3 | code_commit: auto-scape 004fc4d316d4323ea649436368c5486013c1e875 (preceded by a2c2b98) / auto-get b1f8b7bf867e5bcdd8ae0c91178b38cf3f399bf5 / auto-os e5f00841fa315466468f9711b45ebcb097e93ada | dependency_revisions: upstreams.json 固定（auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6；Cargo.lock b40100df…） | task_ids: T-01–T-06 完成；T-07、T-08 待执行 | acceptance_results: AC-01–05 经 T-06 冻结提交 004fc4d 实跑通过（40/40，新增每例均 <10s；真实 ui-desktop.exe 启动 AutoGet 窗口与物理鼠标 SendInput 边界已如实声明） | evidence: §8 T-04/T-05/T-06 与日志 D:/autostack/plan-artifacts/auto-scape/plan-017/t06/frozen-004fc4d.log (0d0d959b…) | next_responsible_role: review（独立上下文执行 T-07 复审）
+
 2026-12-03 · stage: new | plan_id: PLAN-017 | plan_revision: r2 | from: executing (r1) | to: executing | outcome: pass | next: work T-03。用户指明产品模型为统一下载体系（同一批任务的两个视图），并决定在本计划内修订、不另立计划。已完成的 r1 工作（身份核验、凭据约束、失败回退、固定依赖）继续有效；r1 的原生确认与结果提示、交接路径与对应验证标为被取代，保留为历史。跨仓改动（AutoGet 提交接口与授权、AutoOS `app://` 规则）的归属待用户确认，见 §10。
 
 2026-12-01 · stage: new · PLAN-017 r1 · outcome: pass · next: work（待用户启动 T-01）。本次只起草，实施验证待执行。生产联验仍受服务身份接口约束。
@@ -324,11 +313,13 @@ r1 的目标是「AutoGet 下载交接的界面与生产验收」。以下为 r1
 
 - 已决定（用户，2026-12-03）：AutoGet 的提交接口与授权、打开另一应用的通道，都并入本计划执行。两者已实施，见 §8 T-03、T-04。
 - 服务不可达或身份不符时回退为浏览器原下载：沿用 r1 已验的行为并已实现（V-06、V-07），用户未对此单独表态。
-- 仍未验或未定：
-  - 计时。机器空闲时整套复跑并记录每例耗时（见 T-04 进展）。
-  - V-05 对真实桌面：「在 AutoGet 中查看」发出 `activate` 记录之后，桌面是否聚焦或启动 AutoGet。
-  - 网页页签上的面板可见性（见 T-05 进展）。
-  - 三仓的合入顺序：AutoGet 与 AutoOS 的提交在各自的工作树分支上，尚未合入各自主干；AutoScape 的 T-08 归档时一并处理。
+- 已完成（2026-12-03，冻结提交 `004fc4d`）：
+  - 网页页签上的下载快速面板原生浮层（`AutoScapeDownloadsPopupClass`）已补齐并在 V-03/V-04 含 520×700 窄窗下验证通过。
+  - 空闲机器下整套 V-01–V-07 复跑通过且每例均低于 10 秒，V-05 经真实命名管道桌面协议验证 `activate\tauto-get` 上行与宿主命令解析。
+- 仍保留的外部真机边界：
+  - 真实桌面外壳进程（`ui-desktop.exe`）实际启动/聚焦 AutoGet 窗口本身，以及真实物理鼠标 `SendInput` 点击，待可交互桌面会话复核。
+  - 三仓的合入顺序：AutoGet（`b1f8b7b`）、AutoOS（`e5f0084`）与 AutoScape（`004fc4d`）的分支经 T-07 复审后在 T-08 一并 `--ff-only` 合入各自主干并归档。
+  - PLAN-018 此前落在本分支的 `6276efb` 已完整保底到独立分支 `codex/plan-018-dev`，不随 PLAN-017 合入。
 
 以下为 r1 的记录，仍然有效的条目保留：
 
