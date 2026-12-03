@@ -1,6 +1,6 @@
 ---
 plan_id: PLAN-018
-status: reviewed
+status: archived
 feature_name: Windows 可安装预览版
 author: [Codex]
 created_at: 2026-12-01
@@ -19,7 +19,7 @@ affects: [autoscape]
 
 ## 0. 变更摘要
 
-见 [ASE 日用浏览与并行依赖](../design/strategy/ase-m0-delivery-roadmap.md#45-windows-日用浏览与并行依赖)。本计划是独立的 Windows 产品交付切片。
+见 [ASE 日用浏览与并行依赖](../../design/strategy/ase-m0-delivery-roadmap.md#45-windows-日用浏览与并行依赖)。本计划是独立的 Windows 产品交付切片。
 
 ## 1. 目标
 
@@ -37,7 +37,7 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 
 用户授权规划后续方案，本轮只更新文档。开始实施时按实际接入版本确认依赖。
 
-基线 `130b327`。[README](../../README.md) 仍要求 sibling checkout 和开发机工具。[构建脚本](../../scripts/build-auto-os.ps1) 使用 `upstreams.json` 物化固定依赖到 `target/auto-os`。`src/main.rs` 的 Todo 默认路径、`src/browser_shell.rs::resolve_fixture_root` 当前引用构建源的位置，`--prep-only` 是已观察到的 provider 准备入口。[WebView2 运行时分发](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 用于核选 Evergreen 检测与缺失安装。
+基线 `130b327`。[README](../../../README.md) 仍要求 sibling checkout 和开发机工具。[构建脚本](../../../scripts/build-auto-os.ps1) 使用 `upstreams.json` 物化固定依赖到 `target/auto-os`。`src/main.rs` 的 Todo 默认路径、`src/browser_shell.rs::resolve_fixture_root` 当前引用构建源的位置，`--prep-only` 是已观察到的 provider 准备入口。[WebView2 运行时分发](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 用于核选 Evergreen 检测与缺失安装。
 
 ## 5. 详细设计
 
@@ -152,8 +152,13 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     - 核对 2026-11-14 测试成本规则：新增 `autoscape_install_preview`（6.14s / 5.29s / ~0.12s）与 `install_layout` 单测均 `<= 10.0s` 且无测试期隐式编译。
     - 核对 SD-01（`docs/specs/auto-shell.md` §4）只陈述已验能力并如实保留裸机缺 VC++/WebView2 在线下载提权分支与未签名边界；核对 `webview_probe.rs` 的 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 与 `autoscape.iss` 无阻塞安全缺陷。
     - 3 条非阻塞观察记录如下：(1) `regress-site-perm-1695289.log` 只含 12/13 连续跑日志，单跑 1/1（9.106s）结果记录在计划正文中；(2) `verify_v02_v03.py` 传入 `'/TASKS="desktopicon"'` 转义为带引号参数导致 `v02-v03-summary.json` 中 `desktop_shortcut_target` 为空串，桌面快捷方式已另以 `/TASKS=desktopicon` 实测创建并指向安装目录；(3) 未实测的裸机 VC++ 引导分支若 `vc_redist.x64.exe` 返回 `3010` 未向上传播 `NeedsRestart := True`，待未来裸机验证时一并纳入。
-- [ ] T-05 落地并归档
+- [x] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实际交付范围、版本和规范，收尾专属工作树。AC-05。
+  - 证据（2026-12-03）：
+    - 在专属工作树更新 `docs/specs/auto-shell.md` 的 PLAN-018 归档链接（文档后代提交 `12849f0`），将 `codex/plan-018-dev` 变基至 `main`（`161d9d2`）并经 `git range-diff ffb92ad..12849f0 161d9d2..0169b30` 核验 6/6 提交逐一等价（`4d54cda→712b500`、`cc1922b→c03f9d9`、`ff19e85→8f664e0`、`1695289→cec6312`、`c75d4ed→4414781`、`12849f0→0169b30`）。
+    - `git merge --ff-only codex/plan-018-dev` 无合并提交线性合入 `main`（交付提交 `0169b30b94449973f45ba6716faa3d22dee91273`）；权威规范 `docs/specs/auto-shell.md` SHA-256 `508a7c2560a8f39a40c1d6354c29a99421f6a2d2c174c18fd3dd3c996f6cfbae`。
+    - 可消费预览候选基线：源码已落地 `main`（`0169b30`），在含 Inno Setup 6 的构建机执行 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-preview.ps1 -MirrorRoot D:/autostack -Offline` 即可重建版本化 `AutoScapeSetup-0.1.0.0-<rev12>.exe` 与便携 `.zip`（验收已证 `1695289` 对应安装器 SHA-256 `cd6692ab959523356c66a28e943b3e3f9ccbe048a16050d7145437080e19afe0` 与 zip SHA-256 `4c206c8a73c7ff423019046021ea4a72dd8baf3c0b2348b1cedcd3afdd75df74`）。
+    - 遗留边界：裸机缺失 VC++ 2015–2022（UAC 提权）或 WebView2 Runtime 时的在线引导下载分支未在无运行库裸机实测；预览安装候选未签名，复杂第三方登录站与正式发布渠道留待后续发布授权。
 
 ## 9. 复审记录
 
@@ -170,6 +175,8 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 2026-12-03 · stage: work | plan_id: PLAN-018 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad | code_commit: c75d4ed（含 4d54cda、cc1922b、ff19e85、1695289、c75d4ed） | dependency_revisions: upstreams.json 固定（auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6） | task_ids: T-01、T-02、T-03 与 SD-01 完成；T-04、T-05 待执行 | acceptance_results: AC-01 pass（产出可重建安装包 `AutoScapeSetup-0.1.0.0-1695289c78a5.exe` SHA-256 `cd6692ab…` 与 zip `4c206c8a…`，34 文件清单与上游 blob 零不符）；AC-02 pass（按用户 2026-12-03 批准变通方案：真实安装 + 快捷方式解析 + 剥离工具链 `PATH` 启动，验 Gallery/Counter/Clock/Todo/教程/源码/ADD/本地与公开网页及缺 WebView2 Evergreen 恢复提示）；AC-03 pass（旧 `cc1922b` → 新 `1695289` 升级含运行中关停与 `[InstallDelete]`、历史/收藏/会话/站点权限跨版本读回与复验、真实 `unins000.exe` 卸载清理程序目录且逐字节保留用户数据；未测裸机缺 VC++/WebView2 在线下载提权分支已如实入规范与计划） | evidence: §8（`package-4.log`、`v02-v03-summary.json`、`install-old.log`、`install-upgrade.log`、`install-graceful-1695289.log`、`uninstall.log`、`regress-1695289.log`） | next_responsible_role: review
 
 2026-12-03 · stage: review | plan_id: PLAN-018 | plan_revision: r1 | review_scope: final | reviewer: independent read-only subagent | outcome: pass | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad4142345bb3d59adff9acee6ca322d92af | reviewed_commit: c75d4ed8f9f8708c8cf93e97abdc04c301a77e60 | dependency_revisions: auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6 | acceptance_results: AC-01 pass；AC-02 pass；AC-03 pass；AC-04 pass（0 阻塞项，3 条非阻塞观察已记入 §8 T-04） | next_responsible_role: merge
+
+2026-12-03 · stage: merge | key: PLAN-018:r1 | outcome: pass | prepared: reviewed_commit c75d4ed8f9f8708c8cf93e97abdc04c301a77e60 + docs-only archive-link descendant 12849f081cf0cc5a6c0d213a4d2562a25101eebc | landed: main --ff-only 0169b30b94449973f45ba6716faa3d22dee91273（range-diff 6/6 =：4d54cda→712b500、cc1922b→c03f9d9、ff19e85→8f664e0、1695289→cec6312、c75d4ed→4414781、12849f0→0169b30） | canonical_verified: docs/specs/auto-shell.md sha256=508a7c2560a8f39a40c1d6354c29a99421f6a2d2c174c18fd3dd3c996f6cfbae | archived: docs/plans/archived/018-windows-installable-preview.md | cleaned: pending worktree/branch & plan-artifacts closeout
 
 ## 10. 待澄清事项
 
