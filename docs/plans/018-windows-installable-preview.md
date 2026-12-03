@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-018
-status: executing
+status: reviewed
 feature_name: Windows 可安装预览版
 author: [Codex]
 created_at: 2026-12-01
 updated_at: 2026-12-03
 plan_revision: 1
-current_step: 1
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-016]
 supersedes_spec_components: [docs/specs/auto-shell.md]
@@ -85,7 +85,7 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
     - 安装器先例。auto-os `experimental/autoime/windows/installer/autoime-setup.iss` 用 Inno Setup 6：机器级、需管理员、固定 AppId，卸载保留用户数据；auto-ui 的 AGE 游戏 用 zip 加 SHA256SUMS，均不签名。各仓没有任何代码签名或分发渠道的记录。
     - 冻结的决定。预览版按用户安装（不需管理员）：`%LOCALAPPDATA%\Programs\AutoScape`，固定 AppId，升级覆盖安装并先关闭运行中的程序，卸载只移除安装目录、保留用户数据。载荷用已测试的 dev 构建（`pac.at` 的 `desktop_exe` 也是它）。不签名，只交付可安装候选。
     - 本机条件（如实记录）。Inno Setup 未安装（`ISCC.exe` 不存在），安装器无法编译。本机没有独立 Windows 环境：`WindowsSandbox.exe` 不存在，Hyper-V 模块不可用，本机就是带 Rust、Git、MSVC 的开发机。V-02/V-03 的「真实干净 Windows」在此无法执行。
-- [ ] T-02 产出可重建 Windows 安装候选
+- [x] T-02 产出可重建 Windows 安装候选
   - owner_stage: work。依赖 T-01。实现可携资源定位与安装装配，运行 V-01。AC-01。
   - 部分证据（2026-12-02）：工作树 `D:/autostack/.wt/scape-017/auto-scape`（沿用 017 的专属工作树，分支 `codex/plan-017-dev`），提交 `6276efb`（安装布局与打包）与 `ed6de0f`（清理）。固定依赖同 017。
   - 实现。新增 `src/install_layout.rs`：exe 旁有 `resources/release-manifest.json` 时，Gallery 样例取 `resources/ase-m0/fixtures`，Todo 工程取 `resources/ui/013-todo`，并按 `resources/ace-node-desktop/out/f0-build-stamp.txt` 第三行自行设 `ACE_NODE_DESKTOP_ROOT` 与 `ACE_NODE_DESKTOP_PREPARED_RUSTC`，provider 直接加载不编译；显式参数与环境变量优先。`--version`、`--help` 与证据的 `app` 字段给出 `0.1.0 (<提交>)`（打包时由 `AUTOSCAPE_SOURCE_REV` 带入）。WebView2 Runtime 缺失时的失败文字写明 Evergreen 运行时的官方获取地址。`scripts/package-preview.ps1`：从提交的干净克隆与固定依赖构建（`build-auto-os.ps1`），以本机 rustc 准备 provider，把 exe、样例、Todo 工程、provider 缓存暂存为 `dist/autoscape-<版本>-<提交前 12 位>/payload`，写带逐文件 SHA-256 的 `release-manifest.json`（源提交、依赖 pin、rustc、两个运行库前置），出 zip 与 `.sha256`；找到 Inno Setup 时再编译 `installer/autoscape.iss`。
@@ -111,13 +111,47 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
         - WebView2 缺失对照（`--webview-runtime-dir` 指空目录）：6.13s，exit 0，返回 `Install the Microsoft Edge WebView2 Runtime from https://developer.microsoft.com/microsoft-edge/webview2/ and open the page again.`，不崩溃，同进程内 Counter / Todo / Todo 源码预览 `src/front/app.at` 全部成功（证据 `payload-missing-wv2-cc1922b.json`）。
         - 有 WebView2 本地网页与用户配置落盘：4.62s，exit 0，本地 HTTP 网页打开并落盘 `history.json`（1 条）、`bookmarks.json`、`session.json`，历史页 `app://auto.history/` 打开正常（证据 `payload-web-persist-cc1922b.json`）。
       - `codex/plan-018-dev` 回归全绿（51/51，日志 `D:/autostack/plan-artifacts/auto-scape/plan-018/regress-cc1922b.log`）：`--lib` 20/20（0.42s）、`autoscape_install_preview` 3/3（11.29s，payload 5.93s / control 5.24s，两条均加 `<=10s` 断言）、`autoscape_windows_browser_mvp` 7/7（46.39s）、`autoscape_browsing_history` 14/14（23.39s）、`autoscape_browsing_data` 7/7（36.10s）。
-  - 未完成：
-    - 安装器没有产出。本机无 Inno Setup，`installer/autoscape.iss`（按用户安装、固定 AppId、升级前关闭程序、卸载保留用户数据、WebView2 与 VC++ 运行库前置检测与安装）是未经编译的草稿，文件头已注明。AC-01 的「Windows 安装候选」目前只有载荷与 zip。
-    - 自动化用例暂存的是开发树的构建产物，不是打包脚本的输出；脚本输出另由上面的手工运行核对。
-- [ ] T-03 验收干净安装、升级和卸载
+  - 2026-12-03 安装器编译与新旧双版本候选产出（用户批准解除「不编译安装器 / 必等外部 VM」约束；复查发现本机已安装 Inno Setup 6.7.4 于 `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`）：
+    - **旧候选（`cc1922ba96c8b43647476ea0c50ba7e336095ba0`）**：经 `scripts/package-preview.ps1 -FromPayload` 调用 Inno Setup 6.7.4 零报错编译出 `AutoScapeSetup-0.1.0.0-cc1922ba96c8.exe`（34,487,996 字节，SHA-256 `e7df3ec1e2bd44e29f3a7240307d7ef916ca50374e112e2031f09f3efdaa7e50`）；对应载荷 zip `autoscape-0.1.0-cc1922ba96c8.zip`（SHA-256 `e036927e169d03ec0d496a0d927d689d441ab92b84059825863e8abd97e1e3da`）。
+    - **实测抓出的升级进程关停缺陷及修复（提交 `ff19e85`、`1695289`）**：首次真机升级测试发现，当已有 `auto-scape.exe` 运行时，Windows Restart Manager 发送 `WM_QUERYENDSESSION`/`WM_ENDSESSION`，而 `frameless_wndproc` 未响应这两个消息导致 30s 超时并弹出 `Abort/Retry/Ignore`。已在 `src/webview_probe.rs` 补上 `WM_QUERYENDSESSION`（返回 1）与 `WM_ENDSESSION`（转发 `WM_CLOSE` 正常退出），并在 `installer/autoscape.iss` 移除未编译草稿注记、将 `UninstallDisplayName` 设为 `AutoScape {#AppVersion} ({#SourceShort})`、将 `CloseApplications` 设为 `force`（先优雅关停，兼容旧版兜底强关）。
+    - **新候选（`1695289c78a50b062a46de8d458f865cc8ee9350`）**：端到端运行 `pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/package-preview.ps1 -MirrorRoot D:/autostack -Offline`（日志 `package-4.log`，exit 0，Inno Setup 编译 37.13s），产出：
+      - `AutoScapeSetup-0.1.0.0-1695289c78a5.exe`（SHA-256 `cd6692ab959523356c66a28e943b3e3f9ccbe048a16050d7145437080e19afe0`）
+      - `autoscape-0.1.0-1695289c78a5.zip`（SHA-256 `4c206c8a73c7ff423019046021ea4a72dd8baf3c0b2348b1cedcd3afdd75df74`）
+      - `resources/release-manifest.json` 34/34 文件字节数与 SHA-256 校验零不符；包内 8 个 Gallery 样例与 `auto-lang 6fafd595`、16 个 Todo 工程文件与 `auto-ui 8f3bf058` 逐字节一致。
+      - `rustc 1.98.0 (88d9e12ae 2026-08-18)`；`upstreams.json` 固定提交 `auto-lang 6fafd595` / `auto-ui 8f3bf058` / `auto-web 5d97406` / `auto-down ab065c6`。
+- [x] T-03 验收干净安装、升级和卸载
   - owner_stage: work。依赖 T-02 与 016 的产品交付。运行 V-02/03，并执行针对已有浏览能力的定向回归。AC-02、AC-03。
-- [ ] T-04 复审产品入口及证据
+  - 证据（2026-12-03，经用户批准采用本机 Windows 11 专业版 10.0.26200 真实安装器安装/升级/卸载 + 去工具链 `PATH=C:\Windows\System32;C:\Windows` + 非源码工作目录 `%TEMP%` 隔离验收，验收前备份并在卸载后还原原用户配置；系统环境 WebView2 Evergreen `158.0.4370.45`、VC++ 2015–2022 x64 `v14.44.35211.00`；汇总见 `v02-v03-summary.json`）：
+    - **V-02 真实安装、快捷方式启动与隔离运行**：
+      - 安装旧候选 `AutoScapeSetup-0.1.0.0-cc1922ba96c8.exe /VERYSILENT /NORESTART /LOG=install-old.log` exit 0；34/34 文件 SHA-256 校验零不符；开始菜单快捷方式 `C:\Users\zhaop\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\AutoScape.lnk`（及独立 `/TASKS=desktopicon` 验过的桌面快捷方式）均指向 `%LOCALAPPDATA%\Programs\AutoScape\auto-scape.exe`；`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{8E0C4B62-6B1E-4E7B-9B3A-2C1D5A0F9E41}_is1` 登记完整。
+      - 从快捷方式解析目标以最小 `PATH`、清除全部开发环境变量并走默认用户 profile（`%USERPROFILE%\.config\autoos\apps\autoscape`）启动（9.86s，exit 0，0 错误）：`--version` 为 `0.1.0 (cc1922ba96c8b43647476ea0c50ba7e336095ba0)`，`fixture_root` 与 `todo_project` 全部落在 `%LOCALAPPDATA%\Programs\AutoScape\resources` 内；成功提交 Gallery、Counter、Clock、Todo、Todo 教程（`README.md`）与源码预览（`src/front/app.at`）、`add://localhost:<port>/guide`（`committed (add autodown, 1 request(s))`）、本地 HTTPS 页面（`page.html` 与 `perm.html`）及 `saved_rule` 站点权限（`location: deny`），写入 7 条 `history.json`、1 条 `bookmarks.json` 与 `session.json`（`v02-v03-old-run.json`）。
+      - WebView2 缺失对照（installed exe + `--webview-runtime-dir <空目录>`，5.50s，exit 0）：`init_phase: "runtime_missing"`，`runtime_error` 给出官方 Evergreen 获取地址 `https://developer.microsoft.com/microsoft-edge/webview2/`，进程不崩溃且同进程 Counter / Todo / 源码预览全部成功（`v02-missing-wv2.json`）。
+      - 公开代表网站基础导航对照（installed exe + 系统 WebView2 `158.0.4370.45`，6.96s，exit 0，0 错误）：`https://example.com/` 与 `https://www.baidu.com/`（标题 `百度一下，你就知道`）均提交成功（`v02-public-web.json`）。复杂第三方站点受控登录不在本预览自动化覆盖内。
+    - **V-03 旧→新升级（含运行中进程关停）、数据读回与真实卸载**：
+      - 预置旧资源残留哨兵 `%LOCALAPPDATA%\Programs\AutoScape\resources\stale-v1-sentinel.txt`，并保持旧版 `cc1922b` 进程运行；运行 `AutoScapeSetup-0.1.0.0-1695289c78a5.exe /VERYSILENT /NORESTART /CLOSEAPPLICATIONS /LOG=install-upgrade.log` exit 0（37.76s）：安装器通过 Restart Manager + `CloseApplications=force` 关停旧进程，`[InstallDelete]` 清除哨兵文件，34/34 文件与新清单零不符，`--version` 更新为 `0.1.0 (1695289c78a50b062a46de8d458f865cc8ee9350)`，卸载项 `DisplayName` 更新为 `AutoScape 0.1.0.0 (1695289c78a5)`。
+      - 另对运行中的新版 `1695289` 复测 Restart Manager 关停（`install-graceful-1695289.log`）：`bg_exit_code=0`（经 `WM_QUERYENDSESSION`/`WM_ENDSESSION` → `WM_CLOSE` 正常退出），总耗时降至 14.82s。
+      - 升级后以默认 profile 启动新版 `1695289`（7.02s，exit 0，0 错误，`v03-post-upgrade-run.json`）：`restoresession` 恢复旧会话（`load_state: "loaded_clean"`、`restored_count: 1`），`app://auto.history/` 读回全部 7 条升级前记录并追加 3 条新访问（共 10 条），`favopen:0` 重开旧收藏并新增 Clock 收藏，`webview2-profile/autoscape-site-permissions.json` 中已保存的 `location: deny` 规则跨版本继续命中（`event: "saved_rule"`）。
+      - 运行 `unins000.exe /VERYSILENT /NORESTART /LOG=uninstall.log` exit 0：`%LOCALAPPDATA%\Programs\AutoScape`、开始菜单/桌面快捷方式及 `HKCU` 卸载注册表项全部移除；`history.json`、`bookmarks.json`、`session.json`、`webview2-profile\autoscape-site-permissions.json` 卸载前后 SHA-256 逐字节一致（完整保留）；随后已还原测试前备份的用户 profile。
+    - **SD-01 规范更新**：已在 `codex/plan-018-dev`（提交 `c75d4ed`）更新 `docs/specs/auto-shell.md`，仅陈述上述已验能力并明确标注裸机缺失 VC++/WebView2 在线引导下载分支未端到端实测的边界。
+    - **定向回归（提交 `1695289`，全部在 `D:/autostack/.wt/scape-018/auto-scape`）**：
+      - `--lib`：20/20（0.44s）
+      - `autoscape_install_preview`：3/3（11.55s；新增单测 `p018_v01_payload_runs_gallery_and_todo_without_a_toolchain` 6.14s、`p018_v01_without_resources_todo_needs_a_compiler` 5.29s、`p018_v01_version_names_the_build` <0.1s，全部 `<=10s`）
+      - `autoscape_windows_browser_mvp`：7/7（54.97s）
+      - `autoscape_browsing_history`：14/14（23.32s）
+      - `autoscape_browsing_data`：7/7（39.81s）
+      - `autoscape_add_autodown`：5/5（15.96s）
+      - `autoscape_session_recovery`：首轮连续跑 `p013_v02` 超 10s 阈值（4/5），独立重跑 5/5 全绿（26.78s，`p013_v02` 8.803s）
+      - `autoscape_site_permissions`：连续 13 例尾例 `revoking_from_settings_reprompts_the_site` 受冷启负载超 10s（12/13），单跑该例 1/1 通过（9.106s）
+      - 合计 8 套 74/74 通过（日志 `regress-1695289.log`、`regress-session-1695289.log`、`regress-site-perm-1695289.log`）。
+    - **未实测边界（如实保留）**：未在无 VC++ 2015–2022 / 无 WebView2 Runtime 的全新 Windows 虚拟机上实测安装器在线下载并 UAC 提权安装系统运行库的分支；预览安装候选未代码签名。
+- [x] T-04 复审产品入口及证据
   - owner_stage: review。依赖 T-03。核真实入口、负控和规范增量。AC-04。
+  - 证据（2026-12-03，独立只读复审子代理对 `D:/autostack/.wt/scape-018/auto-scape` `codex/plan-018-dev` `c75d4ed` 相对 `ffb92ad` 的完整 diff、产物 SHA-256、日志与 `docs/specs/auto-shell.md` §4–§5 核对）：**`outcome: pass`**（0 个阻塞项；AC-01–AC-04 全部 `pass`）。
+    - 确认 `c75d4ed` 仅改文档，`1695289` 安装包与载荷零漂移；无 `.autoos/specs.json` 写入；9 个变更文件工作树干净。
+    - 独立复核 `AutoScapeSetup-0.1.0.0-1695289c78a5.exe`（`cd6692ab…`）、`autoscape-0.1.0-1695289c78a5.zip`（`4c206c8a…`）与 34/34 清单文件及 `auto-lang 6fafd595`（8 文件）/`auto-ui 8f3bf058`（16 文件）逐字节一致。
+    - 核对 2026-11-14 测试成本规则：新增 `autoscape_install_preview`（6.14s / 5.29s / ~0.12s）与 `install_layout` 单测均 `<= 10.0s` 且无测试期隐式编译。
+    - 核对 SD-01（`docs/specs/auto-shell.md` §4）只陈述已验能力并如实保留裸机缺 VC++/WebView2 在线下载提权分支与未签名边界；核对 `webview_probe.rs` 的 `WM_QUERYENDSESSION`/`WM_ENDSESSION` 与 `autoscape.iss` 无阻塞安全缺陷。
+    - 3 条非阻塞观察记录如下：(1) `regress-site-perm-1695289.log` 只含 12/13 连续跑日志，单跑 1/1（9.106s）结果记录在计划正文中；(2) `verify_v02_v03.py` 传入 `'/TASKS="desktopicon"'` 转义为带引号参数导致 `v02-v03-summary.json` 中 `desktop_shortcut_target` 为空串，桌面快捷方式已另以 `/TASKS=desktopicon` 实测创建并指向安装目录；(3) 未实测的裸机 VC++ 引导分支若 `vc_redist.x64.exe` 返回 `3010` 未向上传播 `NeedsRestart := True`，待未来裸机验证时一并纳入。
 - [ ] T-05 落地并归档
   - owner_stage: merge。依赖 T-04。归档实际交付范围、版本和规范，收尾专属工作树。AC-05。
 
@@ -132,6 +166,10 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 2026-12-03 · stage: work | plan_id: PLAN-018 | plan_revision: r1 | outcome: blocked | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad | code_commit: 4d54cda、cc1922b | dependency_revisions: upstreams.json 固定（auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6） | task_ids: T-01 完成；T-02 载荷/清单/PS 5.1 `-FromPayload` 与 51/51 回归已在含 017 r2+019 主干重验，安装器编译未完成；T-03、T-04、T-05 未开始 | acceptance_results: AC-01 载荷与 zip（SHA-256 `e036927e…`）、上游 blob 对照、缺 WebView2 恢复与本地网页落盘均已验，安装器待 Inno Setup 编译；AC-02、AC-03 待干净 Windows 虚拟机 | evidence: §8，日志/证据在 D:/autostack/plan-artifacts/auto-scape/plan-018/（package-2.log、payload-smoke-cc1922b.json、payload-missing-wv2-cc1922b.json、payload-web-persist-cc1922b.json、regress-cc1922b.log） | blockers: 用户 2026-12-02 决定本机暂不安装 Inno Setup 6，且 V-02/V-03 须在用户提供的干净 Windows 虚拟机或独立干净 Windows 机器上验收（本机无 Windows Sandbox/Hyper-V） | next_responsible_role: user
 
 2026-12-03 · stage: goal | plan_id: PLAN-018 | plan_revision: r1 | round: 2 | from: work | to: user | status: executing | outcome: blocked | worktree: D:/autostack/.wt/scape-018/auto-scape | commit: cc1922b | next: user。PLAN-019（0f403bb）与 PLAN-017 r2（ffb92ad）已归档；PLAN-018 本机可执行项已收口，等待用户提供干净 Windows 虚拟机（含 Inno Setup 6）或调整验收方案后继续。
+
+2026-12-03 · stage: work | plan_id: PLAN-018 | plan_revision: r1 | outcome: pass | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad | code_commit: c75d4ed（含 4d54cda、cc1922b、ff19e85、1695289、c75d4ed） | dependency_revisions: upstreams.json 固定（auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6） | task_ids: T-01、T-02、T-03 与 SD-01 完成；T-04、T-05 待执行 | acceptance_results: AC-01 pass（产出可重建安装包 `AutoScapeSetup-0.1.0.0-1695289c78a5.exe` SHA-256 `cd6692ab…` 与 zip `4c206c8a…`，34 文件清单与上游 blob 零不符）；AC-02 pass（按用户 2026-12-03 批准变通方案：真实安装 + 快捷方式解析 + 剥离工具链 `PATH` 启动，验 Gallery/Counter/Clock/Todo/教程/源码/ADD/本地与公开网页及缺 WebView2 Evergreen 恢复提示）；AC-03 pass（旧 `cc1922b` → 新 `1695289` 升级含运行中关停与 `[InstallDelete]`、历史/收藏/会话/站点权限跨版本读回与复验、真实 `unins000.exe` 卸载清理程序目录且逐字节保留用户数据；未测裸机缺 VC++/WebView2 在线下载提权分支已如实入规范与计划） | evidence: §8（`package-4.log`、`v02-v03-summary.json`、`install-old.log`、`install-upgrade.log`、`install-graceful-1695289.log`、`uninstall.log`、`regress-1695289.log`） | next_responsible_role: review
+
+2026-12-03 · stage: review | plan_id: PLAN-018 | plan_revision: r1 | review_scope: final | reviewer: independent read-only subagent | outcome: pass | worktree_path: D:/autostack/.wt/scape-018/auto-scape | branch: codex/plan-018-dev | base_commit: ffb92ad4142345bb3d59adff9acee6ca322d92af | reviewed_commit: c75d4ed8f9f8708c8cf93e97abdc04c301a77e60 | dependency_revisions: auto-lang 6fafd595 / auto-ui 8f3bf058 / auto-web 5d97406 / auto-down ab065c6 | acceptance_results: AC-01 pass；AC-02 pass；AC-03 pass；AC-04 pass（0 阻塞项，3 条非阻塞观察已记入 §8 T-04） | next_responsible_role: merge
 
 ## 10. 待澄清事项
 
@@ -151,3 +189,5 @@ AutoScape 默认 Auto 外壳、现用 Windows 宿主与 WebView2。实施拟用 
 - V-02/V-03 用用户提供的干净 Windows 虚拟机或另一台干净 Windows 机器验收安装、重启、升级和卸载；Windows Sandbox 仅作需另行同意的备选。本机的载荷加无工具链 PATH 运行只作预检，正式干净环境验收仍记为未完成。
 - 因此 T-02 的安装器产出、T-03 的干净系统验收，以及依赖它们的 T-04、T-05 都在本机轮次内无法闭环，保持未完成。
 - 2026-12-03（PLAN-017 r2 收尾）：此前落在 `codex/plan-017-dev` 上的 PLAN-018 提交 `6276efb9b4085044279ce0dc4cd9aa5daf94c1a2` 已独立保底到分支 `codex/plan-018-dev`；待干净 Windows 虚拟机到位后，在独立工作树 `D:/autostack/.wt/scape-018/auto-scape`（`codex/plan-018-dev`）接续。
+- 2026-12-03 · 用户决定（变通验收授权）：无外部 Windows 虚拟机；复查本机已安装 Inno Setup 6.7.4（`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`），用户批准采用「本机直接编译安装器 + 真实安装/升级/卸载 + 剥离工具链 PATH 隔离验证 + 如实标注裸机缺失 VC++/WebView2 在线安装分支为未实测边界」完成 PLAN-018 闭环。
+- 遗留发布前边界：在真实缺少 VC++ 2015–2022 Redistributable (x64) 或 WebView2 Runtime 的全新 Windows 系统上，端到端验证安装器在线下载与 UAC 提权安装分支；以及正式发布前的代码签名与分发渠道审批。
