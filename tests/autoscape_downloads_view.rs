@@ -1266,6 +1266,56 @@ fn p017_v06_service_gone_after_delivery_keeps_the_browser_download() {
     finish_case("p017_v06", test_started);
 }
 
+#[test]
+fn p017_v08_wrong_credential_is_refused_and_submits_no_task() {
+    let test_started = Instant::now();
+    let f = Fixture::new();
+    let (daemon, pid, _real_cred) = f.real();
+    let wrong_cred = "f".repeat(64);
+    let script = format!(
+        "1:open:{},2:wvwait:Download Page,{},4:dlwait:finished",
+        f.origin.url("/page"),
+        Fixture::click(false)
+    );
+    let run = f.run(&script, daemon, pid, &wrong_cred);
+    let run = run.settled("wrong credential");
+    assert_eq!(
+        run.steps(),
+        ["seen", "released", "finished"],
+        "wrong credential is refused, nothing is handed off, browser completes download"
+    );
+    let reason = run
+        .journal
+        .iter()
+        .find(|e| e["step"] == "released")
+        .unwrap()["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert_ne!(reason, "", "refusal must record a named reason");
+    let downloads = run.downloads();
+    assert!(
+        downloads["tasks"]
+            .as_array()
+            .is_none_or(|tasks| tasks.is_empty()),
+        "no task is submitted to the downloads service"
+    );
+    assert!(
+        downloads["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("permission_denied"),
+        "expected permission_denied error, got: {downloads}"
+    );
+    assert_eq!(
+        f.origin.requests_for("/file.bin").len(),
+        1,
+        "only the browser asked for the file"
+    );
+    let landed = f.wait_file("file.bin", TRICKLE_LEN);
+    assert_eq!(landed, body_bytes(TRICKLE_LEN));
+    finish_case("p017_v08", test_started);
+}
+
 fn service_answers(daemon: &str) -> bool {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(500))

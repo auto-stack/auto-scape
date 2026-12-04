@@ -39,6 +39,14 @@ $env:AUTO_UI_ASE_M0_E2E = '1'
 cargo test --locked --tests -- --test-threads=1
 ```
 
+### PLAN-064 / AC-A29 Acceptance
+
+Run the permanent acceptance harness twice consecutively (covers ACE crate wiring, real RQ desktop composition/close cleanup, native Gallery frames, and download handoff principal/credential enforcement):
+
+```powershell
+python tests/ace_acceptance.py -v
+```
+
 ## Design and plans
 
 Cross-repository links use the sibling checkout layout of the source build.
