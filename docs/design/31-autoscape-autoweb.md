@@ -1,5 +1,7 @@
 # 31 — AutoScape / AutoWeb：Auto 原生浏览器与统一应用寻址运行时
 
+> 2026-12-04 扩展与调试体系设计：浏览器工具插件（基于 APE 宿主、包/会话/视图三层解耦及同进程到独立进程分级隔离）与双内核 DevTools（ADP 协议 + WebView2 原生 DevTools 桥接）见 [扩展体系与 DevTools 设计](autoscape/extensions-and-devtools.md) 与 [ASE 实施路线 §4.7](strategy/ase-m0-delivery-roadmap.md#47-扩展体系ape-宿主与双内核-devtools-路线)；上游插件引擎见 [Design 70 · APE](../../../auto-lang/docs/design/70-auto-plugin-engine.md) 与 [APE 交付路线](../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md)。
+
 > 2026-11-26 网络访问设计更新。[AutoScape 浏览器外壳](autoscape/browser-shell.md)核对现有原生窗口并定义七个界面区域。[AutoWeb 服务与访问协议](autoscape/autoweb-service-protocol.md)定义 HTTPS 下的内容路由、远程应用接纳和服务绑定。`autoweb://` 是 PLAN-1119 的旧原型入口，网络访问的新设计见 §4.1、§9 和 [ASE 实施路线](strategy/ase-m0-delivery-roadmap.md#43-网络访问首批可行性验证)。
 
 > 2026-11-12 ASE 命名/首批规划：**Auto Scape Engine（ASE）** 为包括前后台技术的整体框架，AutoScape 保留为浏览器产品名；共享应用运行时归 ASE，AutoWeb 网络体系及 auto-web 服务仓职责保留。新增 [ASE M0 路线](strategy/ase-m0-delivery-roadmap.md)与 PLAN-1020–1023：基线→无窗口AV→文字嵌入→交互会话，按 ACE/AGE 最小正式接口进入，不等整个 M2，也不先实现完整旧引擎版。本轮仅规划，未施工。

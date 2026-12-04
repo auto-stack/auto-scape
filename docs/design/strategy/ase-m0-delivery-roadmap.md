@@ -1,7 +1,7 @@
 # ASE M0：AutoScape 最小原型实施路线
 
-> 2026-12-02 · r21 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.5。
-> 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
+> 2026-12-04 · r23 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖) 与 [扩展体系与双内核 DevTools](#47-扩展体系ape-宿主与双内核-devtools-路线)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.7。
+> 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)、[扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md)、[APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
 
@@ -149,6 +149,7 @@ flowchart TD
 | [017 · AutoGet 下载交接的界面与生产验收](../../plans/017-download-product-integration.md) | T-01/T-02 已交付原生提示、凭据只发担保进程与隔离验证；正式桌面联验等 AutoUI / AutoOS 的服务身份绑定。 |
 | [018 · Windows 可安装预览版](../../plans/018-windows-installable-preview.md) | 载荷可离开源码运行并已核对；安装器与干净 Windows 验收按用户决定待释放。 |
 | [019 · Windows 浏览数据与隐私管理](../../plans/archived/019-browsing-data-privacy.md) | 已归档。交付按站点清除 Cookies 与站点存储、按 profile 清除网页缓存的原生面板；Cookie 按主机、存储按来源（含端口）、缓存按 profile，各有实测边界。 |
+| [020 · Windows 内建代理与自动切换可行性](../../plans/020-browser-proxy-feasibility.md) | 草案。验证系统 WebView2 的直连、系统代理、命名 SOCKS5 / HTTP 代理和按域名自动切换，实测断线与同 profile 重建。可独立于 017–019、APE 和 AutoOS 同窗推进。可发布的接缝与失效语义明确后，再规划 Auto 原生代理工具栏与设置页。 |
 
 ### 4.6 现有设计的剩余范围
 
@@ -157,7 +158,18 @@ flowchart TD
 | AutoOS 虚拟桌面内的普通网页 | [005](../../plans/archived/005-autoos-webview-composition-feasibility.md) 已定位外部表面、裁剪、输入与收口接缝。AutoOS/AutoUI 可并行立接口任务，真实同窗等待可消费接口，随后复验遮挡、IME、焦点与关闭。 |
 | 远程 `app://` | [007](../../plans/archived/007-remote-app-package-feasibility.md) 已证实受信源码包路径。ACE 字节码真实会话、AGE 视图装载、发布者认证、网络执行隔离、缓存与更新、公网上线仍需各自交付。远程服务绑定及可写服务沿 [访问设计](../autoscape/autoweb-service-protocol.md) 增量推进。 |
 | 原生 Gallery 扩面 | 首批 Counter、Clock、Todo 已验。完整目录、混合样例的组合与输入证据、各 demo 教程/源码版本对应及旧默认入口切换按 [Gallery 设计](autoscape-native-gallery.md) 分批验收。 |
-| 更多浏览器用法与发行 | 多窗口与会话范围、站点数据管理、地址栏建议、DevTools、其他系统端的具体产品范围和优先级仍需后续确定。站点数据首批见 019。Windows 预览版先有 018 的独立安装合同。 |
+| 更多浏览器用法与发行 | 多窗口与会话范围、站点数据管理、地址栏建议、其他系统端的具体产品范围和优先级仍需后续确定。站点数据首批见 019；扩展体系（APE 宿主）与双内核 DevTools 架构及分期路线见 §4.7 与 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md)。Windows 预览版先有 018 的独立安装合同。 |
+
+### 4.7 扩展体系（APE 宿主）与双内核 DevTools 路线
+
+上游 [Design 70 · Auto Plugin Engine](../../../../auto-lang/docs/design/70-auto-plugin-engine.md) 与 [APE 交付路线图](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md)（Wave I–V 及 [PLAN-1227](../../../../auto-lang/docs/plans/archive/1227-ape-product-last-mile-e2e.md)）已交付多贡献包 `.apepkg`、按需激活、能力门控、常驻安全点热更、`ui.panel/v1`/`ui.status/v1`/`ui.settings/v1`、通用宿主 SDK 及 [APE 宿主规范](../../../../auto-lang/docs/specs/ace-migration/ape-host.md)。AutoScape 原生直跑 `ace-av-core` + `auto-ape`（开发 `.at`、发布签名 `.abc`，零 WASM 损耗），按 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md) 分四阶段推进，具体计划将在 `auto-scape` 仓按 `PLAN-021+` 独立编号立项：
+
+| 候选阶段 | 目标与范围 | 进入条件与并行关系 |
+|---|---|---|
+| **Phase 1 · APE 宿主接入与双页签切片** | `auto-scape` 接入 `auto-ape` 通用宿主 SDK，落实 `插件包 → 执行会话 → 视图实例` 三层解耦与异步消息边界，用同一插件打开两个原生工具页签验证独立视图态、共享设置、单页回收与超预算隔离。 | 上游 APE 底座已就绪；可与 017/018/020 并行，不阻塞或等待 020。 |
+| **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | 在 [020](../../plans/020-browser-proxy-feasibility.md) 实证 WebView2 代理接缝后沉淀 `browser.proxy` 宿主原语，内建基础代理同时支持 APE Proxy 插件接入规则订阅、自动分流与快切 UI。 | 依赖 020 接缝结论与 Phase 1 APE 宿主就绪。 |
+| **Phase 3 · ADP 协议与双内核 DevTools 插件** | 暴露受控 ADP（`VTree`、`Auto Console`、`AV State`、`Network & Services`、`AV & Frame Profiler`、`AppRealm/SQLite`），以官方 APE 插件交付 Auto 原生 DevTools，并为 `http(s)://` 页签桥接 WebView2 原生 Chromium DevTools。 | 依赖 Phase 1；消费既有 `auto-ui-runtime` 与 `ace` 观测底座。 |
+| **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | 按实际故障域需求演进 Tier 2 独立执行进程（共享 Extension Host / 单页 `app://` 独立进程），并补齐 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 挂载接缝。 | 按产品需求单独立项，不阻塞 Phase 1–3。 |
 
 ## 5. 接口准入与研究截止点
 
@@ -214,3 +226,7 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-12-01 r20 核对 014、015 与 GET-007 归档，登记 016–018 草案、AutoGet 生产验收依赖和剩余设计范围。
 
 2026-12-02 r21 核对 [019](../../plans/archived/019-browsing-data-privacy.md) 归档：浏览数据与隐私面板已交付并合入（`a883b69`）。017 的界面与身份客户端约束已交付，正式桌面联验按用户决定等 AutoUI / AutoOS；018 的载荷可离开源码运行，安装器与干净 Windows 验收按用户决定待释放。
+
+2026-12-02 r22 登记 020 内建代理可行性草案，明确独立窗验证范围与原生代理界面的进入条件。
+
+2026-12-04 r23 新增 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md) 与 §4.7 分期路线（含 [APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) 指针），明确包/会话/视图三层解耦、AV/ABC 同进程到独立进程分级演进、Proxy 分层及双内核 ADP DevTools 定位，供后续在 AutoScape 仓单独立项实施。
