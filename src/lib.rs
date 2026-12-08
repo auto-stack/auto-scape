@@ -2,6 +2,7 @@
 
 pub mod add_doc;
 pub mod adp;
+pub mod ape_ext_host;
 pub mod ape_host;
 pub mod auto_shell;
 pub mod browser_shell;

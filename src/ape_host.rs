@@ -18,7 +18,7 @@ use auto_ape::{
 };
 use auto_ui_runtime::ui::View;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
@@ -26,6 +26,12 @@ use std::time::Instant;
 
 pub const CAP_BROWSER_PROXY: &str = "browser.proxy";
 pub const CAP_BROWSER_DEVTOOLS: &str = "browser.devtools";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApeExecutionTier {
+    Tier1InProcess,
+    Tier2ExtensionHostProcess,
+}
 
 #[derive(Clone, Debug)]
 pub struct CommittedTabUpdate {
@@ -55,8 +61,9 @@ struct WorkerResult {
     outcome: Result<EditorTabReply, ApeError>,
 }
 
-/// AutoScape Tier-1 APE Host with background AV worker & 3-layer decoupling.
+/// AutoScape APE Host (Tier-1 background AV worker or Tier-2 out-of-process extension host).
 pub struct AutoscapeApeHost {
+    tier: ApeExecutionTier,
     sdk: ApeHostSdk,
     tabs: EditorTabManager,
     runners: HashMap<(String, String, u64), Arc<EditorTabCodeRunner>>,
@@ -66,6 +73,9 @@ pub struct AutoscapeApeHost {
     worker_rx: Mutex<mpsc::Receiver<WorkerResult>>,
     worker_thread_id: Option<ThreadId>,
     worker_handle: Option<JoinHandle<()>>,
+    ext_host: Option<crate::ape_ext_host::ExtensionHostProcess>,
+    ext_rx: Option<Mutex<mpsc::Receiver<crate::ape_ext_host::ExtHostAsyncCompletion>>>,
+    ext_faulted_epoch: Option<u64>,
 }
 
 impl AutoscapeApeHost {
@@ -110,6 +120,7 @@ impl AutoscapeApeHost {
         let worker_thread_id = tid_rx.recv().ok();
 
         Ok(Self {
+            tier: ApeExecutionTier::Tier1InProcess,
             sdk,
             tabs: EditorTabManager::new(),
             runners: HashMap::new(),
@@ -119,7 +130,86 @@ impl AutoscapeApeHost {
             worker_rx: Mutex::new(res_rx),
             worker_thread_id,
             worker_handle: Some(handle),
+            ext_host: None,
+            ext_rx: None,
+            ext_faulted_epoch: None,
         })
+    }
+
+    /// PLAN-024: Opens an APE host backed by a dedicated out-of-process Tier-2
+    /// extension host subprocess (`ext_host_exe --ape-ext-host`).
+    pub fn open_tier2(ape_root: impl AsRef<Path>, ext_host_exe: PathBuf) -> Result<Self, ApeError> {
+        let sdk = ApeHostSdk::open("autoscape", ape_root, ExtensionRegistry::autoscape_default())?;
+        let (_cmd_tx, _cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (_res_tx, res_rx) = mpsc::channel::<WorkerResult>();
+        let (ext_tx, ext_rx) = mpsc::channel::<crate::ape_ext_host::ExtHostAsyncCompletion>();
+        let ext_host = crate::ape_ext_host::ExtensionHostProcess::spawn(ext_host_exe, ext_tx)?;
+
+        Ok(Self {
+            tier: ApeExecutionTier::Tier2ExtensionHostProcess,
+            sdk,
+            tabs: EditorTabManager::new(),
+            runners: HashMap::new(),
+            exec_config: EditorTabExecConfig::default(),
+            host_context: serde_json::Map::new(),
+            worker_tx: Mutex::new(None),
+            worker_rx: Mutex::new(res_rx),
+            worker_thread_id: None,
+            worker_handle: None,
+            ext_host: Some(ext_host),
+            ext_rx: Some(Mutex::new(ext_rx)),
+            ext_faulted_epoch: None,
+        })
+    }
+
+    pub fn execution_tier(&self) -> ApeExecutionTier {
+        self.tier
+    }
+
+    pub fn ext_host_epoch(&self) -> Option<u64> {
+        self.ext_host.as_ref().map(|h| h.epoch())
+    }
+
+    pub fn ext_host_pid(&self) -> Option<u32> {
+        self.ext_host.as_ref().and_then(|h| h.pid())
+    }
+
+    pub fn ext_host_alive(&self) -> bool {
+        self.ext_host.as_ref().is_some_and(|h| h.is_alive())
+    }
+
+    /// Test/fault-injection helper to terminate the child extension host OS process.
+    pub fn force_kill_extension_host_for_test(&mut self) -> Result<u32, ApeError> {
+        let Some(ext) = self.ext_host.as_mut() else {
+            return Err(ApeError::Resource("not running in Tier-2 extension host mode".into()));
+        };
+        ext.force_kill_child()
+    }
+
+    /// Restarts the Tier-2 extension host subprocess under an incremented epoch.
+    pub fn restart_extension_host(&mut self) -> Result<(u64, u32), ApeError> {
+        let Some(ext) = self.ext_host.as_mut() else {
+            return Err(ApeError::Resource("not running in Tier-2 extension host mode".into()));
+        };
+        let res = ext.restart()?;
+        self.ext_faulted_epoch = None;
+        Ok(res)
+    }
+
+    fn fault_tabs_if_ext_host_dead(&mut self) -> Option<String> {
+        let (dead, epoch) = match self.ext_host.as_ref() {
+            Some(ext) if !ext.is_alive() => (true, ext.epoch()),
+            _ => (false, 0),
+        };
+        if !dead {
+            return None;
+        }
+        let reason = format!("extension host process crashed (epoch {epoch})");
+        if self.ext_faulted_epoch != Some(epoch) {
+            self.ext_faulted_epoch = Some(epoch);
+            self.tabs.fault_active_tabs(&reason);
+        }
+        Some(reason)
     }
 
     pub fn sdk(&self) -> &ApeHostSdk {
@@ -238,6 +328,9 @@ impl AutoscapeApeHost {
         let cat = self.sdk.uninstall(plugin_id)?;
         self.reconcile_catalog(&cat);
         self.runners.retain(|(pid, _, _), _| pid != plugin_id);
+        if let Some(ext) = self.ext_host.as_mut() {
+            ext.evict_plugin(plugin_id);
+        }
         Ok(cat)
     }
 
@@ -333,6 +426,33 @@ impl AutoscapeApeHost {
         Ok(runner)
     }
 
+    fn tier2_runner_key(pkg: &Package, contrib: &Contribution, gen_num: u64) -> String {
+        format!("{}::{}::{}", pkg.id(), contrib.id, gen_num)
+    }
+
+    fn ensure_tier2_prepared(
+        &mut self,
+        pkg: &Package,
+        contrib: &Contribution,
+        gen_num: u64,
+    ) -> Result<String, ApeError> {
+        if let Some(reason) = self.fault_tabs_if_ext_host_dead() {
+            return Err(ApeError::Resource(reason));
+        }
+        let key = Self::tier2_runner_key(pkg, contrib, gen_num);
+        let bytes = self.sdk.store().read_contribution_payload(pkg, contrib)?;
+        let res = self
+            .ext_host
+            .as_mut()
+            .expect("tier2 ext host")
+            .ensure_prepared(&key, contrib.payload, &bytes);
+        if res.is_err() {
+            let _ = self.fault_tabs_if_ext_host_dead();
+        }
+        res?;
+        Ok(key)
+    }
+
     /// Opens a native APE tool tab instance. Multiple instances of the same plugin
     /// share package-level settings while maintaining independent per-tab state.
     pub fn open_tool_tab(
@@ -367,7 +487,6 @@ impl AutoscapeApeHost {
                 )
             }
             Payload::Source | Payload::Abc => {
-                let runner = self.ensure_runner(&pkg, &contrib, gen_num)?;
                 let desc = TabDescriptor {
                     tab_type: tab_type.to_string(),
                     title: format!("{} ({})", pkg.id(), tab_type),
@@ -393,14 +512,32 @@ impl AutoscapeApeHost {
                     payload: None,
                     settings,
                 };
-                let cfg = self.exec_config.clone();
-                let cancel = Arc::new(AtomicBool::new(false));
-                // Execute initial `open` on the worker thread so AV never runs on the UI thread.
-                let runner_c = Arc::clone(&runner);
-                let cancel_c = Arc::clone(&cancel);
-                let initial_reply = thread::spawn(move || runner_c.run_with_cancel(&req, &cfg, &cancel_c))
-                    .join()
-                    .unwrap_or_else(|_| Err(ApeError::Result));
+                let cfg = self.exec_config;
+
+                let initial_reply = match self.tier {
+                    ApeExecutionTier::Tier1InProcess => {
+                        let runner = self.ensure_runner(&pkg, &contrib, gen_num)?;
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        // Execute initial `open` on a worker thread so AV never runs on the UI thread.
+                        let runner_c = Arc::clone(&runner);
+                        let cancel_c = Arc::clone(&cancel);
+                        thread::spawn(move || runner_c.run_with_cancel(&req, &cfg, &cancel_c))
+                            .join()
+                            .unwrap_or_else(|_| Err(ApeError::Result))
+                    }
+                    ApeExecutionTier::Tier2ExtensionHostProcess => {
+                        let key = self.ensure_tier2_prepared(&pkg, &contrib, gen_num)?;
+                        let res = self
+                            .ext_host
+                            .as_ref()
+                            .expect("tier2 ext host")
+                            .run_sync(&key, &req, &cfg);
+                        if res.is_err() {
+                            let _ = self.fault_tabs_if_ext_host_dead();
+                        }
+                        res
+                    }
+                };
 
                 self.sdk.record_invocation(
                     plugin_id,
@@ -425,14 +562,19 @@ impl AutoscapeApeHost {
         }
     }
 
-    /// Dispatches an async UI action for `tab_id` to the background AV worker.
-    /// Returns the assigned monotonic `request_gen`.
+    /// Dispatches an async UI action for `tab_id` to the background AV worker
+    /// (or Tier-2 extension host subprocess). Returns the assigned monotonic `request_gen`.
     pub fn dispatch_tab_event(
         &mut self,
         tab_id: &str,
         action: &str,
         payload: serde_json::Value,
     ) -> Result<u64, ApeError> {
+        if self.tier == ApeExecutionTier::Tier2ExtensionHostProcess {
+            if let Some(reason) = self.fault_tabs_if_ext_host_dead() {
+                return Err(ApeError::Resource(reason));
+            }
+        }
         let plugin_id = self
             .tabs
             .get_view(tab_id)
@@ -442,32 +584,61 @@ impl AutoscapeApeHost {
         let (req_gen, cancel, req, pid, cid, pkg_gen) =
             self.tabs.begin_event(tab_id, action, &payload, settings)?;
 
-        let runner = if let Some(r) = self.runners.get(&(pid.clone(), cid.clone(), pkg_gen)) {
-            Arc::clone(r)
-        } else {
-            let cat = self.sdk.catalog()?;
-            let (pkg, contrib, active_gen, _) = self.find_tab_contribution(&cat, &pid)?;
-            if active_gen != pkg_gen {
-                return Err(ApeError::Conflict("plugin generation retired".into()));
-            }
-            self.ensure_runner(&pkg, &contrib, pkg_gen)?
-        };
+        match self.tier {
+            ApeExecutionTier::Tier1InProcess => {
+                let runner = if let Some(r) = self.runners.get(&(pid.clone(), cid.clone(), pkg_gen)) {
+                    Arc::clone(r)
+                } else {
+                    let cat = self.sdk.catalog()?;
+                    let (pkg, contrib, active_gen, _) = self.find_tab_contribution(&cat, &pid)?;
+                    if active_gen != pkg_gen {
+                        return Err(ApeError::Conflict("plugin generation retired".into()));
+                    }
+                    self.ensure_runner(&pkg, &contrib, pkg_gen)?
+                };
 
-        let tx_guard = self.worker_tx.lock().unwrap();
-        let tx = tx_guard
-            .as_ref()
-            .ok_or_else(|| ApeError::Resource("APE worker stopped".into()))?;
-        tx.send(WorkerCmd::Run {
-            tab_id: tab_id.to_string(),
-            req_gen,
-            plugin_id: pid,
-            runner,
-            req,
-            cfg: self.exec_config.clone(),
-            cancel,
-        })
-        .map_err(|_| ApeError::Resource("APE worker channel closed".into()))?;
-        Ok(req_gen)
+                let tx_guard = self.worker_tx.lock().unwrap();
+                let tx = tx_guard
+                    .as_ref()
+                    .ok_or_else(|| ApeError::Resource("APE worker stopped".into()))?;
+                tx.send(WorkerCmd::Run {
+                    tab_id: tab_id.to_string(),
+                    req_gen,
+                    plugin_id: pid,
+                    runner,
+                    req,
+                    cfg: self.exec_config,
+                    cancel,
+                })
+                .map_err(|_| ApeError::Resource("APE worker channel closed".into()))?;
+                Ok(req_gen)
+            }
+            ApeExecutionTier::Tier2ExtensionHostProcess => {
+                let cat = self.sdk.catalog()?;
+                let (pkg, contrib, active_gen, _) = self.find_tab_contribution(&cat, &pid)?;
+                if active_gen != pkg_gen {
+                    return Err(ApeError::Conflict("plugin generation retired".into()));
+                }
+                let key = self.ensure_tier2_prepared(&pkg, &contrib, pkg_gen)?;
+                let send_res = self
+                    .ext_host
+                    .as_ref()
+                    .expect("tier2 ext host")
+                    .submit_async(
+                        tab_id.to_string(),
+                        req_gen,
+                        pid,
+                        &key,
+                        &req,
+                        &self.exec_config,
+                    );
+                if let Err(err) = send_res {
+                    let _ = self.fault_tabs_if_ext_host_dead();
+                    return Err(err);
+                }
+                Ok(req_gen)
+            }
+        }
     }
 
     /// Non-blocking drain of completed worker results into `EditorTabManager`,
@@ -475,7 +646,7 @@ impl AutoscapeApeHost {
     /// Stale or closed-tab replies are automatically discarded.
     pub fn poll_completed_updates(&mut self) -> Vec<CommittedTabUpdate> {
         let mut committed = Vec::new();
-        let drained: Vec<WorkerResult> = {
+        let mut drained: Vec<WorkerResult> = {
             let rx = self.worker_rx.lock().unwrap();
             let mut items = Vec::new();
             while let Ok(res) = rx.try_recv() {
@@ -483,6 +654,18 @@ impl AutoscapeApeHost {
             }
             items
         };
+        if let Some(ext_rx) = &self.ext_rx {
+            let rx = ext_rx.lock().unwrap();
+            while let Ok(res) = rx.try_recv() {
+                drained.push(WorkerResult {
+                    tab_id: res.tab_id,
+                    req_gen: res.req_gen,
+                    plugin_id: res.plugin_id,
+                    elapsed_ms: res.elapsed_ms,
+                    outcome: res.outcome,
+                });
+            }
+        }
         for res in drained {
             let err_str = res.outcome.as_ref().err().map(|e| e.to_string());
             self.sdk.record_invocation(&res.plugin_id, res.elapsed_ms, err_str);
@@ -500,6 +683,9 @@ impl AutoscapeApeHost {
                     host_action,
                 });
             }
+        }
+        if self.tier == ApeExecutionTier::Tier2ExtensionHostProcess {
+            let _ = self.fault_tabs_if_ext_host_dead();
         }
         committed
     }

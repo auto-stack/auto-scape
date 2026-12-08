@@ -1549,6 +1549,42 @@ impl AutoscapeHost {
         &mut self.ape_host
     }
 
+    /// PLAN-024：将 APE 宿主切换到独立 OS 扩展进程模式（Tier 2）。
+    pub fn enable_tier2_extension_host(
+        &mut self,
+        ext_host_exe: PathBuf,
+    ) -> Result<(u64, u32), String> {
+        let mut next =
+            crate::ape_host::AutoscapeApeHost::open_tier2(self.store.root().join("ape"), ext_host_exe)
+                .map_err(|e| e.to_string())?;
+        next.set_host_context("__browser_proxy", self.proxy_manager.status_json());
+        self.ape_host = next;
+        let epoch = self.ape_host.ext_host_epoch().unwrap_or(1);
+        let pid = self
+            .ape_host
+            .ext_host_pid()
+            .ok_or_else(|| "tier-2 extension host missing pid".to_string())?;
+        Ok((epoch, pid))
+    }
+
+    pub fn ape_ext_host_pid(&self) -> Option<u32> {
+        self.ape_host.ext_host_pid()
+    }
+
+    pub fn ape_ext_host_epoch(&self) -> Option<u64> {
+        self.ape_host.ext_host_epoch()
+    }
+
+    pub fn ape_ext_host_alive(&self) -> bool {
+        self.ape_host.ext_host_alive()
+    }
+
+    pub fn restart_ape_extension_host(&mut self) -> Result<(u64, u32), String> {
+        self.ape_host
+            .restart_extension_host()
+            .map_err(|e| e.to_string())
+    }
+
     /// PLAN-022：只读访问受控代理策略管理器。
     pub fn proxy_manager(&self) -> &crate::proxy_manager::ProxyManager {
         &self.proxy_manager

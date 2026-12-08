@@ -42,6 +42,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn main() {
+    if std::env::args().skip(1).any(|arg| arg == "--ape-ext-host") {
+        if let Err(err) = auto_scape::ape_ext_host::run_ape_ext_host_stdio() {
+            eprintln!("auto-scape --ape-ext-host: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     auto_lang_core::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
     auto_ui_runtime::install_ui_host_capabilities();
     // A packaged build carries its resources beside the executable.
