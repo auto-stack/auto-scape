@@ -166,8 +166,8 @@ flowchart TD
 
 | 候选阶段 | 目标与范围 | 进入条件与并行关系 |
 |---|---|---|
-| **Phase 1 · APE 宿主接入与双页签切片** | `auto-scape` 接入 `auto-ape` 通用宿主 SDK，落实 `插件包 → 执行会话 → 视图实例` 三层解耦与异步消息边界，用同一插件打开两个原生工具页签验证独立视图态、共享设置、单页回收与超预算隔离。 | 上游 APE 底座已就绪；可与 017/018/020 并行，不阻塞或等待 020。 |
-| **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | 在 [020](../../plans/archived/020-browser-proxy-feasibility.md) 实证 WebView2 代理接缝后沉淀 `browser.proxy` 宿主原语，内建基础代理同时支持 APE Proxy 插件接入规则订阅、自动分流与快切 UI。 | 020 接缝结论已归档，依赖 Phase 1 APE 宿主就绪。 |
+| **Phase 1 · APE 宿主接入与双页签切片** | [021](../../plans/archived/021-autoscape-ape-host-phase1.md) 已归档（2026-12-08）。`auto-scape` 接入 `auto-ape`（`av`）与 `AutoscapeApeHost`，落实三层解耦、后台 AV 工作线程与 `ShellAppKind::ApeToolTab` 双原生工具页签（独立状态、共享设置、单页回收、超预算保留上一正常帧）。 | 已归档（[021](../../plans/archived/021-autoscape-ape-host-phase1.md)）。 |
+| **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | 在 [020](../../plans/archived/020-browser-proxy-feasibility.md) 实证 WebView2 代理接缝后沉淀 `browser.proxy` 宿主原语，内建基础代理同时支持 APE Proxy 插件接入规则订阅、自动分流与快切 UI。 | 020 与 Phase 1（[021](../../plans/archived/021-autoscape-ape-host-phase1.md)）均已归档，可立即立项（PLAN-022）。 |
 | **Phase 3 · ADP 协议与双内核 DevTools 插件** | 暴露受控 ADP（`VTree`、`Auto Console`、`AV State`、`Network & Services`、`AV & Frame Profiler`、`AppRealm/SQLite`），以官方 APE 插件交付 Auto 原生 DevTools，并为 `http(s)://` 页签桥接 WebView2 原生 Chromium DevTools。 | 依赖 Phase 1；消费既有 `auto-ui-runtime` 与 `ace` 观测底座。 |
 | **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | 按实际故障域需求演进 Tier 2 独立执行进程（共享 Extension Host / 单页 `app://` 独立进程），并补齐 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 挂载接缝。 | 按产品需求单独立项，不阻塞 Phase 1–3。 |
 
