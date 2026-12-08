@@ -25,6 +25,7 @@ use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
 
 pub const CAP_BROWSER_PROXY: &str = "browser.proxy";
+pub const CAP_BROWSER_DEVTOOLS: &str = "browser.devtools";
 
 #[derive(Clone, Debug)]
 pub struct CommittedTabUpdate {
