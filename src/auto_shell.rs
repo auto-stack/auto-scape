@@ -408,7 +408,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             }
         }
         Some(ShellAppKind::WebDoc) => "add",
-        Some(ShellAppKind::Gallery | ShellAppKind::Node { .. } | ShellAppKind::History) => "app",
+        Some(
+            ShellAppKind::Gallery
+            | ShellAppKind::Node { .. }
+            | ShellAppKind::History
+            | ShellAppKind::ApeToolTab { .. },
+        ) => "app",
         Some(ShellAppKind::Blank) | None => "blank",
     }
     .to_string();
