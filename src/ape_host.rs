@@ -24,6 +24,15 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Instant;
 
+pub const CAP_BROWSER_PROXY: &str = "browser.proxy";
+
+#[derive(Clone, Debug)]
+pub struct CommittedTabUpdate {
+    pub tab_id: String,
+    pub plugin_id: String,
+    pub host_action: Option<serde_json::Value>,
+}
+
 enum WorkerCmd {
     Run {
         tab_id: String,
@@ -51,6 +60,7 @@ pub struct AutoscapeApeHost {
     tabs: EditorTabManager,
     runners: HashMap<(String, String, u64), Arc<EditorTabCodeRunner>>,
     exec_config: EditorTabExecConfig,
+    host_context: serde_json::Map<String, serde_json::Value>,
     worker_tx: Mutex<Option<mpsc::Sender<WorkerCmd>>>,
     worker_rx: Mutex<mpsc::Receiver<WorkerResult>>,
     worker_thread_id: Option<ThreadId>,
@@ -103,6 +113,7 @@ impl AutoscapeApeHost {
             tabs: EditorTabManager::new(),
             runners: HashMap::new(),
             exec_config: EditorTabExecConfig::default(),
+            host_context: serde_json::Map::new(),
             worker_tx: Mutex::new(Some(cmd_tx)),
             worker_rx: Mutex::new(res_rx),
             worker_thread_id,
@@ -124,6 +135,20 @@ impl AutoscapeApeHost {
 
     pub fn set_exec_config(&mut self, cfg: EditorTabExecConfig) {
         self.exec_config = cfg;
+    }
+
+    pub fn set_host_context(&mut self, key: &str, value: serde_json::Value) {
+        self.host_context.insert(key.to_string(), value);
+    }
+
+    pub fn has_capability(&self, plugin_id: &str, cap: &str) -> bool {
+        let Ok(cat) = self.sdk.catalog() else {
+            return false;
+        };
+        let Some(granted) = cat.granted_permissions(plugin_id) else {
+            return false;
+        };
+        auto_ape::abi::require_capability(granted, cap).is_ok()
     }
 
     pub fn open_tab_count(&self) -> usize {
@@ -232,6 +257,9 @@ impl AutoscapeApeHost {
         let mut map = serde_json::Map::new();
         for f in fields {
             map.insert(f.key, f.value);
+        }
+        for (k, v) in &self.host_context {
+            map.insert(k.clone(), v.clone());
         }
         Ok(serde_json::Value::Object(map))
     }
@@ -441,10 +469,11 @@ impl AutoscapeApeHost {
         Ok(req_gen)
     }
 
-    /// Non-blocking drain of completed worker results into `EditorTabManager`.
+    /// Non-blocking drain of completed worker results into `EditorTabManager`,
+    /// returning each newly committed update (with any one-shot `host_action`).
     /// Stale or closed-tab replies are automatically discarded.
-    pub fn poll_completed(&mut self) -> usize {
-        let mut committed = 0usize;
+    pub fn poll_completed_updates(&mut self) -> Vec<CommittedTabUpdate> {
+        let mut committed = Vec::new();
         let drained: Vec<WorkerResult> = {
             let rx = self.worker_rx.lock().unwrap();
             let mut items = Vec::new();
@@ -460,10 +489,22 @@ impl AutoscapeApeHost {
                 .tabs
                 .commit_async_result(&res.tab_id, res.req_gen, res.outcome)
             {
-                committed += 1;
+                let host_action = self
+                    .tabs
+                    .get_view(&res.tab_id)
+                    .and_then(|s| s.host_action);
+                committed.push(CommittedTabUpdate {
+                    tab_id: res.tab_id,
+                    plugin_id: res.plugin_id,
+                    host_action,
+                });
             }
         }
         committed
+    }
+
+    pub fn poll_completed(&mut self) -> usize {
+        self.poll_completed_updates().len()
     }
 
     pub fn close_tool_tab(&mut self, tab_id: &str) -> bool {

@@ -830,6 +830,8 @@ pub struct AutoscapeHost {
     history_clear_confirm: bool,
     /// PLAN-021：AutoScape APE 宿主（Tier-1 三层解耦 + 后台 AV 工作线程）。
     ape_host: crate::ape_host::AutoscapeApeHost,
+    /// PLAN-022：受控 `browser.proxy` 宿主原语与本地 PAC 服务。
+    proxy_manager: crate::proxy_manager::ProxyManager,
 }
 
 impl AutoscapeHost {
@@ -864,7 +866,11 @@ impl AutoscapeHost {
             }
         }
         let store = BookmarkStore::new(config_root.clone());
-        let ape_host = match crate::ape_host::AutoscapeApeHost::open(config_root.join("ape")) {
+        let mut proxy_manager = crate::proxy_manager::ProxyManager::open(config_root.clone());
+        if let Some(err) = proxy_manager.load_error.take() {
+            errors.push(format!("proxy_manager: {err}"));
+        }
+        let mut ape_host = match crate::ape_host::AutoscapeApeHost::open(config_root.join("ape")) {
             Ok(host) => host,
             Err(err) => {
                 errors.push(format!("ape host init: {err}"));
@@ -876,6 +882,7 @@ impl AutoscapeHost {
                     .expect("fallback APE host dir must open")
             }
         };
+        ape_host.set_host_context("__browser_proxy", proxy_manager.status_json());
         let bookmarks = match store.load() {
             BookmarkLoad::Loaded(list) | BookmarkLoad::Missing(list) => list,
             BookmarkLoad::Corrupt { message, fallback } => {
@@ -1049,6 +1056,7 @@ impl AutoscapeHost {
             history_view_has_more: false,
             history_clear_confirm: false,
             ape_host,
+            proxy_manager,
         };
         shell.new_gallery_tab();
         shell
@@ -1518,6 +1526,89 @@ impl AutoscapeHost {
         &mut self.ape_host
     }
 
+    /// PLAN-022：只读访问受控代理策略管理器。
+    pub fn proxy_manager(&self) -> &crate::proxy_manager::ProxyManager {
+        &self.proxy_manager
+    }
+
+    fn sync_proxy_to_host_and_webview(&mut self) {
+        self.ape_host
+            .set_host_context("__browser_proxy", self.proxy_manager.status_json());
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::ApplyProxyArgs {
+                    proxy_args: self.proxy_manager.webview2_proxy_args(),
+                });
+        }
+    }
+
+    /// PLAN-022：应用内建代理策略（Direct / System / Fixed / AutoSwitch）。
+    pub fn set_builtin_proxy(
+        &mut self,
+        config: crate::proxy_manager::ProxyConfig,
+    ) -> Result<u64, String> {
+        let rev = self.proxy_manager.apply_builtin(config)?;
+        self.sync_proxy_to_host_and_webview();
+        Ok(rev)
+    }
+
+    /// PLAN-022：撤权 APE 插件，若当前代理策略由其持有则自动回退内建策略。
+    pub fn revoke_ape_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.ape_host
+            .revoke(plugin_id)
+            .map_err(|e| e.to_string())?;
+        if self.proxy_manager.revert_if_owned_by(plugin_id) {
+            self.sync_proxy_to_host_and_webview();
+        }
+        Ok(())
+    }
+
+    /// PLAN-022：卸载 APE 插件，若当前代理策略由其持有则自动回退内建策略。
+    pub fn uninstall_ape_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.ape_host
+            .uninstall(plugin_id)
+            .map_err(|e| e.to_string())?;
+        if self.proxy_manager.revert_if_owned_by(plugin_id) {
+            self.sync_proxy_to_host_and_webview();
+        }
+        Ok(())
+    }
+
+    fn process_ape_host_action(&mut self, plugin_id: &str, host_action: &serde_json::Value) {
+        let Some(kind) = host_action.get("type").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if kind == "browser.proxy.apply" {
+            if !self
+                .ape_host
+                .has_capability(plugin_id, crate::ape_host::CAP_BROWSER_PROXY)
+            {
+                self.proxy_manager
+                    .record_refusal(plugin_id, "missing capability browser.proxy");
+                return;
+            }
+            let Some(cfg_val) = host_action.get("config") else {
+                self.proxy_manager
+                    .record_refusal(plugin_id, "missing config in browser.proxy.apply");
+                return;
+            };
+            match serde_json::from_value::<crate::proxy_manager::ProxyConfig>(cfg_val.clone()) {
+                Ok(cfg) => {
+                    if self.proxy_manager.apply_from_plugin(plugin_id, cfg).is_ok() {
+                        self.sync_proxy_to_host_and_webview();
+                    }
+                }
+                Err(err) => {
+                    self.proxy_manager.record_refusal(
+                        plugin_id,
+                        format!("invalid ProxyConfig payload: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
     /// PLAN-021：打开一个原生 APE 工具页签（同一插件可多次打开，彼此视图与状态独立）。
     pub fn open_ape_tool_tab(
         &mut self,
@@ -1529,6 +1620,9 @@ impl AutoscapeHost {
             .ape_host
             .open_tool_tab(plugin_id, tab_type, initial_state)
             .map_err(|e| e.to_string())?;
+        if let Some(action) = snap.host_action.as_ref() {
+            self.process_ape_host_action(plugin_id, action);
+        }
         let ape_tab_id = snap.tab_id.clone();
         let canonical = format!("ape://{plugin_id}/{tab_type}#{ape_tab_id}");
         let mut tab = ShellTab::new_gallery(self.next_tab_id);
@@ -1573,17 +1667,21 @@ impl AutoscapeHost {
             .map_err(|e| e.to_string())
     }
 
-    /// PLAN-021：排空后台 APE 工作线程完成的更新并同步页签标题。
+    /// PLAN-021 / PLAN-022：排空后台 APE 工作线程完成的更新、处理受控 `host_action` 并同步页签标题。
     pub fn poll_ape_updates(&mut self) -> usize {
-        let count = self.ape_host.poll_completed();
-        if count > 0 {
+        let updates = self.ape_host.poll_completed_updates();
+        let count = updates.len();
+        for upd in updates {
+            if let Some(action) = upd.host_action.as_ref() {
+                self.process_ape_host_action(&upd.plugin_id, action);
+            }
             for tab in &mut self.tabs {
-                let ape_id = match tab.committed.as_ref().map(|p| &p.target.kind) {
-                    Some(ShellAppKind::ApeToolTab { ape_tab_id, .. }) => Some(ape_tab_id.clone()),
-                    _ => None,
-                };
-                if let Some(id) = ape_id {
-                    if let Some(snap) = self.ape_host.tab_snapshot(&id) {
+                let matches = matches!(
+                    tab.committed.as_ref().map(|p| &p.target.kind),
+                    Some(ShellAppKind::ApeToolTab { ape_tab_id, .. }) if ape_tab_id == &upd.tab_id
+                );
+                if matches {
+                    if let Some(snap) = self.ape_host.tab_snapshot(&upd.tab_id) {
                         if let Some(page) = tab.committed.as_mut() {
                             page.target.display = snap.title.clone();
                         }

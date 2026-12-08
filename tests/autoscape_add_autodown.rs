@@ -655,6 +655,7 @@ fn p006_v03a_legacy_autoweb_and_bookmarks_roundtrip() {
             profile_dir: config_dir.join("wv-profile"),
             runtime_dir: None,
             spki_pin: None,
+            ..Default::default()
         });
 
     assert_eq!(host.bookmarks().len(), 2);

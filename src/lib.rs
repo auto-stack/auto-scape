@@ -9,6 +9,7 @@ pub mod app_link;
 pub mod downloads;
 pub mod history_store;
 pub mod install_layout;
+pub mod proxy_manager;
 pub mod remote_app;
 pub mod session_store;
 mod site_permissions;

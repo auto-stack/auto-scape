@@ -202,6 +202,7 @@ fn main() {
     #[cfg(windows)]
     if !desktop || webview_probe {
         let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
+        let proxy_args = host.proxy_manager().webview2_proxy_args();
         host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
             enabled: true,
             desktop_mode: desktop,
@@ -209,6 +210,7 @@ fn main() {
             profile_dir,
             runtime_dir: webview_runtime_dir,
             spki_pin: if webview_probe { webview_spki_pin } else { None },
+            proxy_args,
         });
     }
     let todo_project = todo_project.unwrap_or_else(|| {

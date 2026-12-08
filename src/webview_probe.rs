@@ -86,6 +86,7 @@ pub struct WebViewProbeOptions {
     pub profile_dir: PathBuf,
     pub runtime_dir: Option<PathBuf>,
     pub spki_pin: Option<String>,
+    pub proxy_args: Vec<String>,
 }
 
 impl Default for WebViewProbeOptions {
@@ -97,6 +98,7 @@ impl Default for WebViewProbeOptions {
             profile_dir: PathBuf::new(),
             runtime_dir: None,
             spki_pin: None,
+            proxy_args: Vec::new(),
         }
     }
 }
@@ -157,6 +159,10 @@ pub enum WebViewCommand {
     /// 仅探针：终止 GPU 进程，验证非内容进程故障不隔离页签。
     CrashGpu,
     CrashBrowser,
+    /// PLAN-022：应用新的代理启动参数并在需要时受控重建共享环境。
+    ApplyProxyArgs {
+        proxy_args: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -956,6 +962,12 @@ fn maybe_start_environment() {
                 browser_args.push_str(" --ignore-certificate-errors-spki-list=");
                 browser_args.push_str(pin);
             }
+        }
+    }
+    for arg in &options.proxy_args {
+        if !arg.is_empty() {
+            browser_args.push(' ');
+            browser_args.push_str(arg);
         }
     }
     unsafe {
@@ -3238,6 +3250,17 @@ pub fn sync_on_ui_thread(
                 WebViewCommand::CrashBrowser => {
                     if state.options.probe_mode {
                         actions.push(DeferredComAction::CrashBrowser(state.env.clone()));
+                    }
+                }
+                WebViewCommand::ApplyProxyArgs { proxy_args } => {
+                    state.options.proxy_args = proxy_args;
+                    if state.env.is_some() {
+                        let coms = std::mem::take(&mut state.com_tabs);
+                        for (_, com) in coms {
+                            let _ = unsafe { com.controller.Close() };
+                        }
+                        state.env = None;
+                        state.env_creating = false;
                     }
                 }
             }
