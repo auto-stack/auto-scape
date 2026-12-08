@@ -103,6 +103,12 @@ pub enum ShellAppKind {
     /// PLAN-014：浏览历史页（`app://auto.history/`，Auto 原生内部视图，
     /// 零 guest / 零 WebView2；不生成访问记录）。
     History,
+    /// PLAN-021：APE 原生工具页签（`ape://<plugin_id>/<tab_type>#<ape_tab_id>`）。
+    ApeToolTab {
+        plugin_id: String,
+        tab_type: String,
+        ape_tab_id: String,
+    },
 }
 
 impl ShellApp {
@@ -822,6 +828,8 @@ pub struct AutoscapeHost {
     history_view_records: Vec<crate::history_store::HistoryRecord>,
     history_view_has_more: bool,
     history_clear_confirm: bool,
+    /// PLAN-021：AutoScape APE 宿主（Tier-1 三层解耦 + 后台 AV 工作线程）。
+    ape_host: crate::ape_host::AutoscapeApeHost,
 }
 
 impl AutoscapeHost {
@@ -839,7 +847,8 @@ impl AutoscapeHost {
                 | ShellAppKind::WebDoc
                 | ShellAppKind::WebView
                 | ShellAppKind::History
-                | ShellAppKind::Blank => None,
+                | ShellAppKind::Blank
+                | ShellAppKind::ApeToolTab { .. } => None,
             })
             .collect();
         let mut errors = Vec::new();
@@ -855,6 +864,18 @@ impl AutoscapeHost {
             }
         }
         let store = BookmarkStore::new(config_root.clone());
+        let ape_host = match crate::ape_host::AutoscapeApeHost::open(config_root.join("ape")) {
+            Ok(host) => host,
+            Err(err) => {
+                errors.push(format!("ape host init: {err}"));
+                let fallback = std::env::temp_dir().join(format!(
+                    "autoscape-ape-fallback-{}",
+                    std::process::id()
+                ));
+                crate::ape_host::AutoscapeApeHost::open(fallback)
+                    .expect("fallback APE host dir must open")
+            }
+        };
         let bookmarks = match store.load() {
             BookmarkLoad::Loaded(list) | BookmarkLoad::Missing(list) => list,
             BookmarkLoad::Corrupt { message, fallback } => {
@@ -1027,6 +1048,7 @@ impl AutoscapeHost {
             history_view_records: Vec::new(),
             history_view_has_more: false,
             history_clear_confirm: false,
+            ape_host,
         };
         shell.new_gallery_tab();
         shell
@@ -1429,6 +1451,9 @@ impl AutoscapeHost {
                 }
                 ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
                 ShellAppKind::History => format!("浏览历史 {}", page.target.canonical),
+                ShellAppKind::ApeToolTab { ref plugin_id, .. } => {
+                    format!("APE 工具插件 {plugin_id}")
+                }
             })
             .unwrap_or_else(|| "就绪".to_string())
     }
@@ -1481,6 +1506,95 @@ impl AutoscapeHost {
         self.tabs.push(tab);
         self.activate_tab_index(self.tabs.len() - 1);
         id
+    }
+
+    /// PLAN-021：只读访问 APE 宿主。
+    pub fn ape_host(&self) -> &crate::ape_host::AutoscapeApeHost {
+        &self.ape_host
+    }
+
+    /// PLAN-021：可变访问 APE 宿主（安装/授权/撤权/配置等）。
+    pub fn ape_host_mut(&mut self) -> &mut crate::ape_host::AutoscapeApeHost {
+        &mut self.ape_host
+    }
+
+    /// PLAN-021：打开一个原生 APE 工具页签（同一插件可多次打开，彼此视图与状态独立）。
+    pub fn open_ape_tool_tab(
+        &mut self,
+        plugin_id: &str,
+        tab_type: &str,
+        initial_state: serde_json::Value,
+    ) -> Result<(usize, String), String> {
+        let snap = self
+            .ape_host
+            .open_tool_tab(plugin_id, tab_type, initial_state)
+            .map_err(|e| e.to_string())?;
+        let ape_tab_id = snap.tab_id.clone();
+        let canonical = format!("ape://{plugin_id}/{tab_type}#{ape_tab_id}");
+        let mut tab = ShellTab::new_gallery(self.next_tab_id);
+        self.next_tab_id += 1;
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: format!("{plugin_id}.{tab_type}"),
+                display: snap.title.clone(),
+                canonical: canonical.clone(),
+                kind: ShellAppKind::ApeToolTab {
+                    plugin_id: plugin_id.to_string(),
+                    tab_type: tab_type.to_string(),
+                    ape_tab_id: ape_tab_id.clone(),
+                },
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: None,
+        });
+        tab.history.push(HistoryEntry {
+            address: canonical,
+            title: snap.title,
+            route: HistoryRoute::App,
+        });
+        tab.cursor = 0;
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        self.activate_tab_index(idx);
+        Ok((idx, ape_tab_id))
+    }
+
+    /// PLAN-021：向指定 APE 工具页签异步派发事件，立即返回新 `request_gen`。
+    pub fn dispatch_ape_tab_event(
+        &mut self,
+        ape_tab_id: &str,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<u64, String> {
+        self.ape_host
+            .dispatch_tab_event(ape_tab_id, action, payload)
+            .map_err(|e| e.to_string())
+    }
+
+    /// PLAN-021：排空后台 APE 工作线程完成的更新并同步页签标题。
+    pub fn poll_ape_updates(&mut self) -> usize {
+        let count = self.ape_host.poll_completed();
+        if count > 0 {
+            for tab in &mut self.tabs {
+                let ape_id = match tab.committed.as_ref().map(|p| &p.target.kind) {
+                    Some(ShellAppKind::ApeToolTab { ape_tab_id, .. }) => Some(ape_tab_id.clone()),
+                    _ => None,
+                };
+                if let Some(id) = ape_id {
+                    if let Some(snap) = self.ape_host.tab_snapshot(&id) {
+                        if let Some(page) = tab.committed.as_mut() {
+                            page.target.display = snap.title.clone();
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.title = snap.title;
+                        }
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// 新建页签（PLAN-010：默认打开 `about:blank` 空白页；零 guest / 零 WebView2）。
@@ -1606,9 +1720,14 @@ impl AutoscapeHost {
                 outcome: "pending navigation invalidated by tab close".to_string(),
             });
         }
-        if let Some(session) = tab.committed.and_then(|page| page.session) {
-            if let Err(error) = self.sessions.close_session(session) {
-                self.errors.push(format!("close tab: {error}"));
+        if let Some(committed) = tab.committed {
+            if let Some(session) = committed.session {
+                if let Err(error) = self.sessions.close_session(session) {
+                    self.errors.push(format!("close tab: {error}"));
+                }
+            }
+            if let ShellAppKind::ApeToolTab { ape_tab_id, .. } = committed.target.kind {
+                self.ape_host.close_tool_tab(&ape_tab_id);
             }
         }
         #[cfg(windows)]
@@ -1767,7 +1886,10 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
-            ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History => (None, None, false),
+            ShellAppKind::Gallery
+            | ShellAppKind::Blank
+            | ShellAppKind::History
+            | ShellAppKind::ApeToolTab { .. } => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
                     let worker = self
@@ -1909,7 +2031,12 @@ impl AutoscapeHost {
                 tab.cursor = tab.history.len() - 1;
                 // PLAN-014：本地应用/Gallery 成功访问计入全局历史；
                 // about:blank 与历史页本身不生成记录。
-                if visit && !matches!(target.kind, ShellAppKind::Blank | ShellAppKind::History) {
+                if visit
+                    && !matches!(
+                        target.kind,
+                        ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::ApeToolTab { .. }
+                    )
+                {
                     let display = if matches!(target.kind, ShellAppKind::Gallery) {
                         "gallery"
                     } else {
@@ -2522,6 +2649,11 @@ impl AutoscapeHost {
             ShellAppKind::History => {
                 let message = "favorite refused: cannot bookmark the history page".to_string();
                 self.log("favorite", SHELL_ADDRESS_HISTORY, message.clone());
+                return Err(message);
+            }
+            ShellAppKind::ApeToolTab { .. } => {
+                let message = "favorite refused: cannot bookmark an APE tool tab".to_string();
+                self.log("favorite", &page.target.canonical, message.clone());
                 return Err(message);
             }
         };
@@ -3242,6 +3374,7 @@ impl AutoscapeHost {
         }
         self.drain_web_events();
         self.drain_add_events();
+        self.poll_ape_updates();
         #[cfg(windows)]
         {
             let narrow =
@@ -4010,8 +4143,12 @@ impl AutoscapeHost {
                 ShellAppKind::Gallery
                 | ShellAppKind::Blank
                 | ShellAppKind::History
+                | ShellAppKind::ApeToolTab { .. }
                 | ShellAppKind::Node { .. } => HistoryRoute::App,
             });
+        if matches!(page.target.kind, ShellAppKind::ApeToolTab { .. }) {
+            return None;
+        }
         Some(crate::session_store::SavedTab {
             address: page.target.canonical.clone(),
             title: tab.title().to_string(),
@@ -4433,6 +4570,7 @@ impl AutoscapeHost {
                     ShellAppKind::WebView => serde_json::json!("webview"),
                     ShellAppKind::Blank => serde_json::json!("blank"),
                     ShellAppKind::History => serde_json::json!("history"),
+                    ShellAppKind::ApeToolTab { .. } => serde_json::json!("ape_tool"),
                 },
             })).collect::<Vec<_>>(),
             "web_in_flight": self.web_in_flight(),
@@ -4589,6 +4727,7 @@ pub enum ShellMsg {
     PreviewSource(String, usize),
     ClosePreview,
     Package(NodeDesktopMsg),
+    ApeTabAction { ape_tab_id: String, action: String },
     ShellTick,
 }
 
@@ -4700,6 +4839,11 @@ impl Component for AutoscapeWindow {
             ShellMsg::Package(message) => {
                 let _ = with_shell_host(|h| h.package_message(message));
             }
+            ShellMsg::ApeTabAction { ape_tab_id, action } => {
+                let _ = with_shell_host(|h| {
+                    h.dispatch_ape_tab_event(&ape_tab_id, &action, serde_json::json!({}))
+                });
+            }
             ShellMsg::ShellTick => {
                 let _ = with_shell_host(|h| h.step());
             }
@@ -4786,6 +4930,15 @@ impl Component for AutoscapeWindow {
                 h.active_tab().preview_error.clone(),
                 h.catalog().to_vec(),
                 h.catalog_filter().to_string(),
+                h.active_tab()
+                    .committed
+                    .as_ref()
+                    .and_then(|p| match &p.target.kind {
+                        ShellAppKind::ApeToolTab { ape_tab_id, .. } => {
+                            h.ape_host().tab_snapshot(ape_tab_id)
+                        }
+                        _ => None,
+                    }),
             )
         });
         let Some((
@@ -4805,6 +4958,7 @@ impl Component for AutoscapeWindow {
             preview_error,
             catalog,
             catalog_filter,
+            ape_tab_snapshot,
         )) = snapshot
         else {
             return View::col()
@@ -5130,6 +5284,24 @@ impl Component for AutoscapeWindow {
                 ));
             content = content.child(row.build());
             content = content.child(gallery_index(&catalog, &catalog_filter));
+        } else if let Some(ape_snap) = ape_tab_snapshot {
+            let mut panel = View::col().spacing(6).padding(12);
+            if !ape_snap.ok && !ape_snap.err.is_empty() {
+                panel = panel.child(View::text_styled(
+                    format!("APE 工具插件异常（已保留上一正常帧）: {}", ape_snap.err),
+                    "text-destructive",
+                ));
+            }
+            if let Some(node) = ape_snap.view.as_ref() {
+                let tid = ape_snap.tab_id.clone();
+                panel = panel.child(crate::ape_host::project_ui_node_to_view(node, &|act| {
+                    ShellMsg::ApeTabAction {
+                        ape_tab_id: tid.clone(),
+                        action: act.to_string(),
+                    }
+                }));
+            }
+            content = content.child(panel.build());
         } else if committed_address.is_some() {
             content = content.child(gallery_index(&catalog, &catalog_filter));
         } else {
