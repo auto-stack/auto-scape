@@ -169,7 +169,7 @@ flowchart TD
 | **Phase 1 · APE 宿主接入与双页签切片** | [021](../../plans/archived/021-autoscape-ape-host-phase1.md) 已归档（2026-12-08）。`auto-scape` 接入 `auto-ape`（`av`）与 `AutoscapeApeHost`，落实三层解耦、后台 AV 工作线程与 `ShellAppKind::ApeToolTab` 双原生工具页签（独立状态、共享设置、单页回收、超预算保留上一正常帧）。 | 已归档（[021](../../plans/archived/021-autoscape-ape-host-phase1.md)）。 |
 | **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | [022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md) 已归档（2026-12-08）。交付 `ProxyManager` + `LocalPacServer` 宿主原语、`"browser.proxy"` 权限门控、故障保留上一有效策略与撤权自动回退，并在真实 WebView2 实证 APE Proxy 插件驱动分流及同 UDF 重建。 | 已归档（[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)）。 |
 | **Phase 3 · ADP 协议与双内核 DevTools 插件** | [023](../../plans/archived/023-adp-and-dual-kernel-devtools.md) 已归档（2026-12-08）。交付 `adp/v1` 六大原生诊断域（Elements/Console/State/Network/Profiler/Application）、`"browser.devtools"` 权限门控、双内核分流路由及 WebView2 `OpenDevToolsWindow()` 实测验证。 | 已归档（[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)）。 |
-| **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | 按实际故障域需求演进 Tier 2 独立执行进程（共享 Extension Host / 单页 `app://` 独立进程），并补齐 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 挂载接缝。 | 按产品需求单独立项，不阻塞 Phase 1–3。 |
+| **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | [024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md) 已归档（2026-12-08）。交付 Tier 2 独立扩展宿主进程（`auto-scape --ape-ext-host`、跨进程故障保留 `last_good_view` 并递增 `epoch` 重启恢复），并跨仓打通 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载接缝。 | 已归档（[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)）；Phase 1–4 全部闭环。 |
 
 ## 5. 接口准入与研究截止点
 
@@ -230,3 +230,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-12-02 r22 登记 020 内建代理可行性草案，明确独立窗验证范围与原生代理界面的进入条件。
 
 2026-12-04 r23 新增 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md) 与 §4.7 分期路线（含 [APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) 指针），明确包/会话/视图三层解耦、AV/ABC 同进程到独立进程分级演进、Proxy 分层及双内核 ADP DevTools 定位，供后续在 AutoScape 仓单独立项实施。
+
+2026-12-08 r24 完成 AutoScape APE Phase 1–4 全部落地归档：[021](../../plans/archived/021-autoscape-ape-host-phase1.md)（APE 宿主接入与双原生工具页签）、[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)（`browser.proxy` 与 Proxy 插件）、[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)（ADP 六大域与双内核 DevTools）、[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)（Tier 2 独立扩展宿主进程隔离 + ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载）。
