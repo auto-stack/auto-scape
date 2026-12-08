@@ -84,5 +84,5 @@ ASE DevTools 对标 Chrome DevTools 的全栈诊断心智，但采用**双内核
 
 1. **Phase 1 · ASE 接入 APE 宿主 + 双原生工具页签最小切片（[PLAN-021](../../plans/archived/021-autoscape-ape-host-phase1.md)，已归档）**：已接入 `auto-ape` 宿主，落地三层解耦与后台 AV 异步消息边界，并通过 `autoscape_ape_host_phase1` 实证同插件双原生工具页签状态独立、设置共享、单页回收与超预算故障隔离。
 2. **Phase 2 · `browser.proxy` 原语（衔接 [PLAN-020](../../plans/archived/020-browser-proxy-feasibility.md)）+ 首个实用 APE Proxy 插件（[PLAN-022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)，已归档）**：已交付 `ProxyManager`/`LocalPacServer` 宿主原语与 `"browser.proxy"` 权限门控，并在真实 WebView2 上实证 APE Proxy 插件分流与同 UDF 切换。
-3. **Phase 3 · ADP 调试协议 + 双内核 ASE DevTools 插件**：分批接通 `VTree / State / Console / Network / Profiler / AppRealm` ADP 观测口与 WebView2 DevTools 桥接，交付官方 ASE DevTools APE 插件。
+3. **Phase 3 · ADP 调试协议 + 双内核 ASE DevTools 插件（[PLAN-023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)，已归档）**：已交付 `adp/v1` 六大观测域、`"browser.devtools"` 权限门控、双内核 `open_dual_kernel_devtools` 路由与 WebView2 `OpenDevToolsWindow()` 桥接。
 4. **Phase 4 · 硬崩溃进程隔离与 `app://` 纯 ABC 远程挂载**：视产品边界需要，分别验证共享 Extension Host / 单页 `app://` 独立进程故障隔离原型，以及补齐 [PLAN-007](../../plans/archived/007-remote-app-package-feasibility.md) 记录的 ACE→AGE 纯 ABC 公开接缝。
