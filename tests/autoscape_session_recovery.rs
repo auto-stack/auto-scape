@@ -358,6 +358,7 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
             profile_dir: tmp.path().join("wv-dummy"),
             runtime_dir: None,
             spki_pin: None,
+            ..Default::default()
         });
     route_host.restore_session().expect("restore routes");
     let _ = server.requests.lock().unwrap().len();
@@ -634,6 +635,7 @@ fn p013_v04_renderer_process_fault_and_retry() {
                 profile_dir: tmp.path().join("wv-iso"),
                 runtime_dir: None,
                 spki_pin: None,
+                ..Default::default()
             });
         host.new_tab();
         host.navigate(&page1_url).expect("stage page1");
