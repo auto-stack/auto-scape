@@ -163,6 +163,10 @@ pub enum WebViewCommand {
     ApplyProxyArgs {
         proxy_args: Vec<String>,
     },
+    /// PLAN-023：呼出 WebView2 原生 Chromium DevTools 窗口。
+    OpenDevTools {
+        tab_id: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2948,6 +2952,10 @@ enum DeferredComAction {
     Reload(ICoreWebView2),
     Stop(ICoreWebView2),
     CloseTab(TabComHandle),
+    OpenDevTools {
+        tab_id: usize,
+        webview: ICoreWebView2,
+    },
     FocusWebView {
         tab_id: usize,
         controller: ICoreWebView2Controller,
@@ -3263,6 +3271,14 @@ pub fn sync_on_ui_thread(
                         state.env_creating = false;
                     }
                 }
+                WebViewCommand::OpenDevTools { tab_id } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::OpenDevTools {
+                            tab_id,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -3314,6 +3330,16 @@ pub fn sync_on_ui_thread(
             DeferredComAction::CloseTab(com) => {
                 let _ = unsafe { com.webview.Stop() };
                 let _ = unsafe { com.controller.Close() };
+            }
+            DeferredComAction::OpenDevTools { tab_id, webview } => {
+                let res = unsafe { webview.OpenDevToolsWindow() };
+                with_probe(|state| {
+                    state.report.callbacks.push(json!({
+                        "event": "OpenDevToolsWindow",
+                        "tab_id": tab_id,
+                        "ok": res.is_ok(),
+                    }));
+                });
             }
             DeferredComAction::FocusWebView { tab_id, controller } => {
                 let res = unsafe {

@@ -832,6 +832,10 @@ pub struct AutoscapeHost {
     ape_host: crate::ape_host::AutoscapeApeHost,
     /// PLAN-022：受控 `browser.proxy` 宿主原语与本地 PAC 服务。
     proxy_manager: crate::proxy_manager::ProxyManager,
+    /// PLAN-023：受控 ADP（Auto DevTools Protocol）审计与最近一次响应。
+    adp_audit: Vec<crate::adp::AdpAuditEntry>,
+    adp_next_seq: u64,
+    adp_last_response: serde_json::Value,
 }
 
 impl AutoscapeHost {
@@ -1057,6 +1061,9 @@ impl AutoscapeHost {
             history_clear_confirm: false,
             ape_host,
             proxy_manager,
+            adp_audit: Vec::new(),
+            adp_next_seq: 0,
+            adp_last_response: serde_json::Value::Null,
         };
         shell.new_gallery_tab();
         shell
@@ -1381,6 +1388,22 @@ impl AutoscapeHost {
         &self.fixture_root
     }
 
+    pub fn sessions_metrics(&self) -> &auto_ui_runtime::ui::ase_m0_sessions::AseMetrics {
+        &self.sessions.metrics
+    }
+
+    pub fn tick_no(&self) -> usize {
+        self.tick_no
+    }
+
+    pub fn site_permission_rules_count(&self) -> usize {
+        self.site_permission_rules.len()
+    }
+
+    pub fn history_count(&self) -> usize {
+        self.history.entries.len()
+    }
+
     pub fn store(&self) -> &BookmarkStore {
         &self.store
     }
@@ -1606,7 +1629,155 @@ impl AutoscapeHost {
                     );
                 }
             }
+        } else if kind == "adp.request" {
+            let method = host_action
+                .get("request")
+                .and_then(|r| r.get("method"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("<missing>")
+                .to_string();
+            if !self
+                .ape_host
+                .has_capability(plugin_id, crate::ape_host::CAP_BROWSER_DEVTOOLS)
+            {
+                self.record_adp_audit(
+                    plugin_id,
+                    &method,
+                    false,
+                    "missing capability browser.devtools",
+                );
+                return;
+            }
+            let Some(req_val) = host_action.get("request") else {
+                self.record_adp_audit(plugin_id, &method, false, "missing request in adp.request");
+                return;
+            };
+            match serde_json::from_value::<crate::adp::AdpRequest>(req_val.clone()) {
+                Ok(req) => {
+                    let resp = crate::adp::execute_adp_request(self, &req);
+                    let accepted = resp.ok;
+                    let reason = if accepted {
+                        "ok".to_string()
+                    } else {
+                        resp.err.clone()
+                    };
+                    if let Ok(val) = serde_json::to_value(&resp) {
+                        self.adp_last_response = val.clone();
+                        self.ape_host.set_host_context("__adp_last", val);
+                    }
+                    self.record_adp_audit(plugin_id, &req.method, accepted, reason);
+                }
+                Err(err) => {
+                    self.record_adp_audit(
+                        plugin_id,
+                        &method,
+                        false,
+                        format!("invalid AdpRequest payload: {err}"),
+                    );
+                }
+            }
         }
+    }
+
+    fn record_adp_audit(
+        &mut self,
+        actor: &str,
+        method: &str,
+        accepted: bool,
+        reason: impl Into<String>,
+    ) {
+        self.adp_next_seq = self.adp_next_seq.saturating_add(1);
+        self.adp_audit.push(crate::adp::AdpAuditEntry {
+            seq: self.adp_next_seq,
+            actor: actor.to_string(),
+            method: method.to_string(),
+            accepted,
+            reason: reason.into(),
+        });
+    }
+
+    pub fn adp_audit(&self) -> &[crate::adp::AdpAuditEntry] {
+        &self.adp_audit
+    }
+
+    pub fn adp_last_response(&self) -> &serde_json::Value {
+        &self.adp_last_response
+    }
+
+    pub fn adp_execute_builtin(&mut self, req: crate::adp::AdpRequest) -> crate::adp::AdpResponse {
+        let resp = crate::adp::execute_adp_request(self, &req);
+        if let Ok(val) = serde_json::to_value(&resp) {
+            self.adp_last_response = val.clone();
+            self.ape_host.set_host_context("__adp_last", val);
+        }
+        let reason = if resp.ok { "ok".to_string() } else { resp.err.clone() };
+        self.record_adp_audit("builtin", &req.method, resp.ok, reason);
+        resp
+    }
+
+    pub(crate) fn adp_open_webview_devtools(&mut self, tab_id: usize) {
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::OpenDevTools { tab_id });
+        }
+        #[cfg(not(windows))]
+        let _ = tab_id;
+    }
+
+    /// PLAN-023：双内核 DevTools 入口：
+    /// - 传统 WebView2 网页页签 → 呼出 WebView2 原生 Chromium DevTools（补充跨引擎 Proxy/下载上下文）；
+    /// - `app://`/`add://`/内部原生页签 → 收集 ADP 实时快照并可选打开官方 ASE DevTools 原生页签。
+    pub fn open_dual_kernel_devtools(
+        &mut self,
+        devtools_plugin_id: Option<&str>,
+    ) -> Result<crate::adp::DualKernelDevToolsOutcome, String> {
+        let active_is_wv = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        if active_is_wv {
+            let tab_id = self.active_tab().id;
+            let url = self
+                .active_tab()
+                .webview_url
+                .clone()
+                .unwrap_or_else(|| self.active_tab().committed_address().unwrap_or("").to_string());
+            self.adp_open_webview_devtools(tab_id);
+            let proxy_status = self.proxy_manager.status_json();
+            let downloads_count = self.downloads_panel().tasks.len();
+            self.record_adp_audit("dual_kernel", "adp.webview.open_devtools", true, "webview2");
+            return Ok(crate::adp::DualKernelDevToolsOutcome::ChromiumDevTools {
+                tab_id,
+                url,
+                proxy_status,
+                downloads_count,
+            });
+        }
+
+        let elem = self.adp_execute_builtin(crate::adp::AdpRequest {
+            method: "adp.elements.snapshot".into(),
+            tab_id: None,
+            params: serde_json::Value::Null,
+        });
+        let (tab_index, ape_tab_id) = if let Some(pid) = devtools_plugin_id {
+            if !self
+                .ape_host
+                .has_capability(pid, crate::ape_host::CAP_BROWSER_DEVTOOLS)
+            {
+                return Err(format!("plugin `{pid}` lacks capability browser.devtools"));
+            }
+            let init = serde_json::to_value(&elem).unwrap_or(serde_json::Value::Null);
+            let (idx, tid) = self.open_ape_tool_tab(pid, "devtools", init)?;
+            (Some(idx), Some(tid))
+        } else {
+            (None, None)
+        };
+        Ok(crate::adp::DualKernelDevToolsOutcome::NativeAdp {
+            tab_index,
+            ape_tab_id,
+            snapshot: elem,
+        })
     }
 
     /// PLAN-021：打开一个原生 APE 工具页签（同一插件可多次打开，彼此视图与状态独立）。
