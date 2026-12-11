@@ -161,7 +161,7 @@ mod storage {
             );
         }
         let bytes = serde_json::to_vec_pretty(&RuleFile { version: 1, rules })?;
-        auto_lang_core::state_file::atomic_write(&profile.join(RULES_FILE), &bytes)
+        auto_host_runtime::state_file::atomic_write(&profile.join(RULES_FILE), &bytes)
     }
 }
 

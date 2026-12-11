@@ -185,6 +185,6 @@ impl HistoryStore {
         std::fs::create_dir_all(&self.root)?;
         let bytes = serde_json::to_string_pretty(data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        auto_lang_core::state_file::atomic_write(&self.path(), bytes.as_bytes())
+        auto_host_runtime::state_file::atomic_write(&self.path(), bytes.as_bytes())
     }
 }

@@ -462,7 +462,7 @@ fn default_window_three_real_apis_and_per_request_allow() {
 }
 
 fn revoke_from_rendered_shell(profile: &Path, config: &Path, origin: &str) {
-    auto_lang_core::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
+    auto_host_runtime::runtime_globals::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
     auto_ui_runtime::install_ui_host_capabilities();
     let mut host = AutoscapeHost::with_roots(resolve_fixture_root().unwrap(), config.to_path_buf())
         .with_webview_probe(WebViewProbeOptions {

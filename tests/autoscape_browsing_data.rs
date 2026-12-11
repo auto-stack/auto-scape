@@ -174,7 +174,7 @@ fn prepared_rustc() -> String {
 /// prepared cache so no compiler runs inside the test.
 fn shell_for(config: &Path, profile: &Path, narrow: bool) -> (AutoShellRuntime, AutoscapeHost) {
     std::env::set_var("ACE_NODE_DESKTOP_PREPARED_RUSTC", prepared_rustc());
-    auto_lang_core::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
+    auto_host_runtime::runtime_globals::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
     auto_ui_runtime::install_ui_host_capabilities();
     let host = AutoscapeHost::with_roots(resolve_fixture_root().expect("pinned Gallery samples"), config.to_path_buf())
         .with_webview_probe(WebViewProbeOptions {
