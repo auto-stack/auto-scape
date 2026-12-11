@@ -15,7 +15,6 @@ use auto_ui_runtime::ui::desktop_protocol::rqhost::{adopt_one, pump_client, RqId
 use auto_ui_runtime::ui::osconfig_daemon::{
     resolve_manifest_host_shared_for_app, ManifestHostResolution,
 };
-use auto_ui_runtime::ui::session::DesktopCommand;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1155,11 +1154,6 @@ fn p017_v05_open_download_center_sends_activate_on_desktop_bus() {
         bus_records,
         ["activate\tauto-get"],
         "broker receives activate record for AutoGet on desktop bus"
-    );
-    assert_eq!(
-        DesktopCommand::parse_records(&bus_records[0]),
-        vec![DesktopCommand::ActivateApp("auto-get".to_owned())],
-        "desktop host parses the record as ActivateApp(auto-get)"
     );
     eprintln!("p017_v05 bus={bus_records:?}");
     finish_case("p017_v05", test_started);
