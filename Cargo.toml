@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 auto-ui-runtime = { path = "../auto-ui/crates/auto-ui-runtime", features = ["ace-bridge"] }
 auto-host-runtime = { path = "../auto-lang/crates/auto-host-runtime" }
+auto-ape = { path = "../auto-lang/crates/auto-ape", features = ["av"] }
 ase-m0 = { path = "../auto-lang/experimental/ase-m0" }
 ace-core = { path = "../auto-lang/crates/core" }
 ace-av = { path = "../auto-lang/crates/av" }

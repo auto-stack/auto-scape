@@ -1,0 +1,411 @@
+//! Auto DevTools Protocol (`adp/v1`) & Dual-Kernel DevTools Router (PLAN-023).
+//!
+//! Covers all 6 Chrome-DevTools-equivalent Auto diagnostic dimensions for `app://`,
+//! `add://`, `ape_tool`, and `native_shell` tabs, plus a bridge to Windows WebView2's
+//! built-in Chromium DevTools (`OpenDevToolsWindow`) with cross-engine proxy/download
+//! context for `http(s)://` tabs.
+
+use crate::browser_shell::{AutoscapeHost, ShellAppKind, AUTOSCAPE_FRAMES};
+use auto_ui_runtime::ui::ace_node_desktop::{current_session, selected_package_view};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::atomic::Ordering;
+
+pub const CAP_BROWSER_DEVTOOLS: &str = crate::ape_host::CAP_BROWSER_DEVTOOLS;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdpRequest {
+    pub method: String,
+    #[serde(default)]
+    pub tab_id: Option<usize>,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdpResponse {
+    pub ok: bool,
+    pub method: String,
+    pub kernel: String,
+    pub data: serde_json::Value,
+    pub err: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdpAuditEntry {
+    pub seq: u64,
+    pub actor: String,
+    pub method: String,
+    pub accepted: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kernel", rename_all = "snake_case")]
+pub enum DualKernelDevToolsOutcome {
+    ChromiumDevTools {
+        tab_id: usize,
+        url: String,
+        proxy_status: serde_json::Value,
+        downloads_count: usize,
+    },
+    NativeAdp {
+        tab_index: Option<usize>,
+        ape_tab_id: Option<String>,
+        snapshot: AdpResponse,
+    },
+}
+
+fn kernel_name_for(kind: Option<&ShellAppKind>) -> &'static str {
+    match kind {
+        Some(ShellAppKind::Node { .. }) => "native_app",
+        Some(ShellAppKind::WebDoc) => "autodown",
+        Some(ShellAppKind::WebView) => "webview2",
+        Some(ShellAppKind::ApeToolTab { .. }) => "ape_tool",
+        Some(ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History) | None => {
+            "native_shell"
+        }
+    }
+}
+
+fn resolve_target_tab_index(host: &AutoscapeHost, tab_id: Option<usize>) -> Result<usize, String> {
+    match tab_id {
+        Some(id) => host
+            .tabs()
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| format!("tab_id {id} not found")),
+        None => {
+            if host.tabs().is_empty() {
+                Err("no open tabs".into())
+            } else {
+                Ok(host.active_index())
+            }
+        }
+    }
+}
+
+pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpResponse {
+    let tab_idx = match resolve_target_tab_index(host, req.tab_id) {
+        Ok(i) => i,
+        Err(err) => {
+            return AdpResponse {
+                ok: false,
+                method: req.method.clone(),
+                kernel: "none".into(),
+                data: serde_json::Value::Null,
+                err,
+            };
+        }
+    };
+
+    let tab = &host.tabs()[tab_idx];
+    let committed_kind = tab.committed.as_ref().map(|p| &p.target.kind);
+    let kernel = kernel_name_for(committed_kind).to_string();
+
+    match req.method.as_str() {
+        "adp.elements.snapshot" => {
+            let tab_id = tab.id;
+            let canonical = tab.committed_address().unwrap_or("").to_string();
+            let title = tab.title().to_string();
+            let data = match tab.committed.as_ref().map(|p| &p.target.kind) {
+                Some(ShellAppKind::Node { path }) => {
+                    let sess = current_session(|s| {
+                        json!({
+                            "generation": s.generation,
+                            "texts": s.texts,
+                            "states": s.states,
+                            "buttons": s.buttons.iter().map(|(l, m)| json!({"label": l, "msg": m})).collect::<Vec<_>>(),
+                        })
+                    });
+                    json!({
+                        "tab_id": tab_id,
+                        "canonical": canonical,
+                        "title": title,
+                        "source_path": path,
+                        "has_package_vtree": selected_package_view().is_some(),
+                        "session_view": sess,
+                    })
+                }
+                Some(ShellAppKind::WebDoc) => {
+                    let web = tab.committed.as_ref().and_then(|p| p.web.as_ref());
+                    let body = web.map(|w| w.body.as_str()).unwrap_or("");
+                    let line_count = body.lines().count();
+                    let block_count = body
+                        .split("\n\n")
+                        .filter(|blk| !blk.trim().is_empty())
+                        .count();
+                    json!({
+                        "tab_id": tab_id,
+                        "canonical": canonical,
+                        "title": web.map(|w| w.title.as_str()).unwrap_or(&title),
+                        "release": web.map(|w| w.release.as_str()).unwrap_or(""),
+                        "sha256_hex": web.map(|w| w.sha256_hex.as_str()).unwrap_or(""),
+                        "line_count": line_count,
+                        "block_count": block_count,
+                    })
+                }
+                Some(ShellAppKind::WebView) => json!({
+                    "tab_id": tab_id,
+                    "url": tab.webview_url.as_deref().unwrap_or(&canonical),
+                    "title": tab.webview_title.as_deref().unwrap_or(&title),
+                    "can_go_back": tab.webview_can_go_back,
+                    "can_go_forward": tab.webview_can_go_forward,
+                    "webview_crashed": tab.webview_crashed,
+                    "chromium_devtools_available": true,
+                }),
+                Some(ShellAppKind::ApeToolTab {
+                    plugin_id,
+                    tab_type,
+                    ape_tab_id,
+                }) => json!({
+                    "tab_id": tab_id,
+                    "canonical": canonical,
+                    "plugin_id": plugin_id,
+                    "tab_type": tab_type,
+                    "ape_tab_id": ape_tab_id,
+                    "snapshot": host.ape_host().tab_snapshot(ape_tab_id),
+                }),
+                Some(ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History) | None => {
+                    json!({
+                        "tab_id": tab_id,
+                        "canonical": canonical,
+                        "title": title,
+                    })
+                }
+            };
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data,
+                err: String::new(),
+            }
+        }
+        "adp.console.snapshot" => {
+            let tail_len = host.nav_log.len().saturating_sub(64);
+            let logs: Vec<serde_json::Value> = host.nav_log[tail_len..]
+                .iter()
+                .map(|e| {
+                    json!({
+                        "tick": e.tick,
+                        "tab": e.tab,
+                        "generation": e.generation,
+                        "action": e.action,
+                        "address": e.address,
+                        "outcome": e.outcome,
+                    })
+                })
+                .collect();
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "nav_log": logs,
+                    "errors": host.errors,
+                    "preview_log_count": host.preview_log.len(),
+                }),
+                err: String::new(),
+            }
+        }
+        "adp.console.dispatch" => {
+            let is_node = matches!(
+                host.tabs()[tab_idx].committed.as_ref().map(|p| &p.target.kind),
+                Some(ShellAppKind::Node { .. })
+            );
+            if !is_node {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel,
+                    data: serde_json::Value::Null,
+                    err: "adp.console.dispatch requires a native app:// tab".into(),
+                };
+            }
+            let Some(click_idx) = req.params.get("click_index").and_then(|v| v.as_u64()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel,
+                    data: serde_json::Value::Null,
+                    err: "adp.console.dispatch missing params.click_index".into(),
+                };
+            };
+            if host.active_index() != tab_idx {
+                let _ = host.select_tab(tab_idx);
+            }
+            match host.click(click_idx as usize) {
+                Ok(()) => {
+                    let _ = host.step();
+                    let m = host.sessions_metrics();
+                    AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel,
+                        data: json!({
+                            "dispatched_click": click_idx,
+                            "clicks_offered": m.clicks_offered,
+                            "dispatches": m.dispatches,
+                        }),
+                        err: String::new(),
+                    }
+                }
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel,
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            }
+        }
+        "adp.state.snapshot" => {
+            let source_path = match tab.committed.as_ref().map(|p| &p.target.kind) {
+                Some(ShellAppKind::Node { path }) => Some(path.clone()),
+                _ => None,
+            };
+            let m = host.sessions_metrics();
+            let sess = current_session(|s| {
+                json!({
+                    "generation": s.generation,
+                    "states": s.states,
+                    "texts": s.texts,
+                })
+            });
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "source_path": source_path,
+                    "current_session": sess,
+                    "session_metrics": {
+                        "loads": m.loads,
+                        "ui_lane_opens": m.ui_lane_opens,
+                        "clicks_offered": m.clicks_offered,
+                        "dispatches": m.dispatches,
+                    },
+                }),
+                err: String::new(),
+            }
+        }
+        "adp.network.snapshot" => {
+            let dl = host.downloads_panel();
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "proxy_status": host.proxy_manager().status_json(),
+                    "proxy_audit_count": host.proxy_manager().audit_log().len(),
+                    "web_in_flight": host.web_in_flight(),
+                    "downloads_task_count": dl.tasks.len(),
+                    "downloads_available": dl.available,
+                }),
+                err: String::new(),
+            }
+        }
+        "adp.profiler.snapshot" => {
+            let m = host.sessions_metrics();
+            let ape_metrics = host.ape_host().metrics_snapshot().ok().map(|s| {
+                json!({
+                    "host_id": s.host_id,
+                    "catalog_revision": s.catalog_revision,
+                    "plugin_count": s.plugins.len(),
+                    "metrics": s.metrics,
+                })
+            });
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "tick_no": host.tick_no(),
+                    "frames_rendered": AUTOSCAPE_FRAMES.load(Ordering::Relaxed),
+                    "ase_metrics": {
+                        "loads": m.loads,
+                        "ui_lane_opens": m.ui_lane_opens,
+                        "clicks_offered": m.clicks_offered,
+                        "dispatches": m.dispatches,
+                    },
+                    "ape_metrics": ape_metrics,
+                }),
+                err: String::new(),
+            }
+        }
+        "adp.application.snapshot" => {
+            let plugins = host
+                .ape_host()
+                .sdk()
+                .active_summaries()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "version": p.active_version,
+                        "generation": p.generation,
+                        "authorized": p.authorized,
+                    })
+                })
+                .collect::<Vec<_>>();
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "config_root": host.store().root().to_string_lossy(),
+                    "fixture_root": host.fixture_root().to_string_lossy(),
+                    "bookmarks_count": host.bookmarks().len(),
+                    "history_count": host.history_count(),
+                    "site_permission_rules_count": host.site_permission_rules_count(),
+                    "proxy_owner": host.proxy_manager().owner(),
+                    "proxy_revision": host.proxy_manager().revision(),
+                    "installed_plugins": plugins,
+                }),
+                err: String::new(),
+            }
+        }
+        "adp.webview.open_devtools" => {
+            let is_wv = matches!(
+                tab.committed.as_ref().map(|p| &p.target.kind),
+                Some(ShellAppKind::WebView)
+            );
+            if !is_wv {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel,
+                    data: serde_json::Value::Null,
+                    err: "active tab is not a WebView2 page; use native ADP domains".into(),
+                };
+            }
+            let tid = tab.id;
+            let url = tab
+                .webview_url
+                .clone()
+                .unwrap_or_else(|| tab.committed_address().unwrap_or("").to_string());
+            host.adp_open_webview_devtools(tid);
+            AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel,
+                data: json!({
+                    "tab_id": tid,
+                    "url": url,
+                    "proxy_status": host.proxy_manager().status_json(),
+                    "downloads_count": host.downloads_panel().tasks.len(),
+                }),
+                err: String::new(),
+            }
+        }
+        other => AdpResponse {
+            ok: false,
+            method: req.method.clone(),
+            kernel,
+            data: serde_json::Value::Null,
+            err: format!("unknown ADP method: {other}"),
+        },
+    }
+}

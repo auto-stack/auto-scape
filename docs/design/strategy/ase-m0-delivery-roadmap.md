@@ -149,7 +149,7 @@ flowchart TD
 | [017 · AutoGet 下载交接的界面与生产验收](../../plans/017-download-product-integration.md) | T-01/T-02 已交付原生提示、凭据只发担保进程与隔离验证；正式桌面联验等 AutoUI / AutoOS 的服务身份绑定。 |
 | [018 · Windows 可安装预览版](../../plans/018-windows-installable-preview.md) | 载荷可离开源码运行并已核对；安装器与干净 Windows 验收按用户决定待释放。 |
 | [019 · Windows 浏览数据与隐私管理](../../plans/archived/019-browsing-data-privacy.md) | 已归档。交付按站点清除 Cookies 与站点存储、按 profile 清除网页缓存的原生面板；Cookie 按主机、存储按来源（含端口）、缓存按 profile，各有实测边界。 |
-| [020 · Windows 内建代理与自动切换可行性](../../plans/020-browser-proxy-feasibility.md) | 草案。验证系统 WebView2 的直连、系统代理、命名 SOCKS5 / HTTP 代理和按域名自动切换，实测断线与同 profile 重建。可独立于 017–019、APE 和 AutoOS 同窗推进。可发布的接缝与失效语义明确后，再规划 Auto 原生代理工具栏与设置页。 |
+| [020 · Windows 内建代理与自动切换可行性](../../plans/archived/020-browser-proxy-feasibility.md) | 已归档（2026-12-08）。WebView2 `158.0.4370.61` 实证直连/SOCKS5/HTTP/PAC、PAC 不可达静默回退直连风险、`0x8007139F` 同 UDF 冲突与 `BrowserProcessExited`（6.55s）重建后 Cookie 保留及下载归属；确定 Phase 2 宿主托管代理 + 重建方案。 |
 
 ### 4.6 现有设计的剩余范围
 
@@ -166,10 +166,10 @@ flowchart TD
 
 | 候选阶段 | 目标与范围 | 进入条件与并行关系 |
 |---|---|---|
-| **Phase 1 · APE 宿主接入与双页签切片** | `auto-scape` 接入 `auto-ape` 通用宿主 SDK，落实 `插件包 → 执行会话 → 视图实例` 三层解耦与异步消息边界，用同一插件打开两个原生工具页签验证独立视图态、共享设置、单页回收与超预算隔离。 | 上游 APE 底座已就绪；可与 017/018/020 并行，不阻塞或等待 020。 |
-| **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | 在 [020](../../plans/020-browser-proxy-feasibility.md) 实证 WebView2 代理接缝后沉淀 `browser.proxy` 宿主原语，内建基础代理同时支持 APE Proxy 插件接入规则订阅、自动分流与快切 UI。 | 依赖 020 接缝结论与 Phase 1 APE 宿主就绪。 |
-| **Phase 3 · ADP 协议与双内核 DevTools 插件** | 暴露受控 ADP（`VTree`、`Auto Console`、`AV State`、`Network & Services`、`AV & Frame Profiler`、`AppRealm/SQLite`），以官方 APE 插件交付 Auto 原生 DevTools，并为 `http(s)://` 页签桥接 WebView2 原生 Chromium DevTools。 | 依赖 Phase 1；消费既有 `auto-ui-runtime` 与 `ace` 观测底座。 |
-| **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | 按实际故障域需求演进 Tier 2 独立执行进程（共享 Extension Host / 单页 `app://` 独立进程），并补齐 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 挂载接缝。 | 按产品需求单独立项，不阻塞 Phase 1–3。 |
+| **Phase 1 · APE 宿主接入与双页签切片** | [021](../../plans/archived/021-autoscape-ape-host-phase1.md) 已归档（2026-12-08）。`auto-scape` 接入 `auto-ape`（`av`）与 `AutoscapeApeHost`，落实三层解耦、后台 AV 工作线程与 `ShellAppKind::ApeToolTab` 双原生工具页签（独立状态、共享设置、单页回收、超预算保留上一正常帧）。 | 已归档（[021](../../plans/archived/021-autoscape-ape-host-phase1.md)）。 |
+| **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | [022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md) 已归档（2026-12-08）。交付 `ProxyManager` + `LocalPacServer` 宿主原语、`"browser.proxy"` 权限门控、故障保留上一有效策略与撤权自动回退，并在真实 WebView2 实证 APE Proxy 插件驱动分流及同 UDF 重建。 | 已归档（[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)）。 |
+| **Phase 3 · ADP 协议与双内核 DevTools 插件** | [023](../../plans/archived/023-adp-and-dual-kernel-devtools.md) 已归档（2026-12-08）。交付 `adp/v1` 六大原生诊断域（Elements/Console/State/Network/Profiler/Application）、`"browser.devtools"` 权限门控、双内核分流路由及 WebView2 `OpenDevToolsWindow()` 实测验证。 | 已归档（[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)）。 |
+| **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | [024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md) 已归档（2026-12-08）。交付 Tier 2 独立扩展宿主进程（`auto-scape --ape-ext-host`、跨进程故障保留 `last_good_view` 并递增 `epoch` 重启恢复），并跨仓打通 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载接缝。 | 已归档（[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)）；Phase 1–4 全部闭环。 |
 
 ## 5. 接口准入与研究截止点
 
@@ -230,3 +230,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-12-02 r22 登记 020 内建代理可行性草案，明确独立窗验证范围与原生代理界面的进入条件。
 
 2026-12-04 r23 新增 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md) 与 §4.7 分期路线（含 [APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) 指针），明确包/会话/视图三层解耦、AV/ABC 同进程到独立进程分级演进、Proxy 分层及双内核 ADP DevTools 定位，供后续在 AutoScape 仓单独立项实施。
+
+2026-12-08 r24 完成 AutoScape APE Phase 1–4 全部落地归档：[021](../../plans/archived/021-autoscape-ape-host-phase1.md)（APE 宿主接入与双原生工具页签）、[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)（`browser.proxy` 与 Proxy 插件）、[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)（ADP 六大域与双内核 DevTools）、[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)（Tier 2 独立扩展宿主进程隔离 + ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载）。

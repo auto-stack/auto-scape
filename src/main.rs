@@ -42,7 +42,16 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 fn main() {
-    auto_host_runtime::runtime_globals::set_ui_host_install_hook(auto_ui_runtime::install_ui_host_capabilities);
+    if std::env::args().skip(1).any(|arg| arg == "--ape-ext-host") {
+        if let Err(err) = auto_scape::ape_ext_host::run_ape_ext_host_stdio() {
+            eprintln!("auto-scape --ape-ext-host: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    auto_host_runtime::runtime_globals::set_ui_host_install_hook(
+        auto_ui_runtime::install_ui_host_capabilities,
+    );
     auto_ui_runtime::install_ui_host_capabilities();
     // A packaged build carries its resources beside the executable.
     let resources = auto_scape::install_layout::install();
@@ -202,6 +211,7 @@ fn main() {
     #[cfg(windows)]
     if !desktop || webview_probe {
         let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
+        let proxy_args = host.proxy_manager().webview2_proxy_args();
         host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
             enabled: true,
             desktop_mode: desktop,
@@ -209,6 +219,7 @@ fn main() {
             profile_dir,
             runtime_dir: webview_runtime_dir,
             spki_pin: if webview_probe { webview_spki_pin } else { None },
+            proxy_args,
         });
     }
     let todo_project = todo_project.unwrap_or_else(|| {

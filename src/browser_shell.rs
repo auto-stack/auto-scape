@@ -103,6 +103,12 @@ pub enum ShellAppKind {
     /// PLAN-014：浏览历史页（`app://auto.history/`，Auto 原生内部视图，
     /// 零 guest / 零 WebView2；不生成访问记录）。
     History,
+    /// PLAN-021：APE 原生工具页签（`ape://<plugin_id>/<tab_type>#<ape_tab_id>`）。
+    ApeToolTab {
+        plugin_id: String,
+        tab_type: String,
+        ape_tab_id: String,
+    },
 }
 
 impl ShellApp {
@@ -822,6 +828,14 @@ pub struct AutoscapeHost {
     history_view_records: Vec<crate::history_store::HistoryRecord>,
     history_view_has_more: bool,
     history_clear_confirm: bool,
+    /// PLAN-021：AutoScape APE 宿主（Tier-1 三层解耦 + 后台 AV 工作线程）。
+    ape_host: crate::ape_host::AutoscapeApeHost,
+    /// PLAN-022：受控 `browser.proxy` 宿主原语与本地 PAC 服务。
+    proxy_manager: crate::proxy_manager::ProxyManager,
+    /// PLAN-023：受控 ADP（Auto DevTools Protocol）审计与最近一次响应。
+    adp_audit: Vec<crate::adp::AdpAuditEntry>,
+    adp_next_seq: u64,
+    adp_last_response: serde_json::Value,
 }
 
 impl AutoscapeHost {
@@ -839,7 +853,8 @@ impl AutoscapeHost {
                 | ShellAppKind::WebDoc
                 | ShellAppKind::WebView
                 | ShellAppKind::History
-                | ShellAppKind::Blank => None,
+                | ShellAppKind::Blank
+                | ShellAppKind::ApeToolTab { .. } => None,
             })
             .collect();
         let mut errors = Vec::new();
@@ -855,6 +870,23 @@ impl AutoscapeHost {
             }
         }
         let store = BookmarkStore::new(config_root.clone());
+        let mut proxy_manager = crate::proxy_manager::ProxyManager::open(config_root.clone());
+        if let Some(err) = proxy_manager.load_error.take() {
+            errors.push(format!("proxy_manager: {err}"));
+        }
+        let mut ape_host = match crate::ape_host::AutoscapeApeHost::open(config_root.join("ape")) {
+            Ok(host) => host,
+            Err(err) => {
+                errors.push(format!("ape host init: {err}"));
+                let fallback = std::env::temp_dir().join(format!(
+                    "autoscape-ape-fallback-{}",
+                    std::process::id()
+                ));
+                crate::ape_host::AutoscapeApeHost::open(fallback)
+                    .expect("fallback APE host dir must open")
+            }
+        };
+        ape_host.set_host_context("__browser_proxy", proxy_manager.status_json());
         let bookmarks = match store.load() {
             BookmarkLoad::Loaded(list) | BookmarkLoad::Missing(list) => list,
             BookmarkLoad::Corrupt { message, fallback } => {
@@ -1027,6 +1059,11 @@ impl AutoscapeHost {
             history_view_records: Vec::new(),
             history_view_has_more: false,
             history_clear_confirm: false,
+            ape_host,
+            proxy_manager,
+            adp_audit: Vec::new(),
+            adp_next_seq: 0,
+            adp_last_response: serde_json::Value::Null,
         };
         shell.new_gallery_tab();
         shell
@@ -1351,6 +1388,22 @@ impl AutoscapeHost {
         &self.fixture_root
     }
 
+    pub fn sessions_metrics(&self) -> &auto_ui_runtime::ui::ase_m0_sessions::AseMetrics {
+        &self.sessions.metrics
+    }
+
+    pub fn tick_no(&self) -> usize {
+        self.tick_no
+    }
+
+    pub fn site_permission_rules_count(&self) -> usize {
+        self.site_permission_rules.len()
+    }
+
+    pub fn history_count(&self) -> usize {
+        self.history.entries.len()
+    }
+
     pub fn store(&self) -> &BookmarkStore {
         &self.store
     }
@@ -1429,6 +1482,9 @@ impl AutoscapeHost {
                 }
                 ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
                 ShellAppKind::History => format!("浏览历史 {}", page.target.canonical),
+                ShellAppKind::ApeToolTab { ref plugin_id, .. } => {
+                    format!("APE 工具插件 {plugin_id}")
+                }
             })
             .unwrap_or_else(|| "就绪".to_string())
     }
@@ -1481,6 +1537,369 @@ impl AutoscapeHost {
         self.tabs.push(tab);
         self.activate_tab_index(self.tabs.len() - 1);
         id
+    }
+
+    /// PLAN-021：只读访问 APE 宿主。
+    pub fn ape_host(&self) -> &crate::ape_host::AutoscapeApeHost {
+        &self.ape_host
+    }
+
+    /// PLAN-021：可变访问 APE 宿主（安装/授权/撤权/配置等）。
+    pub fn ape_host_mut(&mut self) -> &mut crate::ape_host::AutoscapeApeHost {
+        &mut self.ape_host
+    }
+
+    /// PLAN-024：将 APE 宿主切换到独立 OS 扩展进程模式（Tier 2）。
+    pub fn enable_tier2_extension_host(
+        &mut self,
+        ext_host_exe: PathBuf,
+    ) -> Result<(u64, u32), String> {
+        let mut next =
+            crate::ape_host::AutoscapeApeHost::open_tier2(self.store.root().join("ape"), ext_host_exe)
+                .map_err(|e| e.to_string())?;
+        next.set_host_context("__browser_proxy", self.proxy_manager.status_json());
+        self.ape_host = next;
+        let epoch = self.ape_host.ext_host_epoch().unwrap_or(1);
+        let pid = self
+            .ape_host
+            .ext_host_pid()
+            .ok_or_else(|| "tier-2 extension host missing pid".to_string())?;
+        Ok((epoch, pid))
+    }
+
+    pub fn ape_ext_host_pid(&self) -> Option<u32> {
+        self.ape_host.ext_host_pid()
+    }
+
+    pub fn ape_ext_host_epoch(&self) -> Option<u64> {
+        self.ape_host.ext_host_epoch()
+    }
+
+    pub fn ape_ext_host_alive(&self) -> bool {
+        self.ape_host.ext_host_alive()
+    }
+
+    pub fn restart_ape_extension_host(&mut self) -> Result<(u64, u32), String> {
+        self.ape_host
+            .restart_extension_host()
+            .map_err(|e| e.to_string())
+    }
+
+    /// PLAN-022：只读访问受控代理策略管理器。
+    pub fn proxy_manager(&self) -> &crate::proxy_manager::ProxyManager {
+        &self.proxy_manager
+    }
+
+    fn sync_proxy_to_host_and_webview(&mut self) {
+        self.ape_host
+            .set_host_context("__browser_proxy", self.proxy_manager.status_json());
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::ApplyProxyArgs {
+                    proxy_args: self.proxy_manager.webview2_proxy_args(),
+                });
+        }
+    }
+
+    /// PLAN-022：应用内建代理策略（Direct / System / Fixed / AutoSwitch）。
+    pub fn set_builtin_proxy(
+        &mut self,
+        config: crate::proxy_manager::ProxyConfig,
+    ) -> Result<u64, String> {
+        let rev = self.proxy_manager.apply_builtin(config)?;
+        self.sync_proxy_to_host_and_webview();
+        Ok(rev)
+    }
+
+    /// PLAN-022：撤权 APE 插件，若当前代理策略由其持有则自动回退内建策略。
+    pub fn revoke_ape_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.ape_host
+            .revoke(plugin_id)
+            .map_err(|e| e.to_string())?;
+        if self.proxy_manager.revert_if_owned_by(plugin_id) {
+            self.sync_proxy_to_host_and_webview();
+        }
+        Ok(())
+    }
+
+    /// PLAN-022：卸载 APE 插件，若当前代理策略由其持有则自动回退内建策略。
+    pub fn uninstall_ape_plugin(&mut self, plugin_id: &str) -> Result<(), String> {
+        self.ape_host
+            .uninstall(plugin_id)
+            .map_err(|e| e.to_string())?;
+        if self.proxy_manager.revert_if_owned_by(plugin_id) {
+            self.sync_proxy_to_host_and_webview();
+        }
+        Ok(())
+    }
+
+    fn process_ape_host_action(&mut self, plugin_id: &str, host_action: &serde_json::Value) {
+        let Some(kind) = host_action.get("type").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if kind == "browser.proxy.apply" {
+            if !self
+                .ape_host
+                .has_capability(plugin_id, crate::ape_host::CAP_BROWSER_PROXY)
+            {
+                self.proxy_manager
+                    .record_refusal(plugin_id, "missing capability browser.proxy");
+                return;
+            }
+            let Some(cfg_val) = host_action.get("config") else {
+                self.proxy_manager
+                    .record_refusal(plugin_id, "missing config in browser.proxy.apply");
+                return;
+            };
+            match serde_json::from_value::<crate::proxy_manager::ProxyConfig>(cfg_val.clone()) {
+                Ok(cfg) => {
+                    if self.proxy_manager.apply_from_plugin(plugin_id, cfg).is_ok() {
+                        self.sync_proxy_to_host_and_webview();
+                    }
+                }
+                Err(err) => {
+                    self.proxy_manager.record_refusal(
+                        plugin_id,
+                        format!("invalid ProxyConfig payload: {err}"),
+                    );
+                }
+            }
+        } else if kind == "adp.request" {
+            let method = host_action
+                .get("request")
+                .and_then(|r| r.get("method"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("<missing>")
+                .to_string();
+            if !self
+                .ape_host
+                .has_capability(plugin_id, crate::ape_host::CAP_BROWSER_DEVTOOLS)
+            {
+                self.record_adp_audit(
+                    plugin_id,
+                    &method,
+                    false,
+                    "missing capability browser.devtools",
+                );
+                return;
+            }
+            let Some(req_val) = host_action.get("request") else {
+                self.record_adp_audit(plugin_id, &method, false, "missing request in adp.request");
+                return;
+            };
+            match serde_json::from_value::<crate::adp::AdpRequest>(req_val.clone()) {
+                Ok(req) => {
+                    let resp = crate::adp::execute_adp_request(self, &req);
+                    let accepted = resp.ok;
+                    let reason = if accepted {
+                        "ok".to_string()
+                    } else {
+                        resp.err.clone()
+                    };
+                    if let Ok(val) = serde_json::to_value(&resp) {
+                        self.adp_last_response = val.clone();
+                        self.ape_host.set_host_context("__adp_last", val);
+                    }
+                    self.record_adp_audit(plugin_id, &req.method, accepted, reason);
+                }
+                Err(err) => {
+                    self.record_adp_audit(
+                        plugin_id,
+                        &method,
+                        false,
+                        format!("invalid AdpRequest payload: {err}"),
+                    );
+                }
+            }
+        }
+    }
+
+    fn record_adp_audit(
+        &mut self,
+        actor: &str,
+        method: &str,
+        accepted: bool,
+        reason: impl Into<String>,
+    ) {
+        self.adp_next_seq = self.adp_next_seq.saturating_add(1);
+        self.adp_audit.push(crate::adp::AdpAuditEntry {
+            seq: self.adp_next_seq,
+            actor: actor.to_string(),
+            method: method.to_string(),
+            accepted,
+            reason: reason.into(),
+        });
+    }
+
+    pub fn adp_audit(&self) -> &[crate::adp::AdpAuditEntry] {
+        &self.adp_audit
+    }
+
+    pub fn adp_last_response(&self) -> &serde_json::Value {
+        &self.adp_last_response
+    }
+
+    pub fn adp_execute_builtin(&mut self, req: crate::adp::AdpRequest) -> crate::adp::AdpResponse {
+        let resp = crate::adp::execute_adp_request(self, &req);
+        if let Ok(val) = serde_json::to_value(&resp) {
+            self.adp_last_response = val.clone();
+            self.ape_host.set_host_context("__adp_last", val);
+        }
+        let reason = if resp.ok { "ok".to_string() } else { resp.err.clone() };
+        self.record_adp_audit("builtin", &req.method, resp.ok, reason);
+        resp
+    }
+
+    pub(crate) fn adp_open_webview_devtools(&mut self, tab_id: usize) {
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::OpenDevTools { tab_id });
+        }
+        #[cfg(not(windows))]
+        let _ = tab_id;
+    }
+
+    /// PLAN-023：双内核 DevTools 入口：
+    /// - 传统 WebView2 网页页签 → 呼出 WebView2 原生 Chromium DevTools（补充跨引擎 Proxy/下载上下文）；
+    /// - `app://`/`add://`/内部原生页签 → 收集 ADP 实时快照并可选打开官方 ASE DevTools 原生页签。
+    pub fn open_dual_kernel_devtools(
+        &mut self,
+        devtools_plugin_id: Option<&str>,
+    ) -> Result<crate::adp::DualKernelDevToolsOutcome, String> {
+        let active_is_wv = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        if active_is_wv {
+            let tab_id = self.active_tab().id;
+            let url = self
+                .active_tab()
+                .webview_url
+                .clone()
+                .unwrap_or_else(|| self.active_tab().committed_address().unwrap_or("").to_string());
+            self.adp_open_webview_devtools(tab_id);
+            let proxy_status = self.proxy_manager.status_json();
+            let downloads_count = self.downloads_panel().tasks.len();
+            self.record_adp_audit("dual_kernel", "adp.webview.open_devtools", true, "webview2");
+            return Ok(crate::adp::DualKernelDevToolsOutcome::ChromiumDevTools {
+                tab_id,
+                url,
+                proxy_status,
+                downloads_count,
+            });
+        }
+
+        let elem = self.adp_execute_builtin(crate::adp::AdpRequest {
+            method: "adp.elements.snapshot".into(),
+            tab_id: None,
+            params: serde_json::Value::Null,
+        });
+        let (tab_index, ape_tab_id) = if let Some(pid) = devtools_plugin_id {
+            if !self
+                .ape_host
+                .has_capability(pid, crate::ape_host::CAP_BROWSER_DEVTOOLS)
+            {
+                return Err(format!("plugin `{pid}` lacks capability browser.devtools"));
+            }
+            let init = serde_json::to_value(&elem).unwrap_or(serde_json::Value::Null);
+            let (idx, tid) = self.open_ape_tool_tab(pid, "devtools", init)?;
+            (Some(idx), Some(tid))
+        } else {
+            (None, None)
+        };
+        Ok(crate::adp::DualKernelDevToolsOutcome::NativeAdp {
+            tab_index,
+            ape_tab_id,
+            snapshot: elem,
+        })
+    }
+
+    /// PLAN-021：打开一个原生 APE 工具页签（同一插件可多次打开，彼此视图与状态独立）。
+    pub fn open_ape_tool_tab(
+        &mut self,
+        plugin_id: &str,
+        tab_type: &str,
+        initial_state: serde_json::Value,
+    ) -> Result<(usize, String), String> {
+        let snap = self
+            .ape_host
+            .open_tool_tab(plugin_id, tab_type, initial_state)
+            .map_err(|e| e.to_string())?;
+        if let Some(action) = snap.host_action.as_ref() {
+            self.process_ape_host_action(plugin_id, action);
+        }
+        let ape_tab_id = snap.tab_id.clone();
+        let canonical = format!("ape://{plugin_id}/{tab_type}#{ape_tab_id}");
+        let mut tab = ShellTab::new_gallery(self.next_tab_id);
+        self.next_tab_id += 1;
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: format!("{plugin_id}.{tab_type}"),
+                display: snap.title.clone(),
+                canonical: canonical.clone(),
+                kind: ShellAppKind::ApeToolTab {
+                    plugin_id: plugin_id.to_string(),
+                    tab_type: tab_type.to_string(),
+                    ape_tab_id: ape_tab_id.clone(),
+                },
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: None,
+        });
+        tab.history.push(HistoryEntry {
+            address: canonical,
+            title: snap.title,
+            route: HistoryRoute::App,
+        });
+        tab.cursor = 0;
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        self.activate_tab_index(idx);
+        Ok((idx, ape_tab_id))
+    }
+
+    /// PLAN-021：向指定 APE 工具页签异步派发事件，立即返回新 `request_gen`。
+    pub fn dispatch_ape_tab_event(
+        &mut self,
+        ape_tab_id: &str,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> Result<u64, String> {
+        self.ape_host
+            .dispatch_tab_event(ape_tab_id, action, payload)
+            .map_err(|e| e.to_string())
+    }
+
+    /// PLAN-021 / PLAN-022：排空后台 APE 工作线程完成的更新、处理受控 `host_action` 并同步页签标题。
+    pub fn poll_ape_updates(&mut self) -> usize {
+        let updates = self.ape_host.poll_completed_updates();
+        let count = updates.len();
+        for upd in updates {
+            if let Some(action) = upd.host_action.as_ref() {
+                self.process_ape_host_action(&upd.plugin_id, action);
+            }
+            for tab in &mut self.tabs {
+                let matches = matches!(
+                    tab.committed.as_ref().map(|p| &p.target.kind),
+                    Some(ShellAppKind::ApeToolTab { ape_tab_id, .. }) if ape_tab_id == &upd.tab_id
+                );
+                if matches {
+                    if let Some(snap) = self.ape_host.tab_snapshot(&upd.tab_id) {
+                        if let Some(page) = tab.committed.as_mut() {
+                            page.target.display = snap.title.clone();
+                        }
+                        if let Some(entry) = tab.history.get_mut(tab.cursor) {
+                            entry.title = snap.title;
+                        }
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// 新建页签（PLAN-010：默认打开 `about:blank` 空白页；零 guest / 零 WebView2）。
@@ -1606,9 +2025,14 @@ impl AutoscapeHost {
                 outcome: "pending navigation invalidated by tab close".to_string(),
             });
         }
-        if let Some(session) = tab.committed.and_then(|page| page.session) {
-            if let Err(error) = self.sessions.close_session(session) {
-                self.errors.push(format!("close tab: {error}"));
+        if let Some(committed) = tab.committed {
+            if let Some(session) = committed.session {
+                if let Err(error) = self.sessions.close_session(session) {
+                    self.errors.push(format!("close tab: {error}"));
+                }
+            }
+            if let ShellAppKind::ApeToolTab { ape_tab_id, .. } = committed.target.kind {
+                self.ape_host.close_tool_tab(&ape_tab_id);
             }
         }
         #[cfg(windows)]
@@ -1767,7 +2191,10 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
-            ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History => (None, None, false),
+            ShellAppKind::Gallery
+            | ShellAppKind::Blank
+            | ShellAppKind::History
+            | ShellAppKind::ApeToolTab { .. } => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
                     let worker = self
@@ -1909,7 +2336,12 @@ impl AutoscapeHost {
                 tab.cursor = tab.history.len() - 1;
                 // PLAN-014：本地应用/Gallery 成功访问计入全局历史；
                 // about:blank 与历史页本身不生成记录。
-                if visit && !matches!(target.kind, ShellAppKind::Blank | ShellAppKind::History) {
+                if visit
+                    && !matches!(
+                        target.kind,
+                        ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::ApeToolTab { .. }
+                    )
+                {
                     let display = if matches!(target.kind, ShellAppKind::Gallery) {
                         "gallery"
                     } else {
@@ -2522,6 +2954,11 @@ impl AutoscapeHost {
             ShellAppKind::History => {
                 let message = "favorite refused: cannot bookmark the history page".to_string();
                 self.log("favorite", SHELL_ADDRESS_HISTORY, message.clone());
+                return Err(message);
+            }
+            ShellAppKind::ApeToolTab { .. } => {
+                let message = "favorite refused: cannot bookmark an APE tool tab".to_string();
+                self.log("favorite", &page.target.canonical, message.clone());
                 return Err(message);
             }
         };
@@ -3242,6 +3679,7 @@ impl AutoscapeHost {
         }
         self.drain_web_events();
         self.drain_add_events();
+        self.poll_ape_updates();
         #[cfg(windows)]
         {
             let narrow =
@@ -4010,8 +4448,12 @@ impl AutoscapeHost {
                 ShellAppKind::Gallery
                 | ShellAppKind::Blank
                 | ShellAppKind::History
+                | ShellAppKind::ApeToolTab { .. }
                 | ShellAppKind::Node { .. } => HistoryRoute::App,
             });
+        if matches!(page.target.kind, ShellAppKind::ApeToolTab { .. }) {
+            return None;
+        }
         Some(crate::session_store::SavedTab {
             address: page.target.canonical.clone(),
             title: tab.title().to_string(),
@@ -4433,6 +4875,7 @@ impl AutoscapeHost {
                     ShellAppKind::WebView => serde_json::json!("webview"),
                     ShellAppKind::Blank => serde_json::json!("blank"),
                     ShellAppKind::History => serde_json::json!("history"),
+                    ShellAppKind::ApeToolTab { .. } => serde_json::json!("ape_tool"),
                 },
             })).collect::<Vec<_>>(),
             "web_in_flight": self.web_in_flight(),
@@ -4589,6 +5032,7 @@ pub enum ShellMsg {
     PreviewSource(String, usize),
     ClosePreview,
     Package(NodeDesktopMsg),
+    ApeTabAction { ape_tab_id: String, action: String },
     ShellTick,
 }
 
@@ -4700,6 +5144,11 @@ impl Component for AutoscapeWindow {
             ShellMsg::Package(message) => {
                 let _ = with_shell_host(|h| h.package_message(message));
             }
+            ShellMsg::ApeTabAction { ape_tab_id, action } => {
+                let _ = with_shell_host(|h| {
+                    h.dispatch_ape_tab_event(&ape_tab_id, &action, serde_json::json!({}))
+                });
+            }
             ShellMsg::ShellTick => {
                 let _ = with_shell_host(|h| h.step());
             }
@@ -4786,6 +5235,15 @@ impl Component for AutoscapeWindow {
                 h.active_tab().preview_error.clone(),
                 h.catalog().to_vec(),
                 h.catalog_filter().to_string(),
+                h.active_tab()
+                    .committed
+                    .as_ref()
+                    .and_then(|p| match &p.target.kind {
+                        ShellAppKind::ApeToolTab { ape_tab_id, .. } => {
+                            h.ape_host().tab_snapshot(ape_tab_id)
+                        }
+                        _ => None,
+                    }),
             )
         });
         let Some((
@@ -4805,6 +5263,7 @@ impl Component for AutoscapeWindow {
             preview_error,
             catalog,
             catalog_filter,
+            ape_tab_snapshot,
         )) = snapshot
         else {
             return View::col()
@@ -5130,6 +5589,24 @@ impl Component for AutoscapeWindow {
                 ));
             content = content.child(row.build());
             content = content.child(gallery_index(&catalog, &catalog_filter));
+        } else if let Some(ape_snap) = ape_tab_snapshot {
+            let mut panel = View::col().spacing(6).padding(12);
+            if !ape_snap.ok && !ape_snap.err.is_empty() {
+                panel = panel.child(View::text_styled(
+                    format!("APE 工具插件异常（已保留上一正常帧）: {}", ape_snap.err),
+                    "text-destructive",
+                ));
+            }
+            if let Some(node) = ape_snap.view.as_ref() {
+                let tid = ape_snap.tab_id.clone();
+                panel = panel.child(crate::ape_host::project_ui_node_to_view(node, &|act| {
+                    ShellMsg::ApeTabAction {
+                        ape_tab_id: tid.clone(),
+                        action: act.to_string(),
+                    }
+                }));
+            }
+            content = content.child(panel.build());
         } else if committed_address.is_some() {
             content = content.child(gallery_index(&catalog, &catalog_filter));
         } else {

@@ -1,7 +1,7 @@
 # AutoScape 扩展体系（APE 宿主）与双内核 DevTools 设计
 
 > **日期**：2026-12-04 · **状态**：设计基线（待 AutoScape 仓单独立项实施）
-> **ASE 关联**：[Design 31](../31-autoscape-autoweb.md) · [AutoScape 浏览器外壳](browser-shell.md) · [AutoWeb 访问协议](autoweb-service-protocol.md) · [ASE 实施路线](../strategy/ase-m0-delivery-roadmap.md) · [PLAN-020 代理可行性](../../plans/020-browser-proxy-feasibility.md) · [PLAN-007 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md)
+> **ASE 关联**：[Design 31](../31-autoscape-autoweb.md) · [AutoScape 浏览器外壳](browser-shell.md) · [AutoWeb 访问协议](autoweb-service-protocol.md) · [ASE 实施路线](../strategy/ase-m0-delivery-roadmap.md) · [PLAN-020 代理可行性](../../plans/archived/020-browser-proxy-feasibility.md) · [PLAN-021 APE Phase 1](../../plans/archived/021-autoscape-ape-host-phase1.md) · [PLAN-007 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md)
 > **APE 上游指针**：[Design 70 · Auto Plugin Engine (APE)](../../../../auto-lang/docs/design/70-auto-plugin-engine.md) · [APE 交付路线图](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) · [APE 宿主规范](../../../../auto-lang/docs/specs/ace-migration/ape-host.md) · [PLAN-1227 APE 产品级最后一公里闭环](../../../../auto-lang/docs/plans/archive/1227-ape-product-last-mile-e2e.md)
 
 ---
@@ -52,7 +52,7 @@ AutoScape（ASE 产品外壳）是原生多内核浏览器：同时承载原生 
 
 ## 4. 标杆场景一：Proxy（内建底座与 APE 工具插件分层）
 
-- [PLAN-020（Windows 内建代理与自动切换可行性）](../../plans/020-browser-proxy-feasibility.md) **不以 APE 为前置**：先在独立窗实证 WebView2 的 PAC/网络栈应用、同 UDF 复用与断线语义，并将底层能力收敛为受控宿主原语 **`browser.proxy`**。
+- [PLAN-020（Windows 内建代理与自动切换可行性）](../../plans/archived/020-browser-proxy-feasibility.md) **已完成并归档**：实证 WebView2 的 PAC/网络栈应用、同 UDF 复用与断线语义，并将底层能力收敛为受控宿主原语 **`browser.proxy`**。
 - **产品分工**：
   - **内建基础代理**：直连、跟随系统、手动命名 SOCKS5/HTTP 代理直接作为 AutoScape 内建基础能力开箱即用；
   - **APE Proxy 工具插件**：规则订阅导入、域名自动分流规则集、工具栏快切弹层与调试视图（ZeroOmega 形态）以 APE 插件接入 `browser.proxy` 权限与 `ui.panel/v1` / `ui.status/v1`。若插件规则脚本异常或超预算，AV 拦截故障，宿主维持上一份已生效网络策略不掉线。
@@ -82,7 +82,7 @@ ASE DevTools 对标 Chrome DevTools 的全栈诊断心智，但采用**双内核
 
 具体实施计划将在 `auto-scape/docs/plans/` 下按需独立编号立项（`PLAN-021+`）并由独立 Agent 执行：
 
-1. **Phase 1 · ASE 接入 APE 宿主 + 双原生工具页签最小切片**：接入 `auto-ape` 宿主（复用 [APE 宿主规范](../../../../auto-lang/docs/specs/ace-migration/ape-host.md) 通用宿主 SDK），落地三层解耦与异步消息边界，并用同一插件打开两个原生工具页签实证状态独立、设置共享、关闭回收与超预算故障隔离。
-2. **Phase 2 · `browser.proxy` 原语（衔接 PLAN-020）+ 首个实用 APE Proxy 插件**：在 [PLAN-020](../../plans/020-browser-proxy-feasibility.md) 实证完成后抽象 `browser.proxy` 宿主原语，验证 APE 插件驱动代理切换与分流规则。
-3. **Phase 3 · ADP 调试协议 + 双内核 ASE DevTools 插件**：分批接通 `VTree / State / Console / Network / Profiler / AppRealm` ADP 观测口与 WebView2 DevTools 桥接，交付官方 ASE DevTools APE 插件。
-4. **Phase 4 · 硬崩溃进程隔离与 `app://` 纯 ABC 远程挂载**：视产品边界需要，分别验证共享 Extension Host / 单页 `app://` 独立进程故障隔离原型，以及补齐 [PLAN-007](../../plans/archived/007-remote-app-package-feasibility.md) 记录的 ACE→AGE 纯 ABC 公开接缝。
+1. **Phase 1 · ASE 接入 APE 宿主 + 双原生工具页签最小切片（[PLAN-021](../../plans/archived/021-autoscape-ape-host-phase1.md)，已归档）**：已接入 `auto-ape` 宿主，落地三层解耦与后台 AV 异步消息边界，并通过 `autoscape_ape_host_phase1` 实证同插件双原生工具页签状态独立、设置共享、单页回收与超预算故障隔离。
+2. **Phase 2 · `browser.proxy` 原语（衔接 [PLAN-020](../../plans/archived/020-browser-proxy-feasibility.md)）+ 首个实用 APE Proxy 插件（[PLAN-022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)，已归档）**：已交付 `ProxyManager`/`LocalPacServer` 宿主原语与 `"browser.proxy"` 权限门控，并在真实 WebView2 上实证 APE Proxy 插件分流与同 UDF 切换。
+3. **Phase 3 · ADP 调试协议 + 双内核 ASE DevTools 插件（[PLAN-023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)，已归档）**：已交付 `adp/v1` 六大观测域、`"browser.devtools"` 权限门控、双内核 `open_dual_kernel_devtools` 路由与 WebView2 `OpenDevToolsWindow()` 桥接。
+4. **Phase 4 · 硬崩溃进程隔离与 `app://` 纯 ABC 远程挂载（[PLAN-024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)，已归档）**：已交付 `auto-scape --ape-ext-host` Tier 2 独立扩展宿主进程（强杀隔离、保留 `last_good_view` 与递增 `epoch` 重启恢复），并打通 [PLAN-007](../../plans/archived/007-remote-app-package-feasibility.md) 记录的 ACE→AGE 纯 ABC 零源码编译挂载接缝（`ComponentEventSessionProgram::from_abc_bundle` + `NodeDesktopBridge::load_bytecode`）。Phase 1–4 全部完成。

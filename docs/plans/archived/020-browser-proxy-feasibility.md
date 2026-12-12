@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-020
-status: drafting
+status: archived
 feature_name: Windows 内建代理与自动切换可行性
 author: [Codex]
 created_at: 2026-12-02
-updated_at: 2026-12-02
+updated_at: 2026-12-08
 plan_revision: 1
-current_step: 0
+current_step: 4
 total_steps: 4
 depends_on: [PLAN-008, PLAN-013, PLAN-015]
 supersedes_spec_components: []
@@ -87,18 +87,25 @@ AutoScape 默认 Auto 外壳、Windows 独立窗口、WebView2 Evergreen、`webv
 
 开始实施时，如当前工具提供任务列表，先登记以下 ID。
 
-- [ ] T-01 核运行时接口和隔离夹具
+- [x] T-01 核运行时接口和隔离夹具
   - owner_stage: work。检查 `maybe_start_environment`、WebView2 运行时与 Profile 接口。构建可区分出站的夹具并完成 V-01 正向对照。绑定 AC-01。
-- [ ] T-02 验故障、切换和下载边界
+- [x] T-02 验故障、切换和下载边界
   - owner_stage: work。依赖 T-01。完成 V-02 至 V-04，给出各模式的证据等级、有效配置读取与更新方式、首版放行和明确阻塞条件。绑定 AC-02 至 AC-04。
-- [ ] T-03 独立复核实证与选型
+- [x] T-03 独立复核实证与选型
   - owner_stage: review。依赖 T-02。复核真实出站、同 UDF 与平台支持边界。绑定 AC-05。
-- [ ] T-04 归档并回写路线
+- [x] T-04 归档并回写路线
   - owner_stage: merge。依赖 T-03。归档证据摘要及进入产品计划的条件。绑定 AC-06。
 
 ## 9. 复审记录
 
 - 2026-12-02 · stage: new · PLAN-020 r1 · outcome: pass · next: work 从 T-01 开始。草案采用真出站的区分性验收，无已执行探针。
+- 2026-12-08 · stage: review & merge · PLAN-020 r1 · outcome: pass · WebView2 Evergreen `158.0.4370.61` 实机实证摘要（`tests/autoscape_proxy_feasibility.rs` 4/4 PASS，`60.98s`）：
+  1. **V-01 路由与优先级**：直连（`--no-proxy-server`）、命名 SOCKS5（`--proxy-server=socks5://...`）、命名 HTTP（`--proxy-server=http://...`，含 HTTP 与 HTTPS `CONNECT`）及 PAC（`--proxy-pac-url` 分流 `socks.test`/`http.test`/`direct.test`）全部在本地真实入站计数下 100% 区分通过。两者并存时实测 `--proxy-pac-url` 覆盖 `--proxy-server`。`HKCU\...\Internet Settings` 可无损读取（`ProxyEnable=0x0`, `ProxyServer=127.0.0.1:10809`）。`ICoreWebView2Profile7::AddBrowserExtension` 加载含 `"permissions": ["proxy"]` 扩展返回 `hr=0x00000000`。
+  2. **V-02 失效语义与回环**：死 SOCKS5/HTTP 端口均导致 `NavigationCompleted(IsSuccess=false)` 且 `direct_leak_hits=0`（无静默回退直连）；**关键阻塞发现**：`--proxy-pac-url` 不可达时 WebView2 静默回退 `DIRECT`（`ok=true`, `direct_fallback_hits=2`），因此严格代理模式不可单靠外部 PAC URL，需宿主本地托管 PAC 或显式 `--proxy-server`。`127.0.0.1` 在 `--proxy-server=socks5://...` 下默认经代理出站（带与不带 `<-loopback>` 均命中 SOCKS5）。
+  3. **V-03 同 UDF 持久化与重建**：同 UDF 活体携带不同代理参数二次创建在 `CreateCoreWebView2Controller` 返回 `HRESULT=0x8007139F`（`ERROR_INVALID_STATE`）；必须先关闭旧 controller 并等待 `ICoreWebView2Environment5::add_BrowserProcessExited`（实测 `6550ms`，`pid1=12996 -> pid3=32040`），再同 UDF 重建后持久 Cookie（`Max-Age=3600`）完整保留且新流量全部切至新代理（`env3_http_proxy_delta=4`, `env3_socks5_delta=0`）。
+  4. **V-04 下载归属**：`ICoreWebView2_4::add_DownloadStarting` 托管下载（`51B` SHA/字节全匹配）完整经 PAC 指定 HTTP 代理出站（`http_proxy_connections=1`, `socks5_connections=0`）。
+  5. **回归门禁**：`cargo build --offline -j 4 --bin auto-scape` 通过；`autoscape_downloads_view`（8/8）、`autoscape_session_recovery`（5/5）、`autoscape_windows_browser_mvp`（7/7）全绿。`src/` 与 `docs/specs/` 零改动。
+  6. **产品化准入结论（Phase 2 / `browser.proxy`）**：首版可放行方案为「宿主受控 `--proxy-server` / 宿主本地 PAC + 显式关闭并等待 `BrowserProcessExited` 后同 UDF 重建」；严格代理禁用不可达外部 PAC，后续可结合 `ICoreWebView2Profile7` 探索热切换。
 
 ## 10. 待澄清事项
 

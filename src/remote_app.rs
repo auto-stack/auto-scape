@@ -11,10 +11,14 @@
 //!   处缺失的公开接缝（不回落源码，不伪装通过）。
 
 use crate::browser_shell::{resolve_address, ResolvedTarget, ShellApp};
-use ace_av::component_event_sessions::ComponentEventSessionProgram;
+use ace_av::component_event_sessions::{
+    ComponentEventBytecodeBundle, ComponentEventSessionProgram,
+};
 use ace_av::wire::WireCodec;
 use ace_core::source::age_h0::LegacyWidgetAlias;
-use auto_ui_runtime::ui::ace_node_desktop::NodeDesktopBridge;
+use auto_ui_runtime::ui::ace_node_desktop::{
+    export_bytecode_view_descriptor, BytecodeViewDescriptor, NodeDesktopBridge,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -25,6 +29,7 @@ use std::time::Duration;
 pub const DEFAULT_ACE_PROFILE: &str = "av.core-i32/2";
 pub const DEFAULT_AGE_SCHEMA: &str = "age.component/1";
 pub const BYTECODE_FORMAT_VERSION: &str = "ace.avab-unit-bundle/1";
+pub const BYTECODE_MOUNT_FORMAT_VERSION: &str = "ace.avab.v2";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemotePublisherEntry {
@@ -124,6 +129,15 @@ pub struct AceBytecodeBundle {
     pub format_version: String,
     pub entry_module: String,
     pub units: Vec<AceBytecodeUnit>,
+}
+
+/// PLAN-024: 可直接挂载完整 `NodeDesktopBridge` 会话的纯 ABC 远程应用包（零 `.at` 源码）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AceRemoteAppBundle {
+    pub format_version: String,
+    pub entry_module: String,
+    pub program: ComponentEventBytecodeBundle,
+    pub view: BytecodeViewDescriptor,
 }
 
 #[derive(Clone, Debug)]
@@ -628,6 +642,100 @@ impl RemoteAppSlot {
         Ok(audit)
     }
 
+    /// PLAN-024：从已下载校验的 `AceRemoteAppBundle`（`ace.avab.v2`）零源码编译直接挂载
+    /// 真实 `NodeDesktopBridge` 会话（`mounted_ok = true`、`source_compiles = 0`）。
+    pub fn install_and_mount_bytecode(
+        &mut self,
+        expected_gen: u64,
+        manifest: &RemoteAppManifest,
+        bundle_bytes: &[u8],
+        artifact_sha256: &str,
+        route: &RemoteAppRoute,
+    ) -> Result<RemoteAppAuditRecord, RemoteAppRefusal> {
+        if manifest.artifact_kind != ArtifactKind::AceBytecode {
+            return Err(RemoteAppRefusal::IncompatibleRuntime(
+                "install_and_mount_bytecode requires AceBytecode artifact".to_string(),
+            ));
+        }
+        if self.generation.load(Ordering::Relaxed) != expected_gen {
+            return Err(RemoteAppRefusal::StaleGeneration(format!(
+                "stale generation {expected_gen} before bytecode decode"
+            )));
+        }
+        let bundle: AceRemoteAppBundle = serde_json::from_slice(bundle_bytes).map_err(|e| {
+            RemoteAppRefusal::BytecodeVerifyFailed(format!("decode remote ABC bundle: {e}"))
+        })?;
+        if bundle.format_version != BYTECODE_MOUNT_FORMAT_VERSION {
+            return Err(RemoteAppRefusal::IncompatibleRuntime(format!(
+                "unsupported remote ABC bundle format {:?}",
+                bundle.format_version
+            )));
+        }
+        let program = ComponentEventSessionProgram::from_abc_bundle(&bundle.program)
+            .map_err(RemoteAppRefusal::BytecodeVerifyFailed)?;
+        let mut bridge = NodeDesktopBridge::load_bytecode(
+            program,
+            &bundle.view,
+            &bundle.entry_module,
+            1,
+        )
+        .map_err(RemoteAppRefusal::ExecutionOrMountFailed)?;
+        if self.generation.load(Ordering::Relaxed) != expected_gen {
+            return Err(RemoteAppRefusal::StaleGeneration(format!(
+                "stale generation {expected_gen} before bytecode open"
+            )));
+        }
+        let ui_session = bridge
+            .open()
+            .map_err(RemoteAppRefusal::ExecutionOrMountFailed)?;
+
+        let cache_dir = self
+            .remote_cache_root
+            .join(manifest.app_id.replace('/', "_"))
+            .join(&manifest.version);
+        std::fs::create_dir_all(&cache_dir).map_err(|e| {
+            RemoteAppRefusal::ExecutionOrMountFailed(format!("create remote cache dir: {e}"))
+        })?;
+        std::fs::write(cache_dir.join("bundle.avab.json"), bundle_bytes).map_err(|e| {
+            RemoteAppRefusal::ExecutionOrMountFailed(format!("write remote cache bytecode: {e}"))
+        })?;
+
+        if let Some(mut old) = self.active.take() {
+            let _ = old.bridge.close_session();
+        }
+        let audit = RemoteAppAuditRecord {
+            https_origin: route.https_origin.clone(),
+            publisher: manifest.publisher.clone(),
+            app_id: manifest.app_id.clone(),
+            version: manifest.version.clone(),
+            artifact_kind: ArtifactKind::AceBytecode,
+            artifact_sha256: artifact_sha256.to_string(),
+            public_api_used: vec![
+                "ace_av::component_event_sessions::ComponentEventSessionProgram::from_abc_bundle"
+                    .to_string(),
+                "auto_ui_runtime::ui::ace_node_desktop::NodeDesktopBridge::load_bytecode"
+                    .to_string(),
+                "NodeDesktopBridge::open".to_string(),
+            ],
+            download_ok: true,
+            integrity_ok: true,
+            publisher_ok: true,
+            compat_ok: true,
+            mounted_ok: true,
+            source_compiles: 0,
+            outcome: "mounted_bytecode".to_string(),
+        };
+        self.active = Some(ActiveRemoteSession {
+            app_id: manifest.app_id.clone(),
+            version: manifest.version.clone(),
+            artifact_sha256: artifact_sha256.to_string(),
+            ui_session,
+            bridge,
+            audit: audit.clone(),
+        });
+        Ok(audit)
+    }
+
     pub fn close_active(&mut self) -> Result<Option<i32>, String> {
         let Some(mut session) = self.active.take() else {
             return Ok(None);
@@ -637,6 +745,23 @@ impl RemoteAppSlot {
         drop(session);
         Ok(Some(ui_session))
     }
+}
+
+/// Producer：从 Auto 源码编译并导出可零源码编译挂载的纯 ABC 远程应用包（`ace.avab.v2`）。
+pub fn produce_remote_abc_app_bundle(
+    src: &str,
+    module_path: &str,
+) -> Result<AceRemoteAppBundle, String> {
+    let compiled =
+        ComponentEventSessionProgram::compile(src, module_path, LegacyWidgetAlias::Reject)?;
+    let program = compiled.to_abc_bundle()?;
+    let view = export_bytecode_view_descriptor(src)?;
+    Ok(AceRemoteAppBundle {
+        format_version: BYTECODE_MOUNT_FORMAT_VERSION.to_string(),
+        entry_module: module_path.to_string(),
+        program,
+        view,
+    })
 }
 
 /// Producer：从 Auto 源码编译并编码真实 `AVAB` v2 字节码单元包。
