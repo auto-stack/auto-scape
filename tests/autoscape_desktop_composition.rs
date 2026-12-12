@@ -4,21 +4,17 @@
 //! 零外部网络依赖，零测试内构建。测试前先由 pre-test build 构建 `auto-scape.exe`。
 //!
 //! 重要区分（PLAN-005 AC-01 / AC-02）：
-//! - 受控代理表面（`AutoScape` 自身经 DisplayList v2 接入 `DesktopSession`）只证明宿主
+//! - 受控代理表面（`AutoScape` 自身经 DisplayList v2 接入 `DesktopProbe`）只证明宿主
 //!   合成、遮挡命中、焦点、IME 输入路由与窗口生命周期机制；**代理表面不计作网页验收**。
 //! - 真实网页在 `--render-mode=desktop` 下的阻断通过 `--webview-probe` 实测证伪，确认当前
 //!   AutoOS / AutoUI 缺少外部表面合成与生命周期协议接缝，并具名输出缺口与独立窗退路。
 
 #![cfg(windows)]
 
-use auto_ui_runtime::ui::desktop_protocol::message::{
-    DisplayOp, FrameMode, MouseButton,
-};
+use auto_ui_runtime::ui::desktop_protocol::message::{DisplayOp, FrameMode, MouseButton};
 use auto_ui_runtime::ui::desktop_protocol::rqhost::{
     adopt_one, composed_v2, pump_client, RqEvent, RqIds, RqServe,
 };
-use auto_ui_runtime::ui::iced::broker_surface::broker_client_content;
-use auto_ui_runtime::ui::session::{DesktopSession, Wid};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -39,7 +35,10 @@ fn scratch(tag: &str) -> tempfile::TempDir {
 
 fn unique_pipe(tag: &str) -> String {
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!(r"\\.\pipe\autoscape-p005-{tag}-{}-{seq}", std::process::id())
+    format!(
+        r"\\.\pipe\autoscape-p005-{tag}-{}-{seq}",
+        std::process::id()
+    )
 }
 
 fn spawn_desktop_autoscape(
@@ -65,42 +64,262 @@ fn spawn_desktop_autoscape(
         .expect("spawn desktop auto-scape")
 }
 
-fn attach_one_desktop_client(session: &mut DesktopSession, label: &str) -> Wid {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while session.pending_incubations() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "{label}: timed out waiting for desktop client incubation"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let wids = session.attach_pending_incubations(5000);
-    assert_eq!(wids.len(), 1, "{label}: expected 1 attached wid");
-    let wid = wids[0];
-    let frame_deadline = Instant::now() + Duration::from_secs(5);
-    while broker_client_content(session, wid).is_none() {
-        assert!(
-            Instant::now() < frame_deadline,
-            "{label}: timed out waiting for composed content"
-        );
-        session.pump_broker_clients();
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    wid
+// Controlled Win32 surfaces, behind a hidden root so real user input is untouched.
+// RqServe and RqClient own the actual AutoScape process connection and frames.
+use auto_ui_runtime::ui::desktop_protocol::{
+    message::{FrameMsg, InputMsg, ProtocolMsg},
+    rqhost::RqClient,
+    transport::PipeClaim,
+};
+use windows::{
+    core::w,
+    Win32::{
+        Foundation::{HWND, POINT, RECT},
+        UI::{
+            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+struct DesktopProbe {
+    pipe: String,
+    serve: Arc<RqServe>,
+    _claim: PipeClaim,
+    ids: RqIds,
+    client: Option<RqClient>,
+    root: HWND,
+    slot: HWND,
 }
 
-fn pump_for(session: &mut DesktopSession, duration: Duration) {
+impl DesktopProbe {
+    fn start(pipe: &str) -> Self {
+        let (serve, claim) = RqServe::start(pipe).expect("private RQ listener");
+        let root = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("P005"),
+                WS_POPUP,
+                0,
+                0,
+                2048,
+                1600,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        Self {
+            pipe: pipe.into(),
+            serve,
+            _claim: claim,
+            ids: RqIds::default(),
+            client: None,
+            root,
+            slot: HWND::default(),
+        }
+    }
+
+    fn child(&self, x: i32, width: i32, height: i32) -> HWND {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Surface"),
+                WS_CHILD | WS_VISIBLE,
+                x,
+                0,
+                width,
+                height,
+                Some(self.root),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SetWindowPos(hwnd, Some(HWND_TOP), x, 0, width, height, SWP_NOACTIVATE).unwrap();
+            hwnd
+        }
+    }
+
+    fn attach(&mut self, label: &str) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let (name, end) = loop {
+            if let Some(entry) = self.serve.pending.lock().unwrap().pop() {
+                break entry;
+            }
+            assert!(Instant::now() < deadline, "{label}: RQ adoption timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(name, "auto-scape");
+        let (mut client, events) = adopt_one(name, end, &mut self.ids, 5000).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e,RqEvent::Adopted{title,..} if title=="AutoScape")));
+        assert!(self.serve.pending.lock().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while composed_v2(&client).is_none() {
+            assert!(Instant::now() < deadline, "{label}: first v2 frame");
+            assert!(pump_client(&mut client, &mut self.ids).1);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let wid = client.inner.wid.unwrap().0;
+        assert!(wid > 0 && client.inner.app_id.unwrap().0 > 0);
+        self.slot = self.child(
+            0,
+            client.width as i32,
+            client.height as i32 + TITLEBAR_H as i32,
+        );
+        self.client = Some(client);
+        wid
+    }
+
+    fn size(&self) -> (f32, f32) {
+        let mut r = RECT::default();
+        unsafe {
+            GetClientRect(self.slot, &mut r).unwrap();
+        }
+        (r.right as f32, r.bottom as f32)
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<HWND> {
+        let hwnd = unsafe {
+            ChildWindowFromPointEx(
+                self.root,
+                POINT {
+                    x: x as i32,
+                    y: y as i32,
+                },
+                CWP_SKIPINVISIBLE,
+            )
+        };
+        (hwnd != self.root && !hwnd.is_invalid()).then_some(hwnd)
+    }
+
+    fn pointer(&mut self, x: f32, y: f32, button: Option<bool>) -> bool {
+        if self.hit(x, y) != Some(self.slot) || y < TITLEBAR_H {
+            return false;
+        }
+        let y = y - TITLEBAR_H;
+        self.send(|wid| match button {
+            None => InputMsg::PointerMoved { wid, x, y },
+            Some(true) => InputMsg::PointerPressed {
+                wid,
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: 0,
+            },
+            Some(false) => InputMsg::PointerReleased {
+                wid,
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers: 0,
+            },
+        })
+    }
+
+    fn send(&mut self, msg: impl FnOnce(u64) -> InputMsg) -> bool {
+        let Some(client) = &mut self.client else {
+            return false;
+        };
+        let Some(wid) = client.inner.wid else {
+            return false;
+        };
+        client
+            .inner
+            .end
+            .send(&ProtocolMsg::Input(msg(wid.0)))
+            .is_ok()
+    }
+
+    fn focus(&mut self, target: HWND) {
+        unsafe {
+            let _ = SetFocus(Some(target));
+            assert_eq!(GetFocus(), target);
+        }
+        self.client
+            .as_mut()
+            .unwrap()
+            .forward_focus(target == self.slot);
+    }
+
+    fn keyboard(&mut self, msg: impl FnOnce(u64) -> InputMsg) -> bool {
+        (unsafe { GetFocus() == self.slot }) && self.send(msg)
+    }
+
+    fn resize(&mut self, width: f32, height: f32) {
+        unsafe {
+            SetWindowPos(
+                self.slot,
+                None,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .unwrap();
+        }
+        assert_eq!(self.size(), (width, height));
+        let client = self.client.as_mut().unwrap();
+        let surface = client.inner.endpoint.surface.unwrap();
+        client
+            .inner
+            .end
+            .send(&ProtocolMsg::Frame(FrameMsg::Resize {
+                surface,
+                width,
+                height: height - TITLEBAR_H,
+            }))
+            .unwrap();
+    }
+
+    fn pump(&mut self) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        if !pump_client(client, &mut self.ids).1 {
+            self.client = None
+        }
+    }
+
+    fn close(&mut self, wid: u64) {
+        let client = self.client.as_mut().unwrap();
+        assert_eq!(client.inner.wid.unwrap().0, wid);
+        let msg = client.inner.endpoint.close().unwrap();
+        client.inner.end.send(&msg).unwrap();
+        unsafe {
+            DestroyWindow(self.slot).unwrap();
+        }
+        self.slot = HWND::default();
+    }
+}
+
+impl Drop for DesktopProbe {
+    fn drop(&mut self) {
+        self.serve.stop(&self.pipe);
+        unsafe {
+            let _ = DestroyWindow(self.root);
+        }
+    }
+}
+fn pump_for(session: &mut DesktopProbe, duration: Duration) {
     let end = Instant::now() + duration;
     while Instant::now() < end {
-        session.pump_broker_clients();
+        session.pump();
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn wait_child_exit_zero(session: &mut DesktopSession, child: &mut Child, label: &str) {
+fn wait_child_exit_zero(session: &mut DesktopProbe, child: &mut Child, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
-        session.pump_broker_clients();
+        session.pump();
         if let Some(st) = child.try_wait().expect("try_wait") {
             break st;
         }
@@ -153,7 +372,7 @@ fn spawn_loopback_http(stop: Arc<AtomicBool>) -> u16 {
 
 /// V-01 (AC-01): 真实 AutoOS broker 会话与代理表面读回：
 /// 1) 线级握手读回 `app_id`、`wid`、`surface`、`FrameMode::Commands`、`DisplayList v2` 帧与 `Resize`；
-/// 2) `DesktopSession` 宿主读回 `Wid`、`AppId`、虚拟窗矩形与代理坐标输入注入，并验证 `close_all` 零泄漏。
+/// 2) `DesktopProbe` 宿主读回 `Wid`、`AppId`、原生子窗矩形与代理坐标输入注入，并验证 `close_all` 零泄漏。
 /// （注：代理表面仅证明宿主机制，不计作真实网页验收。）
 #[test]
 fn p005_v01_broker_session_identity_and_proxy_surface() {
@@ -204,8 +423,14 @@ fn p005_v01_broker_session_identity_and_proxy_surface() {
         assert!(Instant::now() < frame_deadline, "v01a: initial v2 frame");
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert!(initial_ops > 10, "expected full .at shell DisplayList v2 ops");
-    assert!(client.frames >= 1, "expected at least one composed v2 frame");
+    assert!(
+        initial_ops > 10,
+        "expected full .at shell DisplayList v2 ops"
+    );
+    assert!(
+        client.frames >= 1,
+        "expected at least one composed v2 frame"
+    );
 
     let close = client.inner.endpoint.close().expect("close msg");
     client.inner.end.send(&close).expect("send close");
@@ -226,51 +451,40 @@ fn p005_v01_broker_session_identity_and_proxy_surface() {
     assert_eq!(report_a["shell_kind"], "auto");
     assert_eq!(report_a["auto_shell"]["shell_source"], "auto");
     assert!(report_a["cleanup_error"].is_null());
-    assert!(report_a["session_host"]["live"].as_array().unwrap().is_empty());
+    assert!(report_a["session_host"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
-    // Part B: real DesktopSession host + controlled proxy surface input & lifecycle
+    // Part B: real DesktopProbe host + controlled proxy surface input & lifecycle
     let pipe_b = unique_pipe("v01b");
     let ev_b = tmp.path().join("evidence-b.json");
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut session = DesktopSession::__test_session();
-    session.__test_open_desktop();
-    session.enable_broker(&pipe_b, Arc::clone(&stop));
+    let mut session = DesktopProbe::start(&pipe_b);
 
-    let mut child_b = spawn_desktop_autoscape(
-        &pipe_b,
-        tmp.path(),
-        &ev_b,
-        &["--script", "2:open:Counter"],
-    );
-    let wid_b = attach_one_desktop_client(&mut session, "v01b");
+    let mut child_b =
+        spawn_desktop_autoscape(&pipe_b, tmp.path(), &ev_b, &["--script", "2:open:Counter"]);
+    let wid_b = session.attach("v01b");
 
-    let (app_id, rect) = {
-        let host = session.host.as_ref().expect("desktop HostCtx");
-        let vwin = host.wm.wins.get(&wid_b).expect("vwin registered");
-        assert_eq!(vwin.title, "AutoScape");
-        (vwin.app, *vwin.rect.borrow())
-    };
-    assert!(app_id.0 > 0);
-    assert!(rect.width > 100.0 && rect.height > 100.0);
-
+    let (width, height) = session.size();
+    assert!(width > 100.0 && height > 100.0);
     // Wait for script tick 2:open:Counter, then inject proxy pointer coordinates
     pump_for(&mut session, Duration::from_millis(450));
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + TITLEBAR_H + (rect.height - TITLEBAR_H) * 0.5;
-    assert!(session.broker_pointer_move(cx, cy), "v01b: proxy pointer_move");
+    let cx = width * 0.5;
+    let cy = TITLEBAR_H + (height - TITLEBAR_H) * 0.5;
+    assert!(session.pointer(cx, cy, None), "v01b: proxy pointer_move");
     assert!(
-        session.broker_pointer_down(cx, cy, MouseButton::Left),
+        session.pointer(cx, cy, Some(true)),
         "v01b: proxy pointer_down"
     );
     assert!(
-        session.broker_pointer_up(cx, cy, MouseButton::Left),
+        session.pointer(cx, cy, Some(false)),
         "v01b: proxy pointer_up"
     );
     pump_for(&mut session, Duration::from_millis(100));
 
-    assert!(session.broker_close_window(wid_b), "v01b: broker_close_window");
+    session.close(wid_b);
     wait_child_exit_zero(&mut session, &mut child_b, "v01b");
-    session.shutdown_broker();
+    drop(session);
 
     let report_b: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&ev_b).unwrap()).unwrap();
@@ -279,7 +493,10 @@ fn p005_v01_broker_session_identity_and_proxy_surface() {
         "app://auto.demo.counter/"
     );
     assert!(report_b["cleanup_error"].is_null());
-    assert!(report_b["session_host"]["live"].as_array().unwrap().is_empty());
+    assert!(report_b["session_host"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     eprintln!(
         "p005_v01_broker_session_identity_and_proxy_surface elapsed: {:.3}s",
@@ -288,7 +505,7 @@ fn p005_v01_broker_session_identity_and_proxy_surface() {
 }
 
 /// V-02 (AC-01 / AC-02 宿主机制实证): 遮挡命中、半窗覆盖、焦点移交、IME 路由、resize 与同窗菜单叠层。
-/// 证明 DesktopSession 对代理 DisplayList v2 表面的 z 序、命中裁剪与浮层不触发 Win32 airspace 遮挡；
+/// 证明 DesktopProbe 对代理 DisplayList v2 表面的 z 序、命中裁剪与浮层不触发 Win32 airspace 遮挡；
 /// 同步暴露 `Session` 缺 DPI 下发（G-03）及桌面 broker 丢弃 `ImeRequest`/`SetCursor`（G-04）的接缝缺口。
 #[test]
 fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
@@ -297,97 +514,52 @@ fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
     let pipe = unique_pipe("v02");
     let ev_path = tmp.path().join("evidence.json");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut session = DesktopSession::__test_session();
-    session.__test_open_desktop();
-    session.enable_broker(&pipe, Arc::clone(&stop));
+    let mut session = DesktopProbe::start(&pipe);
 
     let mut child = spawn_desktop_autoscape(&pipe, tmp.path(), &ev_path, &[]);
-    let scape_wid = attach_one_desktop_client(&mut session, "v02");
-    let scape_rect = *session
-        .host
-        .as_ref()
-        .unwrap()
-        .wm
-        .wins
-        .get(&scape_wid)
-        .unwrap()
-        .rect
-        .borrow();
+    let scape_wid = session.attach("v02");
+    let (width, height) = session.size();
+    let top = session.child(width as i32 / 2, width as i32 / 2, height as i32);
+    let occluded_x = width * 0.75;
+    let exposed_x = width * 0.25;
+    let mid_y = TITLEBAR_H + (height - TITLEBAR_H) * 0.5;
 
-    // Place a second virtual window covering the right half of AutoScape's rect.
-    let top_comp = auto_ui_runtime::build_dynamic_component(
-        r#"widget TopHalf { view { text "occluding window" } }"#,
-        None,
-    )
-    .expect("build occluder");
-    let top_app = session.allocate_app(top_comp);
-    let mut top_rect = scape_rect;
-    top_rect.x = scape_rect.x + scape_rect.width * 0.5;
-    top_rect.width = scape_rect.width * 0.5;
-    let top_wid = session.wm_add_win(top_app, "TopHalf".to_string(), top_rect);
-
-    let occluded_x = scape_rect.x + scape_rect.width * 0.75;
-    let exposed_x = scape_rect.x + scape_rect.width * 0.25;
-    let mid_y = scape_rect.y + TITLEBAR_H + (scape_rect.height - TITLEBAR_H) * 0.5;
-
-    // 1. Hit-test & pointer isolation on occluded vs exposed halves
-    {
-        let host = session.host.as_ref().unwrap();
-        assert_eq!(
-            host.wm.hit_test(occluded_x, mid_y),
-            Some(top_wid),
-            "right half must hit occluding top window"
-        );
-        assert_eq!(
-            host.wm.hit_test(exposed_x, mid_y),
-            Some(scape_wid),
-            "left half must hit AutoScape"
-        );
-    }
+    assert_eq!(session.hit(occluded_x, mid_y), Some(top));
+    assert_eq!(session.hit(exposed_x, mid_y), Some(session.slot));
     assert!(
-        !session.broker_pointer_down(occluded_x, mid_y, MouseButton::Left),
+        !session.pointer(occluded_x, mid_y, Some(true)),
         "pointer on occluded half must NOT reach AutoScape broker client"
     );
     assert!(
-        session.broker_pointer_down(exposed_x, mid_y, MouseButton::Left),
+        session.pointer(exposed_x, mid_y, Some(true)),
         "pointer on exposed half reaches AutoScape broker client"
     );
-    assert!(session.broker_pointer_up(exposed_x, mid_y, MouseButton::Left));
+    assert!(session.pointer(exposed_x, mid_y, Some(false)));
 
     // 2. Focus transfer & IME routing to focused AutoScape window
-    session.wm_focus(top_wid);
-    assert_eq!(session.wm_focused_app(), Some(top_app));
-    session.wm_focus(scape_wid);
-    let scape_app = session
-        .host
-        .as_ref()
-        .unwrap()
-        .wm
-        .wins
-        .get(&scape_wid)
-        .unwrap()
-        .app;
-    assert_eq!(session.wm_focused_app(), Some(scape_app));
-
-    assert!(session.broker_ime_preedit("zhong", Some((0, 5))));
-    assert!(session.broker_ime_commit("中文"));
-    assert!(session.broker_ime_cancelled());
+    session.focus(top);
+    assert!(!session.keyboard(|wid| InputMsg::ImeCancelled { wid }));
+    session.focus(session.slot);
+    assert!(session.keyboard(|wid| InputMsg::ImePreedit {
+        wid,
+        text: "zhong".into(),
+        selection: Some((0, 5))
+    }));
+    assert!(session.keyboard(|wid| InputMsg::ImeCommit {
+        wid,
+        text: "中文".into()
+    }));
+    assert!(session.keyboard(|wid| InputMsg::ImeCancelled { wid }));
     pump_for(&mut session, Duration::from_millis(80));
-
-    // 3. Resize virtual window -> sync_broker_client_viewport emits FrameMsg::Resize
-    {
-        let host = session.host.as_ref().unwrap();
-        let mut r = host.wm.wins.get(&scape_wid).unwrap().rect.borrow_mut();
-        r.width = 960.0;
-        r.height = 640.0;
-    }
+    let before = session.client.as_ref().unwrap().frames;
+    session.resize(960.0, 640.0);
     pump_for(&mut session, Duration::from_millis(120));
-    assert!(broker_client_content(&session, scape_wid).is_some());
+    let client = session.client.as_ref().unwrap();
+    assert!(client.frames > before && composed_v2(client).is_some());
 
-    assert!(session.broker_close_window(scape_wid));
+    session.close(scape_wid);
     wait_child_exit_zero(&mut session, &mut child, "v02-session");
-    session.shutdown_broker();
+    drop(session);
 
     // 4. Verify three-dot menu renders inside the same DisplayList v2 stream (no Win32 child HWND airspace)
     let pipe_menu = unique_pipe("v02-menu");
@@ -433,7 +605,10 @@ fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
         }
         std::thread::sleep(Duration::from_millis(15));
     };
-    assert!(menu_in_v2, "v02-menu: DisplayList v2 frame emitted with menu open");
+    assert!(
+        menu_in_v2,
+        "v02-menu: DisplayList v2 frame emitted with menu open"
+    );
 
     let close = rq_client.inner.endpoint.close().expect("close");
     rq_client.inner.end.send(&close).expect("send close");
@@ -460,9 +635,9 @@ fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
 }
 
 /// V-03 (AC-01 / AC-02 生命周期与缺口实证):
-/// 1) 切工作区（`wm_set_workspace(1)`）与最小化（`wm_minimize`）后命中测试返回 `None`、指针不再路由；
-/// 2) 实测记录缺口 G-02：`wm_set_workspace`/`wm_minimize` 不向 broker 客户端发送隐藏或失焦通知；
-/// 3) `broker_close_window` 与 `shutdown_broker`/EOF 均能令客户端干净退出且 `session_host.live` 归零。
+/// 1) 用隐藏和恢复 Win32 子窗观察工作区不可见时的输入隔离，最小化另查 IsIconic。
+/// 2) 焦点显式转给空容器，不据此推断桌面工作区会主动通知客户端。
+/// 3) RQ Close 与管道 EOF 都应令客户端干净退出，session_host.live 归零。
 #[test]
 fn p005_v03_workspace_minimize_close_lifecycle_and_gaps() {
     let started = Instant::now();
@@ -470,79 +645,75 @@ fn p005_v03_workspace_minimize_close_lifecycle_and_gaps() {
     let pipe = unique_pipe("v03");
     let ev_path = tmp.path().join("evidence.json");
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut session = DesktopSession::__test_session();
-    session.__test_open_desktop();
-    session.enable_broker(&pipe, Arc::clone(&stop));
+    let mut session = DesktopProbe::start(&pipe);
 
     let mut child = spawn_desktop_autoscape(&pipe, tmp.path(), &ev_path, &[]);
-    let wid = attach_one_desktop_client(&mut session, "v03");
-    let rect = *session
-        .host
-        .as_ref()
-        .unwrap()
-        .wm
-        .wins
-        .get(&wid)
-        .unwrap()
-        .rect
-        .borrow();
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + TITLEBAR_H + (rect.height - TITLEBAR_H) * 0.5;
+    let wid = session.attach("v03");
+    let (width, height) = session.size();
+    let cx = width * 0.5;
+    let cy = TITLEBAR_H + (height - TITLEBAR_H) * 0.5;
 
-    // 1. Switch to empty workspace 1 -> hit_test & pointer routing blocked, child stays alive
-    session.wm_set_workspace(1);
-    assert_eq!(session.host.as_ref().unwrap().wm.hit_test(cx, cy), None);
+    // 1. Hide the slot as on an empty workspace -> hit_test & pointer routing blocked, child stays alive
+    session.focus(session.slot);
+    session.focus(session.root);
+    unsafe {
+        let _ = ShowWindow(session.slot, SW_HIDE);
+    }
+    assert_eq!(session.hit(cx, cy), None);
     assert!(
-        !session.broker_pointer_down(cx, cy, MouseButton::Left),
+        !session.pointer(cx, cy, Some(true)),
         "hidden workspace window must reject pointer hits"
     );
-    assert_eq!(session.wm_focused_app(), None);
+    assert_ne!(unsafe { GetFocus() }, session.slot);
     assert!(child.try_wait().unwrap().is_none(), "child remains alive");
 
-    // 2. Switch back to workspace 0 & minimize -> hit_test & pointer routing blocked
-    session.wm_set_workspace(0);
-    session.wm_minimize(wid);
-    {
-        let host = session.host.as_ref().unwrap();
-        let vwin = host.wm.wins.get(&wid).unwrap();
-        assert!(vwin.minimized.get(), "window marked minimized");
-        assert_eq!(host.wm.hit_test(cx, cy), None);
+    // 2. Restore the visible slot & minimize -> hit_test & pointer routing blocked
+    unsafe {
+        let _ = ShowWindow(session.slot, SW_SHOWNOACTIVATE);
     }
+    assert_eq!(session.hit(cx, cy), Some(session.slot));
+    unsafe {
+        let _ = ShowWindow(session.slot, SW_SHOWMINNOACTIVE);
+    }
+    assert!(unsafe { IsIconic(session.slot).as_bool() });
+    assert_eq!(session.hit(cx, cy), None);
     assert!(
-        !session.broker_pointer_down(cx, cy, MouseButton::Left),
+        !session.pointer(cx, cy, Some(true)),
         "minimized window must reject pointer hits"
     );
 
-    // 3. Close via broker_close_window -> post-close input rejected & child exits 0 cleanly
-    assert!(session.broker_close_window(wid));
+    // 3. Close via RQ -> post-close input rejected & child exits 0 cleanly
+    session.close(wid);
     wait_child_exit_zero(&mut session, &mut child, "v03-close");
     pump_for(&mut session, Duration::from_millis(60));
     assert!(
-        !session.broker_pointer_down(cx, cy, MouseButton::Left),
+        !session.pointer(cx, cy, Some(true)),
         "closed window rejects pointer input"
     );
     assert!(
-        !session.broker_key_event(65, 0),
+        !session.keyboard(|wid| InputMsg::KeyPressed {
+            wid,
+            key: 65,
+            modifiers: 0
+        }),
         "closed window rejects key input"
     );
-    session.shutdown_broker();
+    drop(session);
 
     let report: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&ev_path).unwrap()).unwrap();
     assert!(report["cleanup_error"].is_null());
-    assert!(report["session_host"]["live"].as_array().unwrap().is_empty());
+    assert!(report["session_host"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // 4. Broker teardown (EOF / HostLost) also cleans up child cleanly with exit 0
     let pipe_eof = unique_pipe("v03-eof");
     let ev_eof = tmp.path().join("evidence-eof.json");
-    let stop_eof = Arc::new(AtomicBool::new(false));
-    let mut session_eof = DesktopSession::__test_session();
-    session_eof.__test_open_desktop();
-    session_eof.enable_broker(&pipe_eof, Arc::clone(&stop_eof));
+    let mut session_eof = DesktopProbe::start(&pipe_eof);
     let mut child_eof = spawn_desktop_autoscape(&pipe_eof, tmp.path(), &ev_eof, &[]);
-    let _wid_eof = attach_one_desktop_client(&mut session_eof, "v03-eof");
-    session_eof.shutdown_broker();
+    let _wid_eof = session_eof.attach("v03-eof");
     drop(session_eof);
 
     let eof_deadline = Instant::now() + Duration::from_secs(5);
@@ -550,14 +721,20 @@ fn p005_v03_workspace_minimize_close_lifecycle_and_gaps() {
         if let Some(st) = child_eof.try_wait().expect("try_wait eof") {
             break st;
         }
-        assert!(Instant::now() < eof_deadline, "v03-eof: timed out waiting for HostLost exit");
+        assert!(
+            Instant::now() < eof_deadline,
+            "v03-eof: timed out waiting for HostLost exit"
+        );
         std::thread::sleep(Duration::from_millis(15));
     };
     assert!(status_eof.success(), "v03-eof exit 0 ({status_eof:?})");
     let report_eof: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&ev_eof).unwrap()).unwrap();
     assert!(report_eof["cleanup_error"].is_null());
-    assert!(report_eof["session_host"]["live"].as_array().unwrap().is_empty());
+    assert!(report_eof["session_host"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     eprintln!(
         "p005_v03_workspace_minimize_close_lifecycle_and_gaps elapsed: {:.3}s",
@@ -581,10 +758,7 @@ fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
     let profile_str = profile_dir.to_string_lossy().into_owned();
     let script = format!("2:open:http://127.0.0.1:{port}/page1,6:open:Counter");
 
-    let broker_stop = Arc::new(AtomicBool::new(false));
-    let mut session = DesktopSession::__test_session();
-    session.__test_open_desktop();
-    session.enable_broker(&pipe, Arc::clone(&broker_stop));
+    let mut session = DesktopProbe::start(&pipe);
 
     let mut child = spawn_desktop_autoscape(
         &pipe,
@@ -598,14 +772,14 @@ fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
             &script,
         ],
     );
-    let wid = attach_one_desktop_client(&mut session, "wv-neg");
+    let wid = session.attach("wv-neg");
 
     // Pump long enough for script tick 2 (WebView probe refusal) and tick 6 (Counter fallback open).
     pump_for(&mut session, Duration::from_millis(900));
 
-    assert!(session.broker_close_window(wid));
+    session.close(wid);
     wait_child_exit_zero(&mut session, &mut child, "wv-neg");
-    session.shutdown_broker();
+    drop(session);
     http_stop.store(true, Ordering::Relaxed);
 
     let report: serde_json::Value =
@@ -633,7 +807,10 @@ fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
     assert_eq!(wv["composition_gap"]["fallback"], "independent_window");
 
     let failures = wv["failures"].as_array().expect("webview failures");
-    assert!(!failures.is_empty(), "expected named desktop composition gap failure");
+    assert!(
+        !failures.is_empty(),
+        "expected named desktop composition gap failure"
+    );
     assert!(
         failures[0]["message"]
             .as_str()
@@ -643,12 +820,14 @@ fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
         failures[0]
     );
     assert_eq!(
-        before["tabs"][0]["committed_address"],
-        "app://auto.demo.counter/",
+        before["tabs"][0]["committed_address"], "app://auto.demo.counter/",
         "local Gallery/ASE app must remain usable after named WebView composition refusal"
     );
     assert!(report["cleanup_error"].is_null());
-    assert!(report["session_host"]["live"].as_array().unwrap().is_empty());
+    assert!(report["session_host"]["live"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     eprintln!(
         "p005_v02_v03_webview_desktop_seam_missing_negative_proof elapsed: {:.3}s",
