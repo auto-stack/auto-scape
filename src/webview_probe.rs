@@ -37,9 +37,12 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
+    CallDevToolsProtocolMethodCompletedHandler,
     ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
@@ -47,7 +50,7 @@ use webview2_com::{
     IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PrintToPdfCompletedHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler,
+    SourceChangedEventHandler, WebResourceRequestedEventHandler,
     WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -199,6 +202,17 @@ pub enum WebViewCommand {
     ExtractReader {
         tab_id: usize,
     },
+    /// PLAN-027：通用 WebView2 CDP 协议透传。
+    CdpSend {
+        request_id: u64,
+        tab_id: usize,
+        method: String,
+        params_json: String,
+    },
+    /// PLAN-027：更新 WebView2 资源阻断策略（AI 省流模式）。
+    SetResourceBlockPolicy {
+        policy: crate::headless::ResourceBlockPolicy,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -286,6 +300,13 @@ pub enum WebViewOutcome {
         title: String,
         url: String,
         html: String,
+    },
+    CdpResponse {
+        request_id: u64,
+        tab_id: usize,
+        ok: bool,
+        result_json: String,
+        error: String,
     },
     ProcessFailed {
         tab_id: usize,
@@ -436,6 +457,7 @@ struct ProbeState {
     pending_evals: VecDeque<(usize, String, String)>,
     permissions: permissions::Permissions,
     browsing_data: browsing_data_platform::BrowsingData,
+    resource_block_policy: crate::headless::ResourceBlockPolicy,
     outcomes: VecDeque<WebViewOutcome>,
     last_layout: Option<WebViewLayout>,
     last_bounds: Option<(i32, i32, i32, i32)>,
@@ -472,6 +494,7 @@ impl ProbeState {
             pending_evals: VecDeque::new(),
             permissions: permissions::Permissions::default(),
             browsing_data: browsing_data_platform::BrowsingData::default(),
+            resource_block_policy: crate::headless::ResourceBlockPolicy::default(),
             outcomes: VecDeque::new(),
             last_layout: None,
             last_bounds: None,
@@ -2537,6 +2560,63 @@ unsafe fn configure_security_and_handlers(
         );
     }
 
+    let filter_uri = HSTRING::from("*");
+    let _ = webview.AddWebResourceRequestedFilter(
+        PCWSTR::from_raw(filter_uri.as_ptr()),
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    );
+    let _ = webview.add_WebResourceRequested(
+        &WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut ctx = Default::default();
+            let _ = args.ResourceContext(&mut ctx);
+            let rtype = if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
+                "image"
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA {
+                "media"
+            } else if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT {
+                "font"
+            } else {
+                "other"
+            };
+            let Ok(req) = args.Request() else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if req.Uri(&mut raw).is_err() {
+                return Ok(());
+            }
+            let uri = take_pwstr(raw);
+            let blocked_env = with_probe(|state| {
+                let reason = state.resource_block_policy.should_block(&uri, rtype)?;
+                state.report.callbacks.push(json!({
+                    "event": "WebResourceBlocked",
+                    "tab_id": tab_id,
+                    "url": uri,
+                    "reason": reason,
+                }));
+                state.env.clone()
+            })
+            .flatten();
+            if let Some(env) = blocked_env {
+                let reason_phrase = HSTRING::from("Blocked");
+                let headers = HSTRING::from("X-AutoScape-Blocked: 1");
+                if let Ok(resp) = env.CreateWebResourceResponse(
+                    None,
+                    403,
+                    PCWSTR::from_raw(reason_phrase.as_ptr()),
+                    PCWSTR::from_raw(headers.as_ptr()),
+                ) {
+                    let _ = args.SetResponse(&resp);
+                }
+            }
+            Ok(())
+        })),
+        &mut token,
+    );
+
     permissions::install(tab_id, env_gen, ctrl_gen, webview)
 }
 
@@ -3173,6 +3253,13 @@ enum DeferredComAction {
         tab_id: usize,
         webview: ICoreWebView2,
     },
+    CdpSend {
+        request_id: u64,
+        tab_id: usize,
+        method: String,
+        params_json: String,
+        webview: ICoreWebView2,
+    },
     FocusWebView {
         tab_id: usize,
         controller: ICoreWebView2Controller,
@@ -3550,6 +3637,33 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::CdpSend {
+                    request_id,
+                    tab_id,
+                    method,
+                    params_json,
+                } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::CdpSend {
+                            request_id,
+                            tab_id,
+                            method,
+                            params_json,
+                            webview: com.webview.clone(),
+                        });
+                    } else {
+                        state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            result_json: "{}".to_string(),
+                            error: format!("WebView2 controller unavailable for tab {tab_id}"),
+                        });
+                    }
+                }
+                WebViewCommand::SetResourceBlockPolicy { policy } => {
+                    state.resource_block_policy = policy;
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -3778,6 +3892,49 @@ pub fn sync_on_ui_thread(
                 let _ = unsafe {
                     webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
                 };
+            }
+            DeferredComAction::CdpSend {
+                request_id,
+                tab_id,
+                method,
+                params_json,
+                webview,
+            } => {
+                let hmethod = HSTRING::from(method.as_str());
+                let hparams = HSTRING::from(params_json.as_str());
+                let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                    move |err, result_json| {
+                        let ok = err.is_ok();
+                        let error = err.err().map(|e| e.to_string()).unwrap_or_default();
+                        with_probe(|state| {
+                            state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                                request_id,
+                                tab_id,
+                                ok,
+                                result_json: if ok { result_json } else { "{}".to_string() },
+                                error,
+                            });
+                        });
+                        Ok(())
+                    },
+                ));
+                if let Err(err) = unsafe {
+                    webview.CallDevToolsProtocolMethod(
+                        PCWSTR::from_raw(hmethod.as_ptr()),
+                        PCWSTR::from_raw(hparams.as_ptr()),
+                        &handler,
+                    )
+                } {
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                            request_id,
+                            tab_id,
+                            ok: false,
+                            result_json: "{}".to_string(),
+                            error: err.to_string(),
+                        });
+                    });
+                }
             }
             DeferredComAction::FocusWebView { tab_id, controller } => {
                 let res = unsafe {

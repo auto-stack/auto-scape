@@ -918,6 +918,13 @@ pub struct AutoscapeHost {
     tab_groups: Vec<crate::page_tools::TabGroup>,
     next_group_id: usize,
     last_export_status: String,
+    /// PLAN-027：Headless 运行态、虚拟视口、资源阻断与通用 CDP 响应缓存。
+    headless: bool,
+    viewport: crate::headless::HeadlessViewport,
+    resource_block: crate::headless::ResourceBlockPolicy,
+    resource_stats: crate::headless::ResourceBlockStats,
+    cdp_next_req_id: u64,
+    cdp_responses: std::collections::BTreeMap<u64, crate::adp::CdpCallResult>,
 }
 
 impl AutoscapeHost {
@@ -1171,6 +1178,12 @@ impl AutoscapeHost {
             tab_groups: Vec::new(),
             next_group_id: 1,
             last_export_status: String::new(),
+            headless: false,
+            viewport: crate::headless::HeadlessViewport::default(),
+            resource_block: crate::headless::ResourceBlockPolicy::default(),
+            resource_stats: crate::headless::ResourceBlockStats::default(),
+            cdp_next_req_id: 1,
+            cdp_responses: std::collections::BTreeMap::new(),
         };
         shell.new_gallery_tab();
         shell
@@ -3168,6 +3181,120 @@ impl AutoscapeHost {
         let path = self.store.root().join("exports").join(fname);
         self.export_active_page(&path)?;
         Ok(path)
+    }
+
+    // ----- PLAN-027: Headless 视口、资源阻断与通用 CDP 桥接 -----
+
+    pub fn with_headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
+        self
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.headless
+    }
+
+    pub fn viewport(&self) -> &crate::headless::HeadlessViewport {
+        &self.viewport
+    }
+
+    pub fn set_viewport(&mut self, viewport: crate::headless::HeadlessViewport) {
+        self.viewport = viewport;
+    }
+
+    pub fn resource_block(&self) -> &crate::headless::ResourceBlockPolicy {
+        &self.resource_block
+    }
+
+    pub fn resource_stats(&self) -> &crate::headless::ResourceBlockStats {
+        &self.resource_stats
+    }
+
+    pub fn set_resource_block(&mut self, policy: crate::headless::ResourceBlockPolicy) {
+        self.resource_block = policy.clone();
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SetResourceBlockPolicy { policy });
+        }
+    }
+
+    pub fn evaluate_resource_request(&mut self, url: &str, resource_type: &str) -> Option<&'static str> {
+        self.resource_stats
+            .evaluate(&self.resource_block, url, resource_type)
+    }
+
+    pub fn cdp_send_async(
+        &mut self,
+        tab_id: Option<usize>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<u64, String> {
+        if method.trim().is_empty() {
+            return Err("cdp.send requires non-empty method".to_string());
+        }
+        let target_idx = match tab_id {
+            Some(id) => self
+                .tabs
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| format!("tab_id {id} not found"))?,
+            None => self.active,
+        };
+        let tab = &self.tabs[target_idx];
+        let is_wv = matches!(
+            tab.committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        if !is_wv {
+            return Err(
+                "cdp.send requires a WebView2 http(s):// tab; use native ADP domains for app:// and add://"
+                    .to_string(),
+            );
+        }
+        let req_id = self.cdp_next_req_id;
+        self.cdp_next_req_id += 1;
+        let tid = tab.id;
+        let params_json = serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string());
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::CdpSend {
+                    request_id: req_id,
+                    tab_id: tid,
+                    method: method.to_string(),
+                    params_json,
+                });
+        }
+        #[cfg(not(windows))]
+        let _ = (tid, params_json);
+        Ok(req_id)
+    }
+
+    pub fn take_cdp_response(&mut self, request_id: u64) -> Option<crate::adp::CdpCallResult> {
+        self.cdp_responses.remove(&request_id)
+    }
+
+    #[cfg(windows)]
+    pub fn inject_cdp_response_for_test(
+        &mut self,
+        request_id: u64,
+        tab_id: usize,
+        ok: bool,
+        result_json: String,
+        error: String,
+    ) {
+        self.handle_webview_outcome(crate::webview_probe::WebViewOutcome::CdpResponse {
+            request_id,
+            tab_id,
+            ok,
+            result_json,
+            error,
+        });
+    }
+
+    pub fn navigate_to_webview_for_test(&mut self, url: &str) -> Result<(), String> {
+        self.navigate_with_mode_and_webview(url, NavMode::New, None, Some(true))
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
@@ -5483,6 +5610,26 @@ impl AutoscapeHost {
                     if let Err(err) = self.apply_reader_html(tab_id, &url, &html) {
                         self.last_export_status = format!("阅读模式提取失败: {err}");
                     }
+                }
+                crate::webview_probe::WebViewOutcome::CdpResponse {
+                    request_id,
+                    tab_id,
+                    ok,
+                    result_json,
+                    error,
+                } => {
+                    let result = serde_json::from_str::<serde_json::Value>(&result_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    self.cdp_responses.insert(
+                        request_id,
+                        crate::adp::CdpCallResult {
+                            request_id,
+                            tab_id,
+                            ok,
+                            result,
+                            error,
+                        },
+                    );
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
                     self.site_permission_error = format!("站点权限错误：{error}");

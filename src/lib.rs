@@ -2,6 +2,7 @@
 
 pub mod add_doc;
 pub mod adp;
+pub mod adp_gateway;
 pub mod ape_ext_host;
 pub mod ape_host;
 pub mod auto_shell;
@@ -10,6 +11,7 @@ pub mod browsing_data;
 pub mod app_link;
 pub mod daily_browsing;
 pub mod downloads;
+pub mod headless;
 pub mod history_store;
 pub mod install_layout;
 pub mod page_tools;

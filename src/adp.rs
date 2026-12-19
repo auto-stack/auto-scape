@@ -12,6 +12,16 @@ use serde_json::json;
 use std::sync::atomic::Ordering;
 
 pub const CAP_BROWSER_DEVTOOLS: &str = crate::ape_host::CAP_BROWSER_DEVTOOLS;
+pub const ADP_PROTOCOL_VERSION: &str = "adp/2.0";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CdpCallResult {
+    pub request_id: u64,
+    pub tab_id: usize,
+    pub ok: bool,
+    pub result: serde_json::Value,
+    pub error: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdpRequest {
@@ -86,6 +96,365 @@ fn resolve_target_tab_index(host: &AutoscapeHost, tab_id: Option<usize>) -> Resu
 }
 
 pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpResponse {
+    match req.method.as_str() {
+        "browser.version" => {
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "protocol": ADP_PROTOCOL_VERSION,
+                    "product": "AutoScape",
+                    "headless": host.is_headless(),
+                    "viewport": host.viewport(),
+                    "resource_block": host.resource_block(),
+                    "resource_stats": host.resource_stats(),
+                    "tabs_count": host.tabs().len(),
+                }),
+                err: String::new(),
+            };
+        }
+        "tabs.list" => {
+            let active_idx = host.active_index();
+            let list: Vec<serde_json::Value> = host
+                .tabs()
+                .iter()
+                .enumerate()
+                .map(|(idx, t)| {
+                    let kind = kernel_name_for(t.committed.as_ref().map(|p| &p.target.kind));
+                    json!({
+                        "tab_id": t.id,
+                        "index": idx,
+                        "active": idx == active_idx,
+                        "kernel": kind,
+                        "url": t.committed_address().unwrap_or(""),
+                        "title": t.title(),
+                        "pinned": t.pinned,
+                        "muted": t.muted,
+                    })
+                })
+                .collect();
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({ "tabs": list }),
+                err: String::new(),
+            };
+        }
+        "tabs.open" => {
+            let tid = host.new_tab();
+            let url_opt = req.params.get("url").and_then(|v| v.as_str()).map(str::to_string);
+            let nav_err = if let Some(url) = url_opt.as_deref().filter(|u| !u.trim().is_empty()) {
+                match host.navigate(url) {
+                    Ok(()) => {
+                        let _ = host.step();
+                        None
+                    }
+                    Err(err) => Some(err),
+                }
+            } else {
+                None
+            };
+            let idx = host.active_index();
+            let committed_url = host.active_tab().committed_address().unwrap_or("").to_string();
+            return match nav_err {
+                None => AdpResponse {
+                    ok: true,
+                    method: req.method.clone(),
+                    kernel: kernel_name_for(
+                        host.active_tab().committed.as_ref().map(|p| &p.target.kind),
+                    )
+                    .into(),
+                    data: json!({ "tab_id": tid, "index": idx, "url": committed_url }),
+                    err: String::new(),
+                },
+                Some(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: json!({ "tab_id": tid, "index": idx }),
+                    err,
+                },
+            };
+        }
+        "tabs.select" => {
+            let idx = if let Some(id) = req
+                .params
+                .get("tab_id")
+                .and_then(|v| v.as_u64())
+                .or_else(|| req.tab_id.map(|v| v as u64))
+            {
+                host.tabs().iter().position(|t| t.id == id as usize)
+            } else {
+                req.params.get("index").and_then(|v| v.as_u64()).map(|i| i as usize)
+            };
+            return match idx {
+                Some(i) => match host.select_tab(i) {
+                    Ok(()) => AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel: "browser".into(),
+                        data: json!({ "index": host.active_index(), "tab_id": host.active_tab().id }),
+                        err: String::new(),
+                    },
+                    Err(err) => AdpResponse {
+                        ok: false,
+                        method: req.method.clone(),
+                        kernel: "browser".into(),
+                        data: serde_json::Value::Null,
+                        err,
+                    },
+                },
+                None => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "tabs.select requires params.tab_id or params.index".into(),
+                },
+            };
+        }
+        "tabs.close" => {
+            let idx = if let Some(id) = req
+                .params
+                .get("tab_id")
+                .and_then(|v| v.as_u64())
+                .or_else(|| req.tab_id.map(|v| v as u64))
+            {
+                host.tabs().iter().position(|t| t.id == id as usize)
+            } else {
+                req.params.get("index").and_then(|v| v.as_u64()).map(|i| i as usize)
+            };
+            return match idx {
+                Some(i) => match host.close_tab(i) {
+                    Ok(()) => AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel: "browser".into(),
+                        data: json!({ "tabs_count": host.tabs().len() }),
+                        err: String::new(),
+                    },
+                    Err(err) => AdpResponse {
+                        ok: false,
+                        method: req.method.clone(),
+                        kernel: "browser".into(),
+                        data: serde_json::Value::Null,
+                        err,
+                    },
+                },
+                None => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "tabs.close requires params.tab_id or params.index".into(),
+                },
+            };
+        }
+        "page.set_viewport" => {
+            let vp_res: Result<crate::headless::HeadlessViewport, String> =
+                serde_json::from_value(req.params.clone()).map_err(|e| e.to_string());
+            return match vp_res {
+                Ok(vp) => {
+                    if !(160..=7680).contains(&vp.width) || !(120..=4320).contains(&vp.height) {
+                        AdpResponse {
+                            ok: false,
+                            method: req.method.clone(),
+                            kernel: "browser".into(),
+                            data: serde_json::Value::Null,
+                            err: "viewport dimensions out of bounds".into(),
+                        }
+                    } else {
+                        host.set_viewport(vp);
+                        AdpResponse {
+                            ok: true,
+                            method: req.method.clone(),
+                            kernel: "browser".into(),
+                            data: json!({ "viewport": host.viewport() }),
+                            err: String::new(),
+                        }
+                    }
+                }
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "page.set_resource_block" => {
+            let policy_res: Result<crate::headless::ResourceBlockPolicy, String> =
+                serde_json::from_value(req.params.clone()).map_err(|e| e.to_string());
+            return match policy_res {
+                Ok(policy) => {
+                    host.set_resource_block(policy);
+                    AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel: "browser".into(),
+                        data: json!({
+                            "resource_block": host.resource_block(),
+                            "resource_stats": host.resource_stats(),
+                        }),
+                        err: String::new(),
+                    }
+                }
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "page.navigate" => {
+            let Some(url) = req.params.get("url").and_then(|v| v.as_str()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "page.navigate requires params.url".into(),
+                };
+            };
+            if let Some(tid) = req.tab_id {
+                if let Some(idx) = host.tabs().iter().position(|t| t.id == tid) {
+                    let _ = host.select_tab(idx);
+                }
+            }
+            return match host.navigate(url) {
+                Ok(()) => {
+                    let _ = host.step();
+                    AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel: kernel_name_for(
+                            host.active_tab().committed.as_ref().map(|p| &p.target.kind),
+                        )
+                        .into(),
+                        data: json!({
+                            "tab_id": host.active_tab().id,
+                            "url": host.active_tab().committed_address().unwrap_or(url),
+                            "title": host.active_tab().title(),
+                        }),
+                        err: String::new(),
+                    }
+                }
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "page.back" | "page.forward" | "page.reload" | "page.stop" => {
+            let res = match req.method.as_str() {
+                "page.back" => host.back(),
+                "page.forward" => host.forward(),
+                "page.reload" => host.refresh(),
+                _ => host.stop(),
+            };
+            let _ = host.step();
+            return match res {
+                Ok(()) => AdpResponse {
+                    ok: true,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: json!({
+                        "tab_id": host.active_tab().id,
+                        "url": host.active_tab().committed_address().unwrap_or(""),
+                    }),
+                    err: String::new(),
+                },
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "page.click" => {
+            let Some(click_idx) = req.params.get("click_index").and_then(|v| v.as_u64()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "page.click requires params.click_index".into(),
+                };
+            };
+            return match host.click(click_idx as usize) {
+                Ok(()) => {
+                    let _ = host.step();
+                    let m = host.sessions_metrics();
+                    AdpResponse {
+                        ok: true,
+                        method: req.method.clone(),
+                        kernel: "native_app".into(),
+                        data: json!({
+                            "clicked": click_idx,
+                            "clicks_offered": m.clicks_offered,
+                            "dispatches": m.dispatches,
+                        }),
+                        err: String::new(),
+                    }
+                }
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "cdp.send" => {
+            let Some(cdp_method) = req.params.get("method").and_then(|v| v.as_str()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "cdp.send requires params.method".into(),
+                };
+            };
+            let cdp_params = req
+                .params
+                .get("params")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            return match host.cdp_send_async(req.tab_id, cdp_method, cdp_params) {
+                Ok(request_id) => AdpResponse {
+                    ok: true,
+                    method: req.method.clone(),
+                    kernel: "webview2".into(),
+                    data: json!({
+                        "request_id": request_id,
+                        "queued": true,
+                        "cdp_method": cdp_method,
+                    }),
+                    err: String::new(),
+                },
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        _ => {}
+    }
+
     let tab_idx = match resolve_target_tab_index(host, req.tab_id) {
         Ok(i) => i,
         Err(err) => {

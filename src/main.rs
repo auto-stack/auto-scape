@@ -74,6 +74,11 @@ fn main() {
     let mut desktop = false;
     let mut desktop_endpoint = None;
     let mut shell_kind = ShellKind::Auto;
+    let mut headless = false;
+    let mut headless_viewport = auto_scape::headless::HeadlessViewport::default();
+    let mut resource_block = auto_scape::headless::ResourceBlockPolicy::default();
+    let mut remote_debugging_port: Option<u16> = None;
+    let mut adp_stdio = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, attached) = a
@@ -147,6 +152,37 @@ fn main() {
                     Some("rust") => shell_kind = ShellKind::Rust,
                     _ => invalid_launch("--shell expects auto or rust"),
                 }
+            }
+            "--headless" => headless = true,
+            "--adp-stdio" => {
+                adp_stdio = true;
+                headless = true;
+            }
+            "--viewport" => {
+                let spec = attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .unwrap_or_else(|| invalid_launch("--viewport expects <W>x<H>[@<scale>]"));
+                headless_viewport = auto_scape::headless::HeadlessViewport::parse(&spec)
+                    .unwrap_or_else(|e| invalid_launch(&e));
+            }
+            "--block-resources" => {
+                let csv = attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .unwrap_or_else(|| invalid_launch("--block-resources expects csv list"));
+                resource_block = auto_scape::headless::ResourceBlockPolicy::from_cli_csv(&csv)
+                    .unwrap_or_else(|e| invalid_launch(&e));
+            }
+            "--remote-debugging-port" => {
+                let port_s = attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .unwrap_or_else(|| invalid_launch("--remote-debugging-port expects <port>"));
+                let port: u16 = port_s
+                    .parse()
+                    .unwrap_or_else(|_| invalid_launch("--remote-debugging-port expects valid u16"));
+                remote_debugging_port = Some(port);
             }
             // The AutoOS launcher sends both its current and compatibility flags.
             "--autodesk-incubate" => {}
@@ -238,6 +274,91 @@ fn main() {
     if let Some(spec) = &script_spec {
         host.install_script(parse_script(spec));
     }
+    host = host.with_headless(headless);
+    host.set_viewport(headless_viewport);
+    host.set_resource_block(resource_block);
+
+    if adp_stdio {
+        let mut pool = auto_scape::headless::HeadlessContextPool::from_default_host(host);
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) = auto_scape::adp_gateway::run_adp_stdio(
+            &mut pool,
+            stdin.lock(),
+            stdout.lock(),
+        ) {
+            eprintln!("auto-scape --adp-stdio: {err}");
+            std::process::exit(1);
+        }
+        pool.shutdown_all();
+        return;
+    }
+
+    if headless {
+        let has_script = script_spec.is_some();
+        let pool = std::sync::Arc::new(std::sync::Mutex::new(
+            auto_scape::headless::HeadlessContextPool::from_default_host(host),
+        ));
+        let mut gateway = remote_debugging_port.map(|port| {
+            let gw = auto_scape::adp_gateway::AdpGatewayServer::start(port, std::sync::Arc::clone(&pool))
+                .unwrap_or_else(|e| {
+                    eprintln!("auto-scape: failed to start ADP gateway on 127.0.0.1:{port}: {e}");
+                    std::process::exit(4);
+                });
+            println!("ADP_HTTP={}", gw.http_url());
+            println!("ADP_WS={}", gw.ws_url());
+            gw
+        });
+        if has_script {
+            let deadline = Instant::now() + Duration::from_millis(hold_ms.max(1000));
+            loop {
+                let done = {
+                    let mut guard = pool.lock().unwrap();
+                    guard
+                        .with_context_mut("default", |ctx| {
+                            ctx.host.poll_ape_updates();
+                            let _ = ctx.host.step();
+                            ctx.host.script_done()
+                        })
+                        .unwrap_or(true)
+                };
+                if done || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let (mut ev, script_completed) = {
+                let mut guard = pool.lock().unwrap();
+                guard
+                    .with_context_mut("default", |ctx| {
+                        (ctx.host.evidence(), ctx.host.script_done())
+                    })
+                    .unwrap_or_else(|_| (serde_json::json!({}), false))
+            };
+            ev["headless"] = serde_json::json!(true);
+            ev["script_completed"] = serde_json::json!(script_completed);
+            ev["viewport"] = serde_json::json!(headless_viewport);
+            if let Some(gw) = gateway.as_mut() {
+                ev["adp_http"] = serde_json::json!(gw.http_url());
+                ev["adp_ws"] = serde_json::json!(gw.ws_url());
+                gw.shutdown();
+            }
+            if let Some(path) = evidence_path {
+                write_evidence(&path, &ev);
+            }
+            pool.lock().unwrap().shutdown_all();
+            std::process::exit(if script_completed { 0 } else { 9 });
+        }
+        if let Some(mut gw) = gateway {
+            while !gw.should_stop() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            gw.shutdown();
+        }
+        pool.lock().unwrap().shutdown_all();
+        return;
+    }
+
     let app = app_identity(&resources);
     let app_for_observer = app.clone();
     if shell_kind == ShellKind::Auto {
