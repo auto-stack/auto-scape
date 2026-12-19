@@ -1,0 +1,691 @@
+//! Built-in MCP Server for AutoScape (PLAN-028, Tier 2B).
+//!
+//! Exposes unified multi-kernel browser automation (`app://`, `add://`, `http(s)://` WebView2,
+//! APE tool tabs) to external AI Agents over:
+//! - Stdio JSON-RPC 2.0 (`--mcp-stdio`)
+//! - Loopback-only HTTP + SSE (`--mcp-port <port>`, `GET /health`, `GET /sse`, `POST /mcp`)
+//!
+//! Zero external crate dependencies.
+
+use crate::adp::{execute_adp_request, AdpRequest};
+use crate::ai_snapshot::{
+    capture_host_snapshot, check_actionability, diff_snapshots, extract_som_marks_from_snapshot,
+    wait_for_condition, DialogPolicy, DialogRecord, RefTarget, SemanticSnapshot, TraceRecorder,
+    WaitCondition,
+};
+use crate::browser_shell::ShellAppKind;
+use crate::headless::{ContextCreateOptions, HeadlessContextPool};
+use crate::page_tools::extract_reader_autodown;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+pub struct McpSession {
+    pub pool: HeadlessContextPool,
+    last_snapshots: BTreeMap<String, SemanticSnapshot>,
+    next_snapshot_id: u64,
+    pub dialog_policy: DialogPolicy,
+    pub dialog_log: Vec<DialogRecord>,
+    pub trace: TraceRecorder,
+}
+
+impl McpSession {
+    pub fn new(pool: HeadlessContextPool) -> Self {
+        Self {
+            pool,
+            last_snapshots: BTreeMap::new(),
+            next_snapshot_id: 1,
+            dialog_policy: DialogPolicy::default(),
+            dialog_log: Vec::new(),
+            trace: TraceRecorder::new(),
+        }
+    }
+
+    pub fn tools_list() -> Value {
+        json!({
+            "tools": [
+                tool_def("tabs_list", "List open tabs in the active context.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("tab_open", "Open a new tab and optionally navigate to a URL (app://, add://, http(s)://).", json!({"type":"object","properties":{"context_id":{"type":"string"},"url":{"type":"string"}}})),
+                tool_def("tab_select", "Select an open tab by tab_id or index.", json!({"type":"object","properties":{"context_id":{"type":"string"},"tab_id":{"type":"integer"},"index":{"type":"integer"}}})),
+                tool_def("tab_close", "Close an open tab by tab_id or index.", json!({"type":"object","properties":{"context_id":{"type":"string"},"tab_id":{"type":"integer"},"index":{"type":"integer"}}})),
+                tool_def("navigate", "Navigate active tab to a URL.", json!({"type":"object","required":["url"],"properties":{"context_id":{"type":"string"},"url":{"type":"string"}}})),
+                tool_def("back", "Navigate back in history.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("forward", "Navigate forward in history.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("reload", "Reload active tab.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("snapshot", "Capture a compact LLM semantic snapshot with @eN Ref IDs (supports incremental diff).", json!({"type":"object","properties":{"context_id":{"type":"string"},"diff":{"type":"boolean"}}})),
+                tool_def("click", "Click an interactive element by its @eN ref_id (runs actionability check first).", json!({"type":"object","required":["ref_id"],"properties":{"context_id":{"type":"string"},"ref_id":{"type":"string"}}})),
+                tool_def("type_text", "Type text into a native package input or web element.", json!({"type":"object","required":["text"],"properties":{"context_id":{"type":"string"},"message":{"type":"string"},"occurrence":{"type":"integer"},"text":{"type":"string"}}})),
+                tool_def("wait_for", "Event-driven wait for text, ref_id, url_contains, or network_idle.", json!({"type":"object","properties":{"context_id":{"type":"string"},"text":{"type":"string"},"ref_id":{"type":"string"},"url_contains":{"type":"string"},"network_idle":{"type":"boolean"},"timeout_ms":{"type":"integer"}}})),
+                tool_def("extract_autodown", "Distill current page or supplied HTML into clean AutoDown Markdown.", json!({"type":"object","properties":{"context_id":{"type":"string"},"html":{"type":"string"},"url":{"type":"string"}}})),
+                tool_def("screenshot_som", "Generate Set-of-Marks (@eN bounding boxes) and queue WebView2 screenshot when applicable.", json!({"type":"object","properties":{"context_id":{"type":"string"},"overlay":{"type":"boolean"}}})),
+                tool_def("set_dialog_policy", "Configure JS dialog handling (auto_dismiss, auto_accept, accept_with_text, queue).", json!({"type":"object","required":["mode"],"properties":{"mode":{"type":"string"},"text":{"type":"string"}}})),
+                tool_def("downloads_list", "List current download tasks.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("trace_export", "Export recorded tool trace steps as JSON (optionally write to path).", json!({"type":"object","properties":{"path":{"type":"string"}}})),
+                tool_def("context_manage", "Create, list, or close isolated ephemeral browser contexts.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["create","list","close"]},"context_id":{"type":"string"},"name":{"type":"string"},"ephemeral":{"type":"boolean"}}})),
+            ]
+        })
+    }
+
+    pub fn handle_mcp_message(&mut self, msg: &Value) -> Option<Value> {
+        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let id = msg.get("id").cloned();
+
+        // Notifications have no `id` and expect no reply.
+        if method.starts_with("notifications/") || id.is_none() {
+            return None;
+        }
+        let id = id.unwrap();
+
+        match method {
+            "initialize" => Some(jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "autoscape",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )),
+            "ping" => Some(jsonrpc_ok(id, json!({}))),
+            "tools/list" => Some(jsonrpc_ok(id, Self::tools_list())),
+            "tools/call" => {
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let (ok, payload, err_msg) = self.call_tool(name, &args);
+                if ok {
+                    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into());
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": payload,
+                            "isError": false,
+                        }),
+                    ))
+                } else {
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": err_msg }],
+                            "isError": true,
+                        }),
+                    ))
+                }
+            }
+            other => Some(jsonrpc_err(id, -32601, format!("unknown MCP method: {other}"))),
+        }
+    }
+
+    fn current_url(&mut self, context_id: &str) -> String {
+        self.pool
+            .with_context_mut(context_id, |ctx| {
+                ctx.host.active_tab().committed_address().unwrap_or("").to_string()
+            })
+            .unwrap_or_default()
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Value) -> (bool, Value, String) {
+        let context_id = args
+            .get("context_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
+        let before_url = self.current_url(&context_id);
+        let started = Instant::now();
+        let mut diff_text: Option<String> = None;
+
+        let res: Result<Value, String> = match name {
+            "tabs_list" => self.route_adp(&context_id, "tabs.list", args),
+            "tab_open" => self.route_adp(&context_id, "tabs.open", args),
+            "tab_select" => self.route_adp(&context_id, "tabs.select", args),
+            "tab_close" => self.route_adp(&context_id, "tabs.close", args),
+            "navigate" => self.route_adp(&context_id, "page.navigate", args),
+            "back" => self.route_adp(&context_id, "page.back", args),
+            "forward" => self.route_adp(&context_id, "page.forward", args),
+            "reload" => self.route_adp(&context_id, "page.reload", args),
+            "snapshot" => {
+                let want_diff = args.get("diff").and_then(|v| v.as_bool()).unwrap_or(false);
+                let sid = self.next_snapshot_id;
+                self.next_snapshot_id += 1;
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        ctx.host.poll_ape_updates();
+                        let _ = ctx.host.step();
+                        capture_host_snapshot(&ctx.host, sid)
+                    })
+                    .map(|snap| {
+                        let diff = if want_diff {
+                            self.last_snapshots
+                                .get(&context_id)
+                                .map(|prev| diff_snapshots(prev, &snap))
+                        } else {
+                            None
+                        };
+                        if let Some(d) = &diff {
+                            diff_text = Some(d.compact_diff.clone());
+                        }
+                        self.last_snapshots.insert(context_id.clone(), snap.clone());
+                        json!({
+                            "snapshot": snap,
+                            "diff": diff,
+                        })
+                    })
+            }
+            "click" => {
+                let ref_id = args.get("ref_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if ref_id.is_empty() {
+                    Err("click requires arguments.ref_id".into())
+                } else {
+                    if !self.last_snapshots.contains_key(&context_id) {
+                        let sid = self.next_snapshot_id;
+                        self.next_snapshot_id += 1;
+                        if let Ok(s) = self
+                            .pool
+                            .with_context_mut(&context_id, |ctx| capture_host_snapshot(&ctx.host, sid))
+                        {
+                            self.last_snapshots.insert(context_id.clone(), s);
+                        }
+                    }
+                    let node_opt = self
+                        .last_snapshots
+                        .get(&context_id)
+                        .and_then(|s| s.find_ref(ref_id))
+                        .cloned();
+                    match node_opt {
+                        None => Err(format!("ref_id `{ref_id}` not found in latest snapshot")),
+                        Some(node) => {
+                            let check = check_actionability(&node);
+                            if !check.actionable {
+                                Err(format!("element not actionable: {}", check.reasons.join("; ")))
+                            } else {
+                                let target = node.target.clone();
+                                let action_res = self.pool.with_context_mut(&context_id, |ctx| {
+                                    match target {
+                                        RefTarget::AppButton { click_index } => {
+                                            ctx.host.click(click_index)?;
+                                            let _ = ctx.host.step();
+                                            Ok(json!({ "clicked": ref_id, "click_index": click_index }))
+                                        }
+                                        RefTarget::CatalogApp { canonical } => {
+                                            ctx.host.navigate(&canonical)?;
+                                            let _ = ctx.host.step();
+                                            Ok(json!({ "clicked": ref_id, "navigated": canonical }))
+                                        }
+                                        RefTarget::ApeAction { ape_tab_id, action } => {
+                                            ctx.host.dispatch_ape_tab_event(
+                                                &ape_tab_id,
+                                                &action,
+                                                Value::Null,
+                                            )?;
+                                            ctx.host.poll_ape_updates();
+                                            Ok(json!({ "clicked": ref_id, "ape_action": action }))
+                                        }
+                                        RefTarget::WebSelector { selector } => {
+                                            let req_id = ctx.host.cdp_send_async(
+                                                None,
+                                                "Runtime.evaluate",
+                                                json!({
+                                                    "expression": format!(
+                                                        "(() => {{ const el = document.querySelector({}); if (el) {{ el.click(); return true; }} return false; }})()",
+                                                        serde_json::to_string(&selector).unwrap_or_else(|_| "\"\"".into())
+                                                    )
+                                                }),
+                                            )?;
+                                            Ok(json!({ "clicked": ref_id, "cdp_request_id": req_id }))
+                                        }
+                                        RefTarget::DocBlock { .. } | RefTarget::TextOnly => {
+                                            Err(format!("ref_id `{ref_id}` is not clickable"))
+                                        }
+                                    }
+                                });
+                                match action_res {
+                                    Ok(Ok(val)) => {
+                                        let sid = self.next_snapshot_id;
+                                        self.next_snapshot_id += 1;
+                                        if let Ok(after) = self.pool.with_context_mut(&context_id, |ctx| {
+                                            capture_host_snapshot(&ctx.host, sid)
+                                        }) {
+                                            if let Some(prev) = self.last_snapshots.get(&context_id) {
+                                                diff_text = Some(diff_snapshots(prev, &after).compact_diff);
+                                            }
+                                            self.last_snapshots.insert(context_id.clone(), after);
+                                        }
+                                        Ok(val)
+                                    }
+                                    Ok(Err(e)) | Err(e) => Err(e),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "type_text" => {
+                let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let message = args.get("message").and_then(|v| v.as_str()).unwrap_or("SetInput").to_string();
+                let occurrence = args.get("occurrence").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        ctx.host.package_input(&message, occurrence, Some(text.clone()))
+                    })
+                    .and_then(|r| r.map(|_| json!({ "typed": text, "message": message })))
+            }
+            "wait_for" => {
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(2_000);
+                let cond = if let Some(r) = args.get("ref_id").and_then(|v| v.as_str()) {
+                    WaitCondition::RefExists(r.to_string())
+                } else if let Some(t) = args.get("text").and_then(|v| v.as_str()) {
+                    WaitCondition::TextContains(t.to_string())
+                } else if let Some(u) = args.get("url_contains").and_then(|v| v.as_str()) {
+                    WaitCondition::UrlContains(u.to_string())
+                } else if args.get("network_idle").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    WaitCondition::NetworkIdle
+                } else {
+                    WaitCondition::NetworkIdle
+                };
+                let sid_ref = &mut self.next_snapshot_id;
+                self.pool
+                    .with_context_mut(&context_id, |ctx| wait_for_condition(&mut ctx.host, &cond, timeout_ms, sid_ref))
+                    .map(|outcome| {
+                        self.last_snapshots.insert(context_id.clone(), outcome.snapshot.clone());
+                        serde_json::to_value(outcome).unwrap_or(json!({}))
+                    })
+            }
+            "extract_autodown" => {
+                if let Some(raw_html) = args.get("html").and_then(|v| v.as_str()) {
+                    let src = args.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+                    let art = extract_reader_autodown(src, raw_html);
+                    Ok(json!({
+                        "title": art.title,
+                        "source_url": art.source_url,
+                        "word_count": art.word_count,
+                        "autodown": art.autodown_body,
+                    }))
+                } else {
+                    self.pool
+                        .with_context_mut(&context_id, |ctx| {
+                            let tab = ctx.host.active_tab();
+                            if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
+                                Ok(json!({
+                                    "title": web.title,
+                                    "source_url": web.address,
+                                    "autodown": web.body,
+                                }))
+                            } else if matches!(
+                                tab.committed.as_ref().map(|p| &p.target.kind),
+                                Some(ShellAppKind::WebView)
+                            ) {
+                                ctx.host.enter_reader_mode()?;
+                                Ok(json!({ "status": "reader_extraction_queued" }))
+                            } else {
+                                let snap = capture_host_snapshot(&ctx.host, 0);
+                                Ok(json!({
+                                    "title": snap.title,
+                                    "source_url": snap.url,
+                                    "autodown": snap.compact_text,
+                                }))
+                            }
+                        })
+                        .and_then(|r| r)
+                }
+            }
+            "screenshot_som" => {
+                let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(true);
+                let sid = self.next_snapshot_id;
+                self.next_snapshot_id += 1;
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let snap = capture_host_snapshot(&ctx.host, sid);
+                    let marks = extract_som_marks_from_snapshot(&snap);
+                    let is_wv = matches!(
+                        ctx.host.active_tab().committed.as_ref().map(|p| &p.target.kind),
+                        Some(ShellAppKind::WebView)
+                    );
+                    let cdp_req_id = if is_wv {
+                        ctx.host
+                            .cdp_send_async(None, "Page.captureScreenshot", json!({ "format": "png" }))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    json!({
+                        "kernel": snap.kernel,
+                        "overlay": overlay,
+                        "marks": marks,
+                        "cdp_screenshot_request_id": cdp_req_id,
+                    })
+                })
+            }
+            "set_dialog_policy" => {
+                let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("auto_dismiss");
+                let policy = match mode {
+                    "auto_accept" => DialogPolicy::AutoAccept,
+                    "auto_dismiss" => DialogPolicy::AutoDismiss,
+                    "accept_with_text" => DialogPolicy::AcceptWithText(
+                        args.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                    ),
+                    "queue" => DialogPolicy::Queue,
+                    other => return (false, Value::Null, format!("unknown dialog policy `{other}`")),
+                };
+                self.dialog_policy = policy.clone();
+                Ok(json!({ "policy": policy }))
+            }
+            "downloads_list" => self.pool.with_context_mut(&context_id, |ctx| {
+                let panel = ctx.host.downloads_panel();
+                let tasks: Vec<Value> = panel
+                    .tasks
+                    .iter()
+                    .map(|t| json!({ "name": t.file_name(), "state": t.label() }))
+                    .collect();
+                json!({ "tasks": tasks, "available": panel.available })
+            }),
+            "trace_export" => {
+                if let Some(path_s) = args.get("path").and_then(|v| v.as_str()) {
+                    match self.trace.export_to_file(Path::new(path_s)) {
+                        Ok(bytes) => Ok(json!({
+                            "path": path_s,
+                            "bytes": bytes,
+                            "steps_count": self.trace.steps().len(),
+                        })),
+                        Err(err) => Err(err.to_string()),
+                    }
+                } else {
+                    Ok(self.trace.export_json())
+                }
+            }
+            "context_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+                match action {
+                    "list" => Ok(json!({ "contexts": self.pool.list_contexts() })),
+                    "create" => {
+                        let opts = ContextCreateOptions {
+                            name: args.get("name").and_then(|v| v.as_str()).map(str::to_string),
+                            ephemeral: args.get("ephemeral").and_then(|v| v.as_bool()).unwrap_or(true),
+                            viewport: None,
+                            resource_block: None,
+                        };
+                        self.pool
+                            .create_context(opts)
+                            .map(|s| serde_json::to_value(s).unwrap_or(json!({})))
+                    }
+                    "close" => {
+                        let cid = args.get("context_id").and_then(|v| v.as_str()).unwrap_or("");
+                        self.last_snapshots.remove(cid);
+                        self.pool
+                            .close_context(cid)
+                            .map(|()| json!({ "closed": cid }))
+                    }
+                    other => Err(format!("unknown context_manage action `{other}`")),
+                }
+            }
+            other => Err(format!("unknown MCP tool `{other}`")),
+        };
+
+        let after_url = self.current_url(&context_id);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match res {
+            Ok(payload) => {
+                self.trace.record(
+                    &context_id,
+                    name,
+                    args.clone(),
+                    true,
+                    elapsed_ms,
+                    before_url,
+                    after_url,
+                    diff_text,
+                    None,
+                );
+                (true, payload, String::new())
+            }
+            Err(err) => {
+                self.trace.record(
+                    &context_id,
+                    name,
+                    args.clone(),
+                    false,
+                    elapsed_ms,
+                    before_url,
+                    after_url,
+                    diff_text,
+                    Some(err.clone()),
+                );
+                (false, Value::Null, err)
+            }
+        }
+    }
+
+    fn route_adp(&mut self, context_id: &str, method: &str, args: &Value) -> Result<Value, String> {
+        let tab_id = args
+            .get("tab_id")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize);
+        let req = AdpRequest {
+            method: method.to_string(),
+            tab_id,
+            params: args.clone(),
+        };
+        let res = self
+            .pool
+            .with_context_mut(context_id, |ctx| execute_adp_request(&mut ctx.host, &req))?;
+        if res.ok {
+            Ok(res.data)
+        } else {
+            Err(res.err)
+        }
+    }
+}
+
+fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": input_schema,
+    })
+}
+
+fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn jsonrpc_err(id: Value, code: i32, message: String) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+/// Runs MCP over newline-delimited stdio JSON-RPC 2.0 until EOF.
+pub fn run_mcp_stdio(
+    session: &mut McpSession,
+    reader: impl BufRead,
+    mut writer: impl Write,
+) -> std::io::Result<()> {
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => session.handle_mcp_message(&msg),
+            Err(err) => Some(jsonrpc_err(Value::Null, -32700, format!("parse error: {err}"))),
+        };
+        if let Some(resp) = reply {
+            let encoded = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+            writeln!(writer, "{encoded}")?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Loopback HTTP + SSE MCP Server
+// ---------------------------------------------------------------------------
+
+pub struct McpHttpServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl McpHttpServer {
+    pub fn start(port: u16, session: Arc<Mutex<McpSession>>) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port))?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("autoscape-mcp-http".into())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let sess = Arc::clone(&session);
+                            let _ = thread::spawn(move || {
+                                let _ = handle_mcp_http(stream, sess);
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn http_url(&self) -> String {
+        format!("http://{}/mcp", self.addr)
+    }
+
+    pub fn sse_url(&self) -> String {
+        format!("http://{}/sse", self.addr)
+    }
+
+    pub fn should_stop(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for McpHttpServer {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn handle_mcp_http(mut stream: TcpStream, session: Arc<Mutex<McpSession>>) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    match (method, path) {
+        ("GET", "/health") => write_http(&mut stream, 200, "OK", "application/json", "{\"ok\":true,\"server\":\"autoscape-mcp\"}"),
+        ("GET", "/sse") => {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\n\
+                 Content-Type: text/event-stream\r\n\
+                 Cache-Control: no-cache\r\n\
+                 Connection: close\r\n\r\n\
+                 event: endpoint\ndata: /mcp\n\n"
+            )?;
+            stream.flush()
+        }
+        ("POST", "/mcp") => {
+            if content_length > 4 * 1024 * 1024 {
+                return write_http(&mut stream, 413, "Payload Too Large", "application/json", "{\"error\":\"payload too large\"}");
+            }
+            let mut buf = vec![0u8; content_length];
+            reader.read_exact(&mut buf)?;
+            let text = String::from_utf8_lossy(&buf);
+            let reply = match serde_json::from_str::<Value>(&text) {
+                Ok(msg) => {
+                    let Ok(mut guard) = session.lock() else {
+                        return write_http(&mut stream, 500, "Error", "application/json", "{\"error\":\"lock poisoned\"}");
+                    };
+                    guard.handle_mcp_message(&msg)
+                }
+                Err(err) => Some(jsonrpc_err(Value::Null, -32700, format!("parse error: {err}"))),
+            };
+            match reply {
+                Some(resp) => {
+                    let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
+                    write_http(&mut stream, 200, "OK", "application/json; charset=utf-8", &body)
+                }
+                None => write_http(&mut stream, 202, "Accepted", "application/json", "{}"),
+            }
+        }
+        _ => write_http(&mut stream, 404, "Not Found", "application/json", "{\"error\":\"not found\"}"),
+    }
+}
+
+fn write_http(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )?;
+    stream.flush()
+}

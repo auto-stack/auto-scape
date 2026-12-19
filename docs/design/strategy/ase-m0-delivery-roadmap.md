@@ -240,7 +240,7 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 | Tier 1A | [025 · 外壳产品化补齐、高频快捷键与日用浏览体验](../../plans/archived/025-shell-daily-browsing-and-ui-wiring.md) | 已归档 | Proxy/APE/DevTools UI 接入、全套快捷键、页内查找、页面缩放、撤销关闭页签、搜索引擎与地址栏联想 |
 | Tier 1B | [026 · 页面输出、书签树、阅读模式与收口](../../plans/archived/026-export-bookmarks-reader-and-tabs.md) | 已归档 | PDF/文档导出、书签树与 HTML 导入导出、阅读模式、页签固定/分组/静音、PLAN-017/018 收口 |
 | Tier 2A | [027 · ADP v2、CDP 桥接与 Headless 模式](../../plans/archived/027-adp-v2-cdp-bridge-and-headless.md) | 已归档 | 跨进程 JSON-RPC/WS 网关、WebView2 CDP 桥接、`--headless`、省流阻断与并发隔离上下文池 |
-| Tier 2B | 028 · 内置 MCP Server 与 LLM 语义快照 | 待启动 | MCP 工具集、AXTree/VTree/BlockTree Ref ID 快照与 Diff、SoM 标注截屏、AutoDown 蒸馏、智能等待与 Trace |
+| Tier 2B | [028 · 内置 MCP Server 与 LLM 语义快照](../../plans/archived/028-mcp-server-semantic-snapshot-som-trace.md) | 已归档 | MCP 工具集、AXTree/VTree/BlockTree Ref ID 快照与 Diff、SoM 标注截屏、AutoDown 蒸馏、智能等待与 Trace |
 | Tier 2C | 029 · AI 安全护栏、HITL 接管与 Copilot 插件 | 待启动 | 域名白名单/审批闸门/注入隔离、Live Handoff、官方 AI Copilot 侧边栏 APE 插件与录制回放 |
 | Tier 3A | 030 · 公网 `app://` 安全沙箱与远程服务绑定 | 待启动 | 目录沙箱、SQLite、特权关闸、Ed25519 验签、缓存配额/换装 UI、远程 ServiceBinding |
 | Tier 3B | 031 · 多窗口/无痕、`browser.netRequest` 与跨平台 | 待启动 | 多窗口/InPrivate/多 Profile、扩展权限、内容拦截原语与广告拦截插件、`WebEngineBackend` 抽象 |

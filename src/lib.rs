@@ -3,6 +3,7 @@
 pub mod add_doc;
 pub mod adp;
 pub mod adp_gateway;
+pub mod ai_snapshot;
 pub mod ape_ext_host;
 pub mod ape_host;
 pub mod auto_shell;
@@ -14,6 +15,7 @@ pub mod downloads;
 pub mod headless;
 pub mod history_store;
 pub mod install_layout;
+pub mod mcp_server;
 pub mod page_tools;
 pub mod proxy_manager;
 pub mod remote_app;

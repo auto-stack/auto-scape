@@ -79,6 +79,8 @@ fn main() {
     let mut resource_block = auto_scape::headless::ResourceBlockPolicy::default();
     let mut remote_debugging_port: Option<u16> = None;
     let mut adp_stdio = false;
+    let mut mcp_stdio = false;
+    let mut mcp_port: Option<u16> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, attached) = a
@@ -156,6 +158,21 @@ fn main() {
             "--headless" => headless = true,
             "--adp-stdio" => {
                 adp_stdio = true;
+                headless = true;
+            }
+            "--mcp-stdio" => {
+                mcp_stdio = true;
+                headless = true;
+            }
+            "--mcp-port" => {
+                let port_s = attached
+                    .map(str::to_owned)
+                    .or_else(|| args.next())
+                    .unwrap_or_else(|| invalid_launch("--mcp-port expects <port>"));
+                let port: u16 = port_s
+                    .parse()
+                    .unwrap_or_else(|_| invalid_launch("--mcp-port expects valid u16"));
+                mcp_port = Some(port);
                 headless = true;
             }
             "--viewport" => {
@@ -291,6 +308,41 @@ fn main() {
             std::process::exit(1);
         }
         pool.shutdown_all();
+        return;
+    }
+
+    if mcp_stdio {
+        let pool = auto_scape::headless::HeadlessContextPool::from_default_host(host);
+        let mut session = auto_scape::mcp_server::McpSession::new(pool);
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        if let Err(err) =
+            auto_scape::mcp_server::run_mcp_stdio(&mut session, stdin.lock(), stdout.lock())
+        {
+            eprintln!("auto-scape --mcp-stdio: {err}");
+            std::process::exit(1);
+        }
+        session.pool.shutdown_all();
+        return;
+    }
+
+    if let Some(port) = mcp_port {
+        let pool = auto_scape::headless::HeadlessContextPool::from_default_host(host);
+        let session = std::sync::Arc::new(std::sync::Mutex::new(
+            auto_scape::mcp_server::McpSession::new(pool),
+        ));
+        let mut srv = auto_scape::mcp_server::McpHttpServer::start(port, std::sync::Arc::clone(&session))
+            .unwrap_or_else(|e| {
+                eprintln!("auto-scape: failed to start MCP HTTP server on 127.0.0.1:{port}: {e}");
+                std::process::exit(4);
+            });
+        println!("MCP_HTTP={}", srv.http_url());
+        println!("MCP_SSE={}", srv.sse_url());
+        while !srv.should_stop() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        srv.shutdown();
+        session.lock().unwrap().pool.shutdown_all();
         return;
     }
 
