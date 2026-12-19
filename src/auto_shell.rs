@@ -177,6 +177,13 @@ struct SyncSnapshot {
     proxy_panel: ProxyPanelSyncRow,
     extensions_panel: ExtensionsPanelSyncRow,
     devtools_panel: DevToolsPanelSyncRow,
+    page_tools: PageToolsSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PageToolsSyncRow {
+    in_reader_mode: bool,
+    export_status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,10 +402,29 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         .map(|(index, tab)| {
             let pending = tab.pending.is_some();
             let title = tab.title().to_string();
+            let mut prefix = String::new();
+            if tab.pinned {
+                prefix.push_str("📌 ");
+            }
+            if let Some(gid) = tab.group_id.as_deref() {
+                if let Some(gname) = host.tab_group_name(gid) {
+                    prefix.push_str(&format!("[{gname}] "));
+                }
+            }
+            if tab.muted {
+                prefix.push_str("🔇 ");
+            } else if tab.playing_audio {
+                prefix.push_str("🔊 ");
+            }
+            let decorated = if prefix.is_empty() {
+                title.clone()
+            } else {
+                format!("{prefix}{title}")
+            };
             TabSyncRow {
                 index: index as i32,
                 id: tab.id as i32,
-                display_title: truncate_tab_title(&title, pending, narrow),
+                display_title: truncate_tab_title(&decorated, pending, narrow),
                 title,
                 active: index == active,
                 pending,
@@ -649,6 +675,10 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             open: host.devtools_panel_open(),
             domain: host.devtools_domain().to_string(),
             snapshot: host.devtools_snapshot_json().to_string(),
+        },
+        page_tools: PageToolsSyncRow {
+            in_reader_mode: host.in_reader_mode(),
+            export_status: host.last_export_status().to_string(),
         },
     }
 }
@@ -1092,6 +1122,17 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.page_tools != snap.page_tools) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncPageTools",
+                &[
+                    AceStateValue::Bool(snap.page_tools.in_reader_mode),
+                    AceStateValue::Str(snap.page_tools.export_status.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1321,7 +1362,12 @@ impl AutoShellRuntime {
             | ShellAction::ZoomReset
             | ShellAction::OpenDevTools
             | ShellAction::OpenProxyPanel
-            | ShellAction::OpenExtensionsPanel => host.execute_script_action(action),
+            | ShellAction::OpenExtensionsPanel
+            | ShellAction::PinActiveTab
+            | ShellAction::MuteActiveTab
+            | ShellAction::EnterReaderMode
+            | ShellAction::ExportPage(_)
+            | ShellAction::ExportBookmarksHtml(_) => host.execute_script_action(action),
         }
     }
 
@@ -1479,6 +1525,15 @@ impl AutoShellRuntime {
             "escape_overlay" => {
                 host.escape_overlay();
                 Ok(())
+            }
+            "pin_active_tab" => host.toggle_pin_tab(host.active_index()).map(|_| ()),
+            "mute_active_tab" => host.toggle_mute_tab(host.active_index()).map(|_| ()),
+            "enter_reader_mode" => host.enter_reader_mode(),
+            "exit_reader_mode" => host.exit_reader_mode(),
+            "export_page_default" => host.export_active_page_default().map(|_| ()),
+            "export_bookmarks_default" => {
+                let path = host.store().root().join("exports").join("bookmarks.html");
+                host.export_bookmarks_html(&path).map(|_| ())
             }
             "open_address" => host.navigate(arg),
             "hover_in" => {

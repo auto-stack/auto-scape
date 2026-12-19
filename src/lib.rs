@@ -12,6 +12,7 @@ pub mod daily_browsing;
 pub mod downloads;
 pub mod history_store;
 pub mod install_layout;
+pub mod page_tools;
 pub mod proxy_manager;
 pub mod remote_app;
 pub mod session_store;

@@ -104,7 +104,14 @@ widget App {
         SyncExtensionsPanel(bool, str, str),
         ClearApePlugins,
         PushApePlugin(str, str, bool, bool),
-        SyncDevToolsPanel(bool, str, str)
+        SyncDevToolsPanel(bool, str, str),
+        PinActiveTab,
+        MuteActiveTab,
+        EnterReaderMode,
+        ExitReaderMode,
+        ExportPageDefault,
+        ExportBookmarksDefault,
+        SyncPageTools(bool, str)
     }
 
     bind {
@@ -115,6 +122,7 @@ widget App {
         "Ctrl+H" -> .OpenHistory
         "Ctrl+F" -> .OpenFind
         "Ctrl+R" -> .Refresh
+        "Ctrl+P" -> .ExportPageDefault
         "Ctrl+Shift+T" -> .ReopenClosedTab
         "F12" -> .OpenDevTools
         "Ctrl+=" -> .ZoomIn
@@ -202,6 +210,8 @@ widget App {
         var devtools_open bool = false
         var devtools_domain str = "elements"
         var devtools_snapshot str = ""
+        var in_reader_mode bool = false
+        var export_status str = ""
     }
 
     view {
@@ -301,6 +311,8 @@ widget App {
                 col (style: "absolute top-[89px] right-3 w-48 p-1 gap-0.5 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50") {
                     button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "重新打开关闭的页签" { onclick: .ReopenClosedTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "固定/取消固定页签" { onclick: .PinActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "静音/取消静音" { onclick: .MuteActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "后退" { onclick: .Back, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
@@ -309,6 +321,8 @@ widget App {
                     button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "页内查找" { onclick: .OpenFind, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "阅读模式 (AutoDown)" { onclick: .EnterReaderMode, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "导出 PDF / 文档" { onclick: .ExportPageDefault, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "放大" { onclick: .ZoomIn, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "缩小" { onclick: .ZoomOut, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "重置缩放" { onclick: .ZoomReset, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
@@ -327,6 +341,7 @@ widget App {
                     button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "收藏面板" { onclick: .ToggleFavoritesPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "导出书签 HTML" { onclick: .ExportBookmarksDefault, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                 }
             }
 
@@ -423,6 +438,13 @@ widget App {
             // ── Region 4/5: Main content + collapsible favorites panel ──
             row (style: "flex-1 w-full gap-0") {
                 col (style: "flex-1 h-full gap-2 overflow-auto bg-muted") {
+                    if .in_reader_mode {
+                        row (style: "w-full px-3 py-2 gap-2 items-center bg-background border-b") {
+                            text "AutoDown 阅读模式" { style: "text-sm font-medium text-primary" }
+                            button "导出文档" { onclick: .ExportPageDefault, style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                            button "退出阅读模式" { onclick: .ExitReaderMode, style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                        }
+                    }
                     if .failure_text != "" {
                         row (style: "w-full px-3 py-2 gap-2 items-center bg-background border-b") {
                             text f"导航失败: ${.failure_text}" { style: "text-sm text-destructive" }
@@ -781,6 +803,9 @@ widget App {
                 text .status_line { style: "text-xs text-muted-foreground" }
                 if .zoom_percent != 100 {
                     text f"缩放 ${.zoom_percent}%" { style: "text-xs text-primary" }
+                }
+                if .export_status != "" {
+                    text .export_status { style: "text-xs text-muted-foreground" }
                 }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
@@ -1370,6 +1395,34 @@ widget App {
             .devtools_open = open
             .devtools_domain = domain
             .devtools_snapshot = snapshot
+        }
+        .PinActiveTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "pin_active_tab"
+        }
+        .MuteActiveTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "mute_active_tab"
+        }
+        .EnterReaderMode -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "enter_reader_mode"
+        }
+        .ExitReaderMode -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "exit_reader_mode"
+        }
+        .ExportPageDefault -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "export_page_default"
+        }
+        .ExportBookmarksDefault -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "export_bookmarks_default"
+        }
+        .SyncPageTools(in_reader_mode bool, export_status str) -> {
+            .in_reader_mode = in_reader_mode
+            .export_status = export_status
         }
     }
 }

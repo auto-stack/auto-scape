@@ -594,6 +594,12 @@ pub struct ShellTab {
     pub webview_segment_synced: bool,
     pub webview_title: Option<String>,
     pub webview_url: Option<String>,
+    /// PLAN-026：页签固定、分组、音频/静音与阅读模式返回地址。
+    pub pinned: bool,
+    pub group_id: Option<String>,
+    pub playing_audio: bool,
+    pub muted: bool,
+    pub reader_source_url: Option<String>,
 }
 
 impl ShellTab {
@@ -616,6 +622,11 @@ impl ShellTab {
             webview_segment_synced: false,
             webview_title: None,
             webview_url: None,
+            pinned: false,
+            group_id: None,
+            playing_audio: false,
+            muted: false,
+            reader_source_url: None,
         }
     }
 
@@ -770,6 +781,12 @@ pub enum ShellAction {
     OpenDevTools,
     OpenProxyPanel,
     OpenExtensionsPanel,
+    /// PLAN-026：页签固定/静音、阅读模式、导出 PDF/文档、导出书签 HTML。
+    PinActiveTab,
+    MuteActiveTab,
+    EnterReaderMode,
+    ExportPage(String),
+    ExportBookmarksHtml(String),
 }
 
 /// AutoScape 浏览器宿主：冻结登记表 + 页签表 + 导航状态机 + 收藏 +
@@ -895,6 +912,12 @@ pub struct AutoscapeHost {
     devtools_panel_open: bool,
     devtools_domain: String,
     devtools_snapshot_json: String,
+    /// PLAN-026：书签伴生元数据、页签分组与最近导出状态。
+    bookmark_meta: crate::page_tools::BookmarkMetaStore,
+    bookmark_meta_map: std::collections::BTreeMap<String, crate::page_tools::BookmarkEntryMeta>,
+    tab_groups: Vec<crate::page_tools::TabGroup>,
+    next_group_id: usize,
+    last_export_status: String,
 }
 
 impl AutoscapeHost {
@@ -929,6 +952,8 @@ impl AutoscapeHost {
             }
         }
         let store = BookmarkStore::new(config_root.clone());
+        let bookmark_meta = crate::page_tools::BookmarkMetaStore::new(config_root.clone());
+        let bookmark_meta_map = bookmark_meta.load();
         let search_store = crate::daily_browsing::SearchEngineStore::new(config_root.clone());
         let search_engine = search_store.load();
         let zoom = crate::daily_browsing::ZoomManager::load(config_root.clone());
@@ -1141,6 +1166,11 @@ impl AutoscapeHost {
             devtools_panel_open: false,
             devtools_domain: "elements".to_string(),
             devtools_snapshot_json: String::new(),
+            bookmark_meta,
+            bookmark_meta_map,
+            tab_groups: Vec::new(),
+            next_group_id: 1,
+            last_export_status: String::new(),
         };
         shell.new_gallery_tab();
         shell
@@ -2779,6 +2809,367 @@ impl AutoscapeHost {
         false
     }
 
+    // ----- PLAN-026: 书签文件夹/HTML 导入导出、阅读模式、导出与页签进阶 -----
+
+    pub fn bookmark_folder(&self, address: &str) -> String {
+        self.bookmark_meta_map
+            .get(address)
+            .map(|m| m.folder.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_bookmark_folder(&mut self, index: usize, folder: &str) -> Result<(), String> {
+        let Some(bm) = self.bookmarks.get(index) else {
+            return Err(format!("bookmark index {index} out of range"));
+        };
+        let norm = crate::page_tools::normalize_folder_path(folder);
+        let entry = self
+            .bookmark_meta_map
+            .entry(bm.address.clone())
+            .or_default();
+        entry.folder = norm;
+        self.bookmark_meta
+            .save(&self.bookmark_meta_map)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_bookmark_folders(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for bm in &self.bookmarks {
+            let folder = self.bookmark_folder(&bm.address);
+            if !folder.is_empty() {
+                set.insert(folder);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn export_bookmarks_html(&self, path: &Path) -> Result<usize, String> {
+        let rows: Vec<crate::page_tools::ExportBookmarkRow> = self
+            .bookmarks
+            .iter()
+            .map(|bm| crate::page_tools::ExportBookmarkRow {
+                title: bm.title.clone(),
+                address: bm.address.clone(),
+                folder: self.bookmark_folder(&bm.address),
+            })
+            .collect();
+        let html = crate::page_tools::export_bookmarks_netscape_html(&rows);
+        crate::page_tools::write_export_file(path, html.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub fn import_bookmarks_html(&mut self, path: &Path) -> Result<usize, String> {
+        let html = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let imported = crate::page_tools::import_bookmarks_netscape_html(&html);
+        let mut added = 0usize;
+        for item in imported {
+            let exists = self
+                .bookmarks
+                .iter()
+                .any(|b| b.address.eq_ignore_ascii_case(&item.address));
+            if !exists {
+                let route = if item.address.starts_with("add://") {
+                    Some(BookmarkRoute::AddDoc)
+                } else if item.address.starts_with("app://") {
+                    Some(BookmarkRoute::App)
+                } else {
+                    Some(BookmarkRoute::WebView)
+                };
+                self.bookmarks.push(Bookmark {
+                    title: item.title,
+                    address: item.address.clone(),
+                    open_as: default_open_as(),
+                    route,
+                });
+                added += 1;
+            }
+            if !item.folder.is_empty() {
+                self.bookmark_meta_map
+                    .entry(item.address)
+                    .or_default()
+                    .folder = item.folder;
+            }
+        }
+        let _ = self.store.save(&self.bookmarks);
+        let _ = self.bookmark_meta.save(&self.bookmark_meta_map);
+        Ok(added)
+    }
+
+    pub fn toggle_pin_tab(&mut self, index: usize) -> Result<bool, String> {
+        if index >= self.tabs.len() {
+            return Err(format!("pin tab refused: index {index} out of range"));
+        }
+        let active_id = self.tabs[self.active].id;
+        let new_pinned = !self.tabs[index].pinned;
+        self.tabs[index].pinned = new_pinned;
+        let tab = self.tabs.remove(index);
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        self.tabs.insert(pinned_count, tab);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = pos;
+        }
+        Ok(new_pinned)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) -> Result<(), String> {
+        if from >= self.tabs.len() || to >= self.tabs.len() {
+            return Err(format!("move tab refused: {from} -> {to} out of range"));
+        }
+        let from_pinned = self.tabs[from].pinned;
+        let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+        let target_clamped = if from_pinned {
+            to.min(pinned_count.saturating_sub(1))
+        } else {
+            to.max(pinned_count)
+        };
+        let active_id = self.tabs[self.active].id;
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(target_clamped, tab);
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = pos;
+        }
+        Ok(())
+    }
+
+    pub fn create_tab_group(&mut self, name: &str, color: &str) -> String {
+        let id = format!("grp-{}", self.next_group_id);
+        self.next_group_id += 1;
+        self.tab_groups.push(crate::page_tools::TabGroup {
+            id: id.clone(),
+            name: if name.trim().is_empty() {
+                "Group".to_string()
+            } else {
+                name.trim().to_string()
+            },
+            color: if color.trim().is_empty() {
+                "indigo".to_string()
+            } else {
+                color.trim().to_string()
+            },
+            collapsed: false,
+        });
+        id
+    }
+
+    pub fn tab_groups(&self) -> &[crate::page_tools::TabGroup] {
+        &self.tab_groups
+    }
+
+    pub fn tab_group_name(&self, group_id: &str) -> Option<&str> {
+        self.tab_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.as_str())
+    }
+
+    pub fn assign_tab_group(
+        &mut self,
+        tab_index: usize,
+        group_id: Option<String>,
+    ) -> Result<(), String> {
+        if tab_index >= self.tabs.len() {
+            return Err(format!("tab index {tab_index} out of range"));
+        }
+        if let Some(gid) = group_id.as_deref() {
+            if !self.tab_groups.iter().any(|g| g.id == gid) {
+                return Err(format!("tab group {gid} not found"));
+            }
+        }
+        self.tabs[tab_index].group_id = group_id;
+        Ok(())
+    }
+
+    pub fn toggle_tab_group_collapsed(&mut self, group_id: &str) -> Result<bool, String> {
+        let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == group_id) else {
+            return Err(format!("tab group {group_id} not found"));
+        };
+        group.collapsed = !group.collapsed;
+        Ok(group.collapsed)
+    }
+
+    pub fn toggle_mute_tab(&mut self, index: usize) -> Result<bool, String> {
+        if index >= self.tabs.len() {
+            return Err(format!("mute tab refused: index {index} out of range"));
+        }
+        let muted = !self.tabs[index].muted;
+        let tab_id = self.tabs[index].id;
+        let is_wv = matches!(
+            self.tabs[index].committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        self.tabs[index].muted = muted;
+        #[cfg(windows)]
+        if is_wv && self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SetMuted { tab_id, muted });
+        }
+        #[cfg(not(windows))]
+        let _ = (tab_id, is_wv);
+        Ok(muted)
+    }
+
+    pub fn in_reader_mode(&self) -> bool {
+        self.active_tab().reader_source_url.is_some()
+    }
+
+    pub fn last_export_status(&self) -> &str {
+        &self.last_export_status
+    }
+
+    pub fn enter_reader_mode(&mut self) -> Result<(), String> {
+        match self.active_tab().committed.as_ref().map(|p| &p.target.kind) {
+            Some(ShellAppKind::WebView) => {
+                #[cfg(windows)]
+                if self.webview_probe_enabled() {
+                    let tab_id = self.active_tab().id;
+                    self.webview_commands
+                        .push(crate::webview_probe::WebViewCommand::ExtractReader { tab_id });
+                    self.last_export_status = "正在提取阅读模式正文…".to_string();
+                    return Ok(());
+                }
+                Err("WebView2 unavailable for reader extraction".to_string())
+            }
+            Some(ShellAppKind::WebDoc) => {
+                self.last_export_status = "当前已是原生 AutoDown 视图".to_string();
+                Ok(())
+            }
+            _ => Err("阅读模式仅支持网页页签".to_string()),
+        }
+    }
+
+    pub fn apply_reader_html(
+        &mut self,
+        tab_id: usize,
+        source_url: &str,
+        raw_html: &str,
+    ) -> Result<(), String> {
+        let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err(format!("reader target tab {tab_id} not found"));
+        };
+        let article = crate::page_tools::extract_reader_autodown(source_url, raw_html);
+        let page = WebDocPage {
+            address: source_url.to_string(),
+            canonical: source_url.to_string(),
+            title: article.title.clone(),
+            release: "reader-mode".to_string(),
+            app_id: "autodown.reader".to_string(),
+            body: article.autodown_body,
+            sha256_hex: String::new(),
+        };
+        let tab = &mut self.tabs[index];
+        if let Some(committed) = tab.committed.as_mut() {
+            committed.target.kind = ShellAppKind::WebDoc;
+            committed.target.display = article.title;
+            committed.target.canonical = source_url.to_string();
+            committed.web = Some(page);
+        } else {
+            tab.committed = Some(CommittedPage {
+                target: ResolvedTarget {
+                    identity: "reader".to_string(),
+                    display: article.title,
+                    canonical: source_url.to_string(),
+                    kind: ShellAppKind::WebDoc,
+                    web: None,
+                    add: None,
+                },
+                session: None,
+                web: Some(page),
+            });
+        }
+        tab.reader_source_url = Some(source_url.to_string());
+        self.last_export_status = format!("已进入阅读模式（约 {} 词）", article.word_count);
+        Ok(())
+    }
+
+    pub fn exit_reader_mode(&mut self) -> Result<(), String> {
+        let Some(source_url) = self.tabs[self.active].reader_source_url.take() else {
+            return Err("当前不在阅读模式".to_string());
+        };
+        let use_wv = source_url.starts_with("http://") || source_url.starts_with("https://");
+        self.navigate_with_mode_and_webview(
+            &source_url,
+            NavMode::Refresh,
+            None,
+            use_wv.then_some(true),
+        )
+    }
+
+    pub fn export_active_page(&mut self, output_path: &Path) -> Result<String, String> {
+        let ext = output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("md")
+            .to_ascii_lowercase();
+        let tab = self.active_tab();
+        let title = tab.title().to_string();
+        let source = tab.committed_address().unwrap_or("about:blank").to_string();
+
+        if ext == "pdf"
+            && matches!(
+                tab.committed.as_ref().map(|p| &p.target.kind),
+                Some(ShellAppKind::WebView)
+            )
+        {
+            #[cfg(windows)]
+            if self.webview_probe_enabled() {
+                let tab_id = tab.id;
+                let path_str = output_path.to_string_lossy().into_owned();
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::PrintToPdf {
+                        tab_id,
+                        output_path: path_str.clone(),
+                    });
+                self.last_export_status = format!("正在导出 PDF: {path_str}");
+                return Ok(path_str);
+            }
+            return Err("PDF export requires active WebView2".to_string());
+        }
+
+        let body = if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
+            web.body.clone()
+        } else if let Some(preview) = &tab.preview {
+            preview.body.clone()
+        } else if matches!(
+            tab.committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::Node { .. })
+        ) {
+            auto_ui_runtime::ui::ace_node_desktop::current_session(|s| {
+                s.texts
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default()
+        } else {
+            return Err("当前页签无可导出文档内容".to_string());
+        };
+
+        let content = if ext == "html" || ext == "htm" {
+            crate::page_tools::export_autodown_to_html(&title, &source, &body)
+        } else {
+            crate::page_tools::export_autodown_to_markdown(&title, &source, &body)
+        };
+        let bytes = crate::page_tools::write_export_file(output_path, content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let msg = format!("已导出 ({bytes} 字节): {}", output_path.display());
+        self.last_export_status = msg.clone();
+        Ok(msg)
+    }
+
+    pub fn export_active_page_default(&mut self) -> Result<PathBuf, String> {
+        let is_wv = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        let ext = if is_wv { "pdf" } else { "md" };
+        let fname = crate::page_tools::sanitize_export_filename(self.active_tab().title(), ext);
+        let path = self.store.root().join("exports").join(fname);
+        self.export_active_page(&path)?;
+        Ok(path)
+    }
+
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
         self.navigate_with_mode_and_webview(input, mode, None, None)
     }
@@ -4069,6 +4460,13 @@ impl AutoscapeHost {
                 self.open_extensions_panel();
                 Ok(())
             }
+            ShellAction::PinActiveTab => self.toggle_pin_tab(self.active).map(|_| ()),
+            ShellAction::MuteActiveTab => self.toggle_mute_tab(self.active).map(|_| ()),
+            ShellAction::EnterReaderMode => self.enter_reader_mode(),
+            ShellAction::ExportPage(path) => self.export_active_page(Path::new(path)).map(|_| ()),
+            ShellAction::ExportBookmarksHtml(path) => {
+                self.export_bookmarks_html(Path::new(path)).map(|_| ())
+            }
         }
     }
 
@@ -5001,6 +5399,25 @@ impl AutoscapeHost {
                         "escape_overlay" => {
                             self.escape_overlay();
                         }
+                        "toggle_pin_tab" => {
+                            let _ = self.toggle_pin_tab(self.active);
+                        }
+                        "toggle_mute_tab" => {
+                            let _ = self.toggle_mute_tab(self.active);
+                        }
+                        "enter_reader_mode" => {
+                            let _ = self.enter_reader_mode();
+                        }
+                        "export_pdf" => {
+                            let _ = self.export_active_page_default();
+                        }
+                        "export_bookmarks_html" => {
+                            let path = self.store.root().join("exports").join("bookmarks.html");
+                            if let Ok(bytes) = self.export_bookmarks_html(&path) {
+                                self.last_export_status =
+                                    format!("已导出书签 ({bytes} 字节): {}", path.display());
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -5033,6 +5450,38 @@ impl AutoscapeHost {
                         } else {
                             0
                         };
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::PdfExported {
+                    tab_id: _,
+                    path,
+                    ok,
+                    error,
+                } => {
+                    self.last_export_status = if ok {
+                        format!("PDF 已导出: {path}")
+                    } else {
+                        format!("PDF 导出失败: {error}")
+                    };
+                }
+                crate::webview_probe::WebViewOutcome::AudioStateChanged {
+                    tab_id,
+                    playing_audio,
+                    muted,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.playing_audio = playing_audio;
+                        tab.muted = muted;
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::ReaderExtracted {
+                    tab_id,
+                    title: _,
+                    url,
+                    html,
+                } => {
+                    if let Err(err) = self.apply_reader_html(tab_id, &url, &html) {
+                        self.last_export_status = format!("阅读模式提取失败: {err}");
                     }
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {

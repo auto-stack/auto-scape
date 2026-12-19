@@ -26,7 +26,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
     ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment5,
     ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2NavigationStartingEventArgs3,
+    ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2_7, ICoreWebView2_8,
+    ICoreWebView2NavigationStartingEventArgs3,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
@@ -43,8 +44,10 @@ use webview2_com::{
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
     ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
-    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    NewWindowRequestedEventHandler, PrintToPdfCompletedHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler,
     WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
@@ -182,6 +185,20 @@ pub enum WebViewCommand {
         forward: bool,
         clear: bool,
     },
+    /// PLAN-026：导出当前 WebView2 页面为 PDF。
+    PrintToPdf {
+        tab_id: usize,
+        output_path: String,
+    },
+    /// PLAN-026：静音 / 取消静音当前 WebView2 页签。
+    SetMuted {
+        tab_id: usize,
+        muted: bool,
+    },
+    /// PLAN-026：从当前 WebView2 页签提取正文 HTML（转 AutoDown 原生阅读模式）。
+    ExtractReader {
+        tab_id: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +269,23 @@ pub enum WebViewOutcome {
         query: String,
         total_matches: usize,
         found: bool,
+    },
+    PdfExported {
+        tab_id: usize,
+        path: String,
+        ok: bool,
+        error: String,
+    },
+    AudioStateChanged {
+        tab_id: usize,
+        playing_audio: bool,
+        muted: bool,
+    },
+    ReaderExtracted {
+        tab_id: usize,
+        title: String,
+        url: String,
+        html: String,
     },
     ProcessFailed {
         tab_id: usize,
@@ -2298,6 +2332,9 @@ unsafe fn configure_security_and_handlers(
                 } else if vk == ('R' as u32) {
                     args.SetHandled(true)?;
                     emit_menu("refresh", "ctrl_r_accelerator_intercepted");
+                } else if vk == ('P' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("export_pdf", "ctrl_p_accelerator_intercepted");
                 } else if vk == (VK_TAB.0 as u32) {
                     args.SetHandled(true)?;
                     if shift_down {
@@ -2457,6 +2494,49 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     )?;
 
+    if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+        let _ = wv8.add_IsDocumentPlayingAudioChanged(
+            &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok()) else {
+                    return Ok(());
+                };
+                let mut playing = BOOL::default();
+                let mut muted = BOOL::default();
+                let _ = wv.IsDocumentPlayingAudio(&mut playing);
+                let _ = wv.IsMuted(&mut muted);
+                with_probe(|state| {
+                    state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                        tab_id,
+                        playing_audio: playing.as_bool(),
+                        muted: muted.as_bool(),
+                    });
+                });
+                Ok(())
+            })),
+            &mut token,
+        );
+        let _ = wv8.add_IsMutedChanged(
+            &IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
+                let Some(wv) = sender.and_then(|s| s.cast::<ICoreWebView2_8>().ok()) else {
+                    return Ok(());
+                };
+                let mut playing = BOOL::default();
+                let mut muted = BOOL::default();
+                let _ = wv.IsDocumentPlayingAudio(&mut playing);
+                let _ = wv.IsMuted(&mut muted);
+                with_probe(|state| {
+                    state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                        tab_id,
+                        playing_audio: playing.as_bool(),
+                        muted: muted.as_bool(),
+                    });
+                });
+                Ok(())
+            })),
+            &mut token,
+        );
+    }
+
     permissions::install(tab_id, env_gen, ctrl_gen, webview)
 }
 
@@ -2468,6 +2548,8 @@ enum MenuRowSpec {
 const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "新建页签", cmd: "new_tab" },
     MenuRowSpec::Item { label: "重新打开关闭的页签", cmd: "reopen_closed_tab" },
+    MenuRowSpec::Item { label: "固定/取消固定页签", cmd: "toggle_pin_tab" },
+    MenuRowSpec::Item { label: "静音/取消静音", cmd: "toggle_mute_tab" },
     MenuRowSpec::Item { label: "关闭页签", cmd: "close_active_tab" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "后退", cmd: "back" },
@@ -2476,6 +2558,8 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "停止", cmd: "stop" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "页内查找", cmd: "find_open" },
+    MenuRowSpec::Item { label: "阅读模式 (AutoDown)", cmd: "enter_reader_mode" },
+    MenuRowSpec::Item { label: "导出 PDF / 文档", cmd: "export_pdf" },
     MenuRowSpec::Item { label: "放大", cmd: "zoom_in" },
     MenuRowSpec::Item { label: "缩小", cmd: "zoom_out" },
     MenuRowSpec::Item { label: "重置缩放", cmd: "zoom_reset" },
@@ -2490,6 +2574,7 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
     MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },
     MenuRowSpec::Item { label: "收藏面板", cmd: "toggle_panel" },
+    MenuRowSpec::Item { label: "导出书签 HTML", cmd: "export_bookmarks_html" },
 ];
 
 const MENU_WIDTH_DIP: f64 = 192.0;
@@ -3074,6 +3159,20 @@ enum DeferredComAction {
         clear: bool,
         webview: ICoreWebView2,
     },
+    PrintToPdf {
+        tab_id: usize,
+        output_path: String,
+        webview: ICoreWebView2,
+    },
+    SetMuted {
+        tab_id: usize,
+        muted: bool,
+        webview: ICoreWebView2,
+    },
+    ExtractReader {
+        tab_id: usize,
+        webview: ICoreWebView2,
+    },
     FocusWebView {
         tab_id: usize,
         controller: ICoreWebView2Controller,
@@ -3422,6 +3521,35 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::PrintToPdf {
+                    tab_id,
+                    output_path,
+                } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::PrintToPdf {
+                            tab_id,
+                            output_path,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::SetMuted { tab_id, muted } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::SetMuted {
+                            tab_id,
+                            muted,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::ExtractReader { tab_id } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::ExtractReader {
+                            tab_id,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -3534,6 +3662,116 @@ pub fn sync_on_ui_thread(
                                 found,
                             });
                         });
+                        Ok(())
+                    },
+                ));
+                let _ = unsafe {
+                    webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
+                };
+            }
+            DeferredComAction::PrintToPdf {
+                tab_id,
+                output_path,
+                webview,
+            } => {
+                if let Some(parent) = std::path::Path::new(&output_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let Ok(wv7) = webview.cast::<ICoreWebView2_7>() else {
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                            tab_id,
+                            path: output_path,
+                            ok: false,
+                            error: "ICoreWebView2_7 unavailable".to_string(),
+                        });
+                    });
+                    continue;
+                };
+                let hpath = HSTRING::from(output_path.as_str());
+                let path_cb = output_path.clone();
+                let handler = PrintToPdfCompletedHandler::create(Box::new(move |err, success| {
+                    let ok = err.is_ok() && success;
+                    let error = if ok {
+                        String::new()
+                    } else {
+                        err.err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "PrintToPdf returned false".to_string())
+                    };
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                            tab_id,
+                            path: path_cb.clone(),
+                            ok,
+                            error,
+                        });
+                    });
+                    Ok(())
+                }));
+                if let Err(err) = unsafe {
+                    wv7.PrintToPdf(PCWSTR::from_raw(hpath.as_ptr()), None, &handler)
+                } {
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                            tab_id,
+                            path: output_path,
+                            ok: false,
+                            error: err.to_string(),
+                        });
+                    });
+                }
+            }
+            DeferredComAction::SetMuted {
+                tab_id,
+                muted,
+                webview,
+            } => {
+                if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+                    let _ = unsafe { wv8.SetIsMuted(muted) };
+                    let mut playing = BOOL::default();
+                    let _ = unsafe { wv8.IsDocumentPlayingAudio(&mut playing) };
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                            tab_id,
+                            playing_audio: playing.as_bool(),
+                            muted,
+                        });
+                    });
+                }
+            }
+            DeferredComAction::ExtractReader { tab_id, webview } => {
+                let script = crate::page_tools::build_reader_extract_script();
+                let hscript = HSTRING::from(script.as_str());
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                    move |err, result_json| {
+                        if err.is_ok() {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result_json) {
+                                let title = v
+                                    .get("title")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let url = v
+                                    .get("url")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let html = v
+                                    .get("html")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                with_probe(|state| {
+                                    state.outcomes.push_back(WebViewOutcome::ReaderExtracted {
+                                        tab_id,
+                                        title,
+                                        url,
+                                        html,
+                                    });
+                                });
+                            }
+                        }
                         Ok(())
                     },
                 ));

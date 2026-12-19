@@ -630,6 +630,11 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
             "devtools" => ShellAction::OpenDevTools,
             "proxyopen" => ShellAction::OpenProxyPanel,
             "extopen" => ShellAction::OpenExtensionsPanel,
+            "pintab" => ShellAction::PinActiveTab,
+            "mutetab" => ShellAction::MuteActiveTab,
+            "readermode" => ShellAction::EnterReaderMode,
+            "exportpage" => ShellAction::ExportPage(rest.join(":")),
+            "exportbm" => ShellAction::ExportBookmarksHtml(rest.join(":")),
             "resize" => {
                 let dims = rest.join(":");
                 let Some((w, h)) = dims.split_once('x') else {
