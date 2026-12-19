@@ -91,6 +91,7 @@ impl McpSession {
                 tool_def("recorder_control", "Start, stop, parameterize, replay, or export recorded action flows as APE plugin manifests.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["start","stop","status","parameterize","export_ape","replay"]},"name":{"type":"string"},"seq":{"type":"integer"},"param_key":{"type":"string"},"param_name":{"type":"string"},"default_value":{"type":"string"},"bindings":{"type":"object"}}})),
                 tool_def("copilot_action", "Invoke the built-in AI Copilot sidebar plugin manifest or prompt-injection-hardened bundle.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["manifest","summarize_page","ask_page"]},"question":{"type":"string"},"page_text":{"type":"string"},"url":{"type":"string"}}})),
                 tool_def("privacy_shield_status", "Inspect or toggle the live Privacy Shield (ad/tracker blocking, stripped params, HTTPS-Only mode).", json!({"type":"object","properties":{"context_id":{"type":"string"},"toggle":{"type":"boolean"}}})),
+                tool_def("vault_status", "Return strictly redacted zero-knowledge vault status (never exposes plaintext passwords or TOTP secrets).", json!({"type":"object","properties":{"context_id":{"type":"string"},"origin":{"type":"string"}}})),
             ]
         })
     }
@@ -693,6 +694,26 @@ impl McpSession {
                         "badge": s.badge_text(),
                     })
                 })
+            }
+            "vault_status" => {
+                let origin = args
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&before_url)
+                    .to_string();
+                let exists = self
+                    .pool
+                    .with_context_mut(&context_id, |ctx| {
+                        crate::credential_vault::CredentialVault::vault_path(ctx.host.store().root())
+                            .exists()
+                    })
+                    .unwrap_or(false);
+                Ok(json!({
+                    "vault_initialized": exists,
+                    "locked": true,
+                    "origin": origin,
+                    "secrets_exposed": false,
+                }))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

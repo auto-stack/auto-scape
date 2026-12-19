@@ -14,6 +14,7 @@ pub mod auto_shell;
 pub mod browser_shell;
 pub mod browsing_data;
 pub mod copilot_plugin;
+pub mod credential_vault;
 pub mod daily_browsing;
 pub mod downloads;
 pub mod headless;
