@@ -931,6 +931,11 @@ pub struct AutoscapeHost {
     privacy_shield: crate::privacy_shield::PrivacyShield,
     /// PLAN-035：本地多语言语义页面记忆与跨页签 RAG 索引。
     page_memory: crate::page_memory::PageMemoryIndex,
+    /// PLAN-036：实时 AI Copilot 侧栏状态。
+    copilot_open: bool,
+    copilot_prompt: String,
+    copilot_status: String,
+    copilot_response: String,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1208,6 +1213,10 @@ impl AutoscapeHost {
             net_request_engine,
             privacy_shield: crate::privacy_shield::PrivacyShield::default(),
             page_memory: crate::page_memory::PageMemoryIndex::open(&config_root),
+            copilot_open: false,
+            copilot_prompt: String::new(),
+            copilot_status: "护盾·隔离就绪".into(),
+            copilot_response: String::new(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1800,6 +1809,74 @@ impl AutoscapeHost {
         &mut self.page_memory
     }
 
+    // ── PLAN-036: Live AI Copilot Sidebar ──
+
+    pub fn copilot_open(&self) -> bool {
+        self.copilot_open
+    }
+
+    pub fn copilot_prompt(&self) -> &str {
+        &self.copilot_prompt
+    }
+
+    pub fn copilot_status(&self) -> &str {
+        &self.copilot_status
+    }
+
+    pub fn copilot_response(&self) -> &str {
+        &self.copilot_response
+    }
+
+    pub fn toggle_copilot_sidebar(&mut self) -> bool {
+        self.copilot_open = !self.copilot_open;
+        self.copilot_open
+    }
+
+    pub fn edit_copilot_prompt(&mut self, text: String) {
+        self.copilot_prompt = text;
+    }
+
+    pub fn submit_copilot_prompt(&mut self) {
+        let q = self.copilot_prompt.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let url = self
+            .active_tab()
+            .committed_address()
+            .unwrap_or("about:blank")
+            .to_string();
+        let mem_hits = self.page_memory.search(&q, None, 3, false);
+        let page_text = if mem_hits.is_empty() {
+            format!("Active tab: {} ({})", self.active_tab().title(), url)
+        } else {
+            mem_hits
+                .iter()
+                .map(|h| format!("[{}] {}", h.title, h.snippet))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let bundle = crate::copilot_plugin::build_copilot_bundle(
+            &crate::copilot_plugin::CopilotCommand::AskPage {
+                url,
+                page_text,
+                question: q.clone(),
+            },
+        );
+        let sig_count = bundle
+            .context_envelope
+            .as_ref()
+            .map(|e| e.injection_signals.len())
+            .unwrap_or(0);
+        self.copilot_status = if sig_count > 0 {
+            format!("已隔离注入信号 {sig_count} 项")
+        } else {
+            format!("记忆命中 {} 条 · 已加边界", mem_hits.len())
+        };
+        self.copilot_response = bundle.user_prompt.chars().take(240).collect();
+        self.copilot_prompt.clear();
+    }
+
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
 
     pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
@@ -2003,6 +2080,10 @@ impl AutoscapeHost {
             }
             "cmd:toggle_shield" => {
                 let _ = self.toggle_privacy_shield();
+                Ok(())
+            }
+            "cmd:toggle_copilot" => {
+                let _ = self.toggle_copilot_sidebar();
                 Ok(())
             }
             "cmd:open_devtools" => {

@@ -181,6 +181,15 @@ struct SyncSnapshot {
     workspace_ux: WorkspaceUxSyncRow,
     palette_items: Vec<PaletteSyncRow>,
     privacy_shield: PrivacyShieldSyncRow,
+    copilot_sidebar: CopilotSidebarSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CopilotSidebarSyncRow {
+    open: bool,
+    status: String,
+    response: String,
+    hitl_count: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -733,6 +742,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 + host.privacy_shield().total_trackers_stripped) as i32,
             badge: host.privacy_shield().badge_text(),
         },
+        copilot_sidebar: CopilotSidebarSyncRow {
+            open: host.copilot_open(),
+            status: host.copilot_status().to_string(),
+            response: host.copilot_response().to_string(),
+            hitl_count: 0,
+        },
     }
 }
 
@@ -1230,6 +1245,19 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.copilot_sidebar != snap.copilot_sidebar) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncCopilotSidebar",
+                &[
+                    AceStateValue::Bool(snap.copilot_sidebar.open),
+                    AceStateValue::Str(snap.copilot_sidebar.status.clone()),
+                    AceStateValue::Str(snap.copilot_sidebar.response.clone()),
+                    AceStateValue::Int(snap.copilot_sidebar.hitl_count),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1657,6 +1685,18 @@ impl AutoShellRuntime {
             }
             "toggle_privacy_shield" => {
                 let _ = host.toggle_privacy_shield();
+                Ok(())
+            }
+            "toggle_copilot_sidebar" => {
+                let _ = host.toggle_copilot_sidebar();
+                Ok(())
+            }
+            "edit_copilot_prompt" => {
+                host.edit_copilot_prompt(arg.to_string());
+                Ok(())
+            }
+            "submit_copilot_prompt" => {
+                host.submit_copilot_prompt();
                 Ok(())
             }
             "open_address" => host.navigate(arg),

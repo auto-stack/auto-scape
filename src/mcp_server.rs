@@ -96,6 +96,8 @@ impl McpSession {
                 tool_def("memory_search", "Search local page memory with BM25 ranking (English + CJK) and untrusted content envelopes.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"domain":{"type":"string"},"limit":{"type":"integer"}}})),
                 tool_def("memory_forget", "Forget indexed memory by URL, domain, or clear_all.", json!({"type":"object","properties":{"context_id":{"type":"string"},"url":{"type":"string"},"domain":{"type":"string"},"clear_all":{"type":"boolean"}}})),
                 tool_def("tabs_synthesize", "Synthesize cross-tab RAG context across supplied or open tabs.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"tabs":{"type":"array","items":{"type":"object"}}}})),
+                tool_def("workspace_manage", "Create, list, or switch browser workspaces.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","create","switch"]},"id":{"type":"string"},"name":{"type":"string"}}})),
+                tool_def("agent_run_workflow", "Run bounded-concurrency multi-agent browser tasks with guardrails, HITL pause, AutoDown compression, and optional memory indexing.", json!({"type":"object","required":["tasks"],"properties":{"context_id":{"type":"string"},"name":{"type":"string"},"max_concurrency":{"type":"integer"},"tasks":{"type":"array","items":{"type":"object"}}}})),
             ]
         })
     }
@@ -779,6 +781,61 @@ impl McpSession {
                     .unwrap_or_default();
                 let syn = crate::page_memory::synthesize_open_tabs(&provided, query);
                 Ok(serde_json::to_value(syn).unwrap_or(json!({})))
+            }
+            "workspace_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| match action {
+                        "list" => Ok(json!({
+                            "active": ctx.host.workspaces().active_id(),
+                            "workspaces": ctx.host.workspaces().list(),
+                        })),
+                        "create" => {
+                            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                            ctx.host
+                                .create_workspace(id, name, "folder", "#0ea5e9")
+                                .map(|w| serde_json::to_value(w).unwrap_or(json!({})))
+                        }
+                        "switch" => {
+                            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("default");
+                            ctx.host
+                                .switch_workspace(id)
+                                .map(|w| serde_json::to_value(w).unwrap_or(json!({})))
+                        }
+                        other => Err(format!("unknown workspace_manage action `{other}`")),
+                    })
+                    .and_then(|r| r)
+            }
+            "agent_run_workflow" => {
+                let wf_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("mcp-workflow");
+                let max_c = args.get("max_concurrency").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let raw_tasks = args.get("tasks").cloned().unwrap_or_else(|| json!([]));
+                let tasks: Vec<crate::agent_orchestrator::WorkflowTaskSpec> =
+                    match serde_json::from_value(raw_tasks) {
+                        Ok(t) => t,
+                        Err(e) => return (false, Value::Null, format!("invalid workflow tasks: {e}")),
+                    };
+                let fix_root = crate::browser_shell::resolve_fixture_root()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let cfg_root = std::env::temp_dir().join(format!("autoscape-wf-{}", std::process::id()));
+                let cfg = crate::agent_orchestrator::WorkflowRunConfig {
+                    max_concurrency: max_c,
+                    ephemeral_contexts: true,
+                    respect_guardrails: true,
+                    budget_ms: 30_000,
+                };
+                let report = crate::agent_orchestrator::AgentOrchestrator::run_workflow(
+                    wf_name,
+                    tasks,
+                    cfg,
+                    fix_root,
+                    cfg_root,
+                    &mut self.guardrails,
+                    &self.handoff,
+                    None,
+                );
+                Ok(serde_json::to_value(report).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

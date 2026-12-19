@@ -124,7 +124,11 @@ widget App {
         ClearPaletteItems,
         PushPaletteItem(int, str, str, str),
         TogglePrivacyShield,
-        SyncPrivacyShield(bool, int, str)
+        SyncPrivacyShield(bool, int, str),
+        ToggleCopilotSidebar,
+        EditCopilotPrompt(str),
+        SubmitCopilotPrompt,
+        SyncCopilotSidebar(bool, str, str, int)
     }
 
     bind {
@@ -237,6 +241,11 @@ widget App {
         var shield_enabled bool = true
         var shield_blocked int = 0
         var shield_badge str = "护盾: 开"
+        var copilot_open bool = false
+        var copilot_prompt str = ""
+        var copilot_status str = "护盾·隔离就绪"
+        var copilot_response str = ""
+        var copilot_hitl_count int = 0
     }
 
     view {
@@ -851,6 +860,22 @@ widget App {
                     }
                     for item in .palette_items {
                         button f"[${item.kind}] ${item.title}" { onclick: .RunPaletteItem(item.index), style: "w-full h-7 px-2 justify-start rounded bg-transparent text-xs hover:bg-accent" }
+                    }
+                }
+            }
+            if .copilot_open {
+                col (style: "absolute top-12 right-2 w-[320px] p-2 gap-1.5 rounded-lg border bg-popover shadow-lg z-40") {
+                    row (style: "items-center gap-1") {
+                        text "AI Copilot" { style: "text-sm font-medium" }
+                        text .copilot_status { style: "ml-auto text-xs text-primary" }
+                        button "关闭" { onclick: .ToggleCopilotSidebar, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    row (style: "gap-1") {
+                        input .copilot_prompt { placeholder: "提问当前页或本地记忆...", oninput: .EditCopilotPrompt, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                        button "发送" { onclick: .SubmitCopilotPrompt, style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                    }
+                    if .copilot_response != "" {
+                        text .copilot_response { style: "text-xs text-muted-foreground" }
                     }
                 }
             }
@@ -1530,6 +1555,26 @@ widget App {
             .shield_enabled = enabled
             .shield_blocked = blocked
             .shield_badge = badge
+        }
+        .ToggleCopilotSidebar -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_copilot_sidebar"
+        }
+        .EditCopilotPrompt(text str) -> {
+            .copilot_prompt = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_copilot_prompt"
+            .cmd_arg = text
+        }
+        .SubmitCopilotPrompt -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "submit_copilot_prompt"
+        }
+        .SyncCopilotSidebar(open bool, status str, response str, hitl_count int) -> {
+            .copilot_open = open
+            .copilot_status = status
+            .copilot_response = response
+            .copilot_hitl_count = hitl_count
         }
     }
 }

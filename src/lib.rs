@@ -4,6 +4,7 @@ pub mod action_recorder;
 pub mod add_doc;
 pub mod adp;
 pub mod adp_gateway;
+pub mod agent_orchestrator;
 pub mod ai_guardrails;
 pub mod ai_snapshot;
 pub mod ape_ext_host;
