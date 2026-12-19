@@ -8,22 +8,37 @@ pub enum PermissionKind {
     Camera,
     Microphone,
     Location,
+    Notifications,
+    Clipboard,
+    Autoplay,
+    Popups,
+    PersistentStorage,
 }
 
 impl PermissionKind {
-    pub(crate) fn number(self) -> i32 {
+    pub fn number(self) -> i32 {
         match self {
             Self::Camera => 0,
             Self::Microphone => 1,
             Self::Location => 2,
+            Self::Notifications => 3,
+            Self::Clipboard => 4,
+            Self::Autoplay => 5,
+            Self::Popups => 6,
+            Self::PersistentStorage => 7,
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Camera => "摄像头",
             Self::Microphone => "麦克风",
             Self::Location => "定位",
+            Self::Notifications => "通知",
+            Self::Clipboard => "剪贴板",
+            Self::Autoplay => "自动播放",
+            Self::Popups => "弹窗",
+            Self::PersistentStorage => "持久存储",
         }
     }
 }

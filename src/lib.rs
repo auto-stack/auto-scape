@@ -21,10 +21,12 @@ pub mod history_store;
 pub mod hitl_handoff;
 pub mod install_layout;
 pub mod mcp_server;
+pub mod net_request;
 pub mod page_tools;
 pub mod proxy_manager;
 pub mod remote_app;
 pub mod session_store;
-mod site_permissions;
+pub mod site_permissions;
+pub mod web_engine;
 #[cfg(windows)]
 pub mod webview_probe;

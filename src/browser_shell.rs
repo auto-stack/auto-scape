@@ -925,6 +925,8 @@ pub struct AutoscapeHost {
     resource_stats: crate::headless::ResourceBlockStats,
     cdp_next_req_id: u64,
     cdp_responses: std::collections::BTreeMap<u64, crate::adp::CdpCallResult>,
+    /// PLAN-031：受控声明式 `browser.netRequest` 拦截引擎。
+    net_request_engine: crate::net_request::NetRequestEngine,
 }
 
 impl AutoscapeHost {
@@ -1184,6 +1186,7 @@ impl AutoscapeHost {
             resource_stats: crate::headless::ResourceBlockStats::default(),
             cdp_next_req_id: 1,
             cdp_responses: std::collections::BTreeMap::new(),
+            net_request_engine: crate::net_request::NetRequestEngine::new(),
         };
         shell.new_gallery_tab();
         shell
@@ -1708,6 +1711,25 @@ impl AutoscapeHost {
     /// PLAN-022：只读访问受控代理策略管理器。
     pub fn proxy_manager(&self) -> &crate::proxy_manager::ProxyManager {
         &self.proxy_manager
+    }
+
+    /// PLAN-031：只读访问受控 `browser.netRequest` 声明式拦截引擎。
+    pub fn net_request_engine(&self) -> &crate::net_request::NetRequestEngine {
+        &self.net_request_engine
+    }
+
+    /// PLAN-031：可变访问 `browser.netRequest` 声明式拦截引擎。
+    pub fn net_request_engine_mut(&mut self) -> &mut crate::net_request::NetRequestEngine {
+        &mut self.net_request_engine
+    }
+
+    /// PLAN-031：评估一次网络请求（插件 `browser.netRequest` 规则）。
+    pub fn evaluate_net_request(
+        &mut self,
+        url: &str,
+        resource_type: &str,
+    ) -> crate::net_request::NetRequestOutcome {
+        self.net_request_engine.evaluate(url, resource_type)
     }
 
     fn sync_proxy_to_host_and_webview(&mut self) {

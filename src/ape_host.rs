@@ -26,6 +26,7 @@ use std::time::Instant;
 
 pub const CAP_BROWSER_PROXY: &str = "browser.proxy";
 pub const CAP_BROWSER_DEVTOOLS: &str = "browser.devtools";
+pub const CAP_BROWSER_NET_REQUEST: &str = crate::net_request::CAP_BROWSER_NET_REQUEST;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApeExecutionTier {
