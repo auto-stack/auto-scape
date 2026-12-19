@@ -252,5 +252,5 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 | Wave 1 | [032 · 工作区、分屏、命令面板与智能休眠](../../plans/archived/032-workspaces-splitview-palette-hibernation.md) | 已归档 | 工作区持久化、双栏分屏、`Ctrl+K` 模糊命令面板、智能页签休眠与零警告治理 |
 | Wave 2 | [033 · 实时隐私护盾、HTTPS-Only 与真拦截](../../plans/archived/033-privacy-shield-https-and-live-netrequest.md) | 已归档 | URL 追踪参数剥离、HTTPS-Only（豁免回环）、指纹防御、WebView2 `netRequest` 真阻断 |
 | Wave 3 | [034 · 本地零知识凭据库、TOTP 与加密同步](../../plans/archived/034-zero-knowledge-vault-totp-and-sync.md) | 已归档 | RFC 4231 HMAC-SHA256、PBKDF2 AEAD、RFC 6238 TOTP、严格源隔离、AI 零泄漏、便携加密同步 |
-| Wave 4 | 035 · 本地多语言语义页面记忆与跨页签 RAG | 待启动 | 中英文 BM25 分块检索、InPrivate/敏感页豁免、按域遗忘、`Ctrl+K` 知识检索、跨页签合成 |
+| Wave 4 | [035 · 本地多语言语义页面记忆与跨页签 RAG](../../plans/archived/035-local-page-memory-and-cross-tab-rag.md) | 已归档 | 中英文 BM25 分块检索、InPrivate/敏感页豁免、按域遗忘、`Ctrl+K` 知识检索、跨页签合成 |
 | Wave 5 | 036 · 多 Agent 并发工作流与实时 Copilot UI | 待启动 | 有界并发编排、护栏/HITL 联动、AutoDown 压缩入库、`.at` AI Copilot 侧栏与全量回归 |

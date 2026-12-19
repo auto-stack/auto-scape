@@ -92,6 +92,10 @@ impl McpSession {
                 tool_def("copilot_action", "Invoke the built-in AI Copilot sidebar plugin manifest or prompt-injection-hardened bundle.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["manifest","summarize_page","ask_page"]},"question":{"type":"string"},"page_text":{"type":"string"},"url":{"type":"string"}}})),
                 tool_def("privacy_shield_status", "Inspect or toggle the live Privacy Shield (ad/tracker blocking, stripped params, HTTPS-Only mode).", json!({"type":"object","properties":{"context_id":{"type":"string"},"toggle":{"type":"boolean"}}})),
                 tool_def("vault_status", "Return strictly redacted zero-knowledge vault status (never exposes plaintext passwords or TOTP secrets).", json!({"type":"object","properties":{"context_id":{"type":"string"},"origin":{"type":"string"}}})),
+                tool_def("memory_index_page", "Index a page into local multilingual semantic memory (auto-skips InPrivate & sensitive URLs).", json!({"type":"object","required":["url","title","content"],"properties":{"context_id":{"type":"string"},"url":{"type":"string"},"title":{"type":"string"},"content":{"type":"string"},"kernel":{"type":"string"},"in_private":{"type":"boolean"}}})),
+                tool_def("memory_search", "Search local page memory with BM25 ranking (English + CJK) and untrusted content envelopes.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"domain":{"type":"string"},"limit":{"type":"integer"}}})),
+                tool_def("memory_forget", "Forget indexed memory by URL, domain, or clear_all.", json!({"type":"object","properties":{"context_id":{"type":"string"},"url":{"type":"string"},"domain":{"type":"string"},"clear_all":{"type":"boolean"}}})),
+                tool_def("tabs_synthesize", "Synthesize cross-tab RAG context across supplied or open tabs.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"tabs":{"type":"array","items":{"type":"object"}}}})),
             ]
         })
     }
@@ -714,6 +718,67 @@ impl McpSession {
                     "origin": origin,
                     "secrets_exposed": false,
                 }))
+            }
+            "memory_index_page" => {
+                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                let kernel = args.get("kernel").and_then(|v| v.as_str()).unwrap_or("web");
+                let in_private = args.get("in_private").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        ctx.host
+                            .page_memory_mut()
+                            .index_document(url, title, kernel, content, in_private)
+                    })
+                    .and_then(|r| r)
+                    .map(|doc_id| json!({ "indexed": doc_id.is_some(), "doc_id": doc_id }))
+            }
+            "memory_search" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let domain = args.get("domain").and_then(|v| v.as_str());
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let hits = ctx.host.page_memory().search(query, domain, limit, true);
+                    json!({ "query": query, "hits": hits })
+                })
+            }
+            "memory_forget" => {
+                let url = args.get("url").and_then(|v| v.as_str());
+                let domain = args.get("domain").and_then(|v| v.as_str());
+                let clear_all = args.get("clear_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    if clear_all {
+                        ctx.host.page_memory_mut().clear_all();
+                        json!({ "cleared_all": true })
+                    } else if let Some(u) = url {
+                        json!({ "removed": ctx.host.page_memory_mut().forget_url(u) })
+                    } else if let Some(d) = domain {
+                        json!({ "removed_count": ctx.host.page_memory_mut().forget_domain(d) })
+                    } else {
+                        json!({ "removed": false })
+                    }
+                })
+            }
+            "tabs_synthesize" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let provided: Vec<(String, String, String)> = args
+                    .get("tabs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|t| {
+                                (
+                                    t.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                    t.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let syn = crate::page_memory::synthesize_open_tabs(&provided, query);
+                Ok(serde_json::to_value(syn).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

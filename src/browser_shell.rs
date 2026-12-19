@@ -929,6 +929,8 @@ pub struct AutoscapeHost {
     net_request_engine: crate::net_request::NetRequestEngine,
     /// PLAN-033：实时隐私护盾（追踪参数剥离、HTTPS-Only、指纹防御、拦截计数）。
     privacy_shield: crate::privacy_shield::PrivacyShield,
+    /// PLAN-035：本地多语言语义页面记忆与跨页签 RAG 索引。
+    page_memory: crate::page_memory::PageMemoryIndex,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1205,6 +1207,7 @@ impl AutoscapeHost {
             cdp_responses: std::collections::BTreeMap::new(),
             net_request_engine,
             privacy_shield: crate::privacy_shield::PrivacyShield::default(),
+            page_memory: crate::page_memory::PageMemoryIndex::open(&config_root),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1787,6 +1790,16 @@ impl AutoscapeHost {
         self.privacy_shield.toggle_site(host)
     }
 
+    // ── PLAN-035: Local Semantic Page Memory ──
+
+    pub fn page_memory(&self) -> &crate::page_memory::PageMemoryIndex {
+        &self.page_memory
+    }
+
+    pub fn page_memory_mut(&mut self) -> &mut crate::page_memory::PageMemoryIndex {
+        &mut self.page_memory
+    }
+
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
 
     pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
@@ -1935,13 +1948,23 @@ impl AutoscapeHost {
                 action_id: format!("bookmark:{i}"),
             })
             .collect();
+        let knowledge_rows: Vec<crate::workspace_ux::PaletteSourceRow> = self
+            .page_memory
+            .search(&self.palette_query, None, 3, false)
+            .into_iter()
+            .map(|h| crate::workspace_ux::PaletteSourceRow {
+                title: h.title,
+                subtitle: h.url,
+                action_id: format!("open:{}", h.doc_id),
+            })
+            .collect();
         self.palette_results = crate::workspace_ux::build_command_palette(
             &self.palette_query,
             &tab_rows,
             self.workspaces.list(),
             &bookmark_rows,
             &[],
-            &[],
+            &knowledge_rows,
             12,
         );
     }
@@ -1960,6 +1983,9 @@ impl AutoscapeHost {
         }
         if let Some(ws_id) = aid.strip_prefix("workspace:") {
             return self.switch_workspace(ws_id).map(|_| ());
+        }
+        if let Some(entry_url) = aid.starts_with("open:").then_some(entry.subtitle.as_str()) {
+            return self.navigate(entry_url);
         }
         match aid {
             "cmd:new_tab" => {

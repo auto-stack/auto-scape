@@ -447,14 +447,25 @@ pub fn build_command_palette(
             35,
         );
     }
-    for k in knowledge {
-        push_if_match(PaletteEntryKind::Knowledge, &k.title, &k.subtitle, &k.action_id, 30);
-    }
     for b in bookmarks {
         push_if_match(PaletteEntryKind::Bookmark, &b.title, &b.subtitle, &b.action_id, 20);
     }
     for h in history {
         push_if_match(PaletteEntryKind::History, &h.title, &h.subtitle, &h.action_id, 10);
+    }
+    for (rank, k) in knowledge.iter().enumerate() {
+        let bonus = fuzzy_score(query, &k.title)
+            .into_iter()
+            .chain(fuzzy_score(query, &k.subtitle).map(|s| s - 40))
+            .max()
+            .unwrap_or(300 - (rank as i32 * 20));
+        entries.push(PaletteEntry {
+            kind: PaletteEntryKind::Knowledge,
+            title: k.title.clone(),
+            subtitle: k.subtitle.clone(),
+            action_id: k.action_id.clone(),
+            score: bonus + 30,
+        });
     }
 
     entries.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
