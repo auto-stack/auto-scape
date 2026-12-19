@@ -895,3 +895,22 @@ pub fn try_mount_remote_bytecode_session(
         }
     }
 }
+
+/// PLAN-030 bridge: verify a remote `app://` manifest's Ed25519 publisher signature
+/// and optional artifact SHA-256 digest against a pinned `PublisherTrustStore`.
+pub fn verify_signed_manifest(
+    trust_store: &crate::app_sandbox::PublisherTrustStore,
+    publisher_id: &str,
+    manifest_bytes: &[u8],
+    signature_hex: &str,
+    artifact_bytes: Option<&[u8]>,
+    expected_sha256_hex: Option<&str>,
+) -> Result<(), String> {
+    trust_store.verify_manifest_and_artifact(
+        publisher_id,
+        manifest_bytes,
+        signature_hex,
+        artifact_bytes,
+        expected_sha256_hex,
+    )
+}
