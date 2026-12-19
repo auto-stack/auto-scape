@@ -7,14 +7,21 @@
 //!
 //! Zero external crate dependencies.
 
+use crate::action_recorder::{resolve_flow_actions, ActionRecorder};
 use crate::adp::{execute_adp_request, AdpRequest};
+use crate::ai_guardrails::{
+    is_mutating_tool, redact_storage_state, wrap_untrusted_content, GuardrailDecision,
+    GuardrailEngine, StorageStateSnapshot,
+};
 use crate::ai_snapshot::{
     capture_host_snapshot, check_actionability, diff_snapshots, extract_som_marks_from_snapshot,
     wait_for_condition, DialogPolicy, DialogRecord, RefTarget, SemanticSnapshot, TraceRecorder,
     WaitCondition,
 };
 use crate::browser_shell::ShellAppKind;
+use crate::copilot_plugin::{build_copilot_bundle, copilot_plugin_manifest, CopilotCommand};
 use crate::headless::{ContextCreateOptions, HeadlessContextPool};
+use crate::hitl_handoff::{HandoffReason, HitlHandoffManager};
 use crate::page_tools::extract_reader_autodown;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -35,6 +42,9 @@ pub struct McpSession {
     pub dialog_policy: DialogPolicy,
     pub dialog_log: Vec<DialogRecord>,
     pub trace: TraceRecorder,
+    pub guardrails: GuardrailEngine,
+    pub handoff: HitlHandoffManager,
+    pub recorder: ActionRecorder,
 }
 
 impl McpSession {
@@ -46,6 +56,9 @@ impl McpSession {
             dialog_policy: DialogPolicy::default(),
             dialog_log: Vec::new(),
             trace: TraceRecorder::new(),
+            guardrails: GuardrailEngine::default(),
+            handoff: HitlHandoffManager::new(),
+            recorder: ActionRecorder::new(),
         }
     }
 
@@ -70,6 +83,13 @@ impl McpSession {
                 tool_def("downloads_list", "List current download tasks.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
                 tool_def("trace_export", "Export recorded tool trace steps as JSON (optionally write to path).", json!({"type":"object","properties":{"path":{"type":"string"}}})),
                 tool_def("context_manage", "Create, list, or close isolated ephemeral browser contexts.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["create","list","close"]},"context_id":{"type":"string"},"name":{"type":"string"},"ephemeral":{"type":"boolean"}}})),
+                tool_def("guardrail_configure", "Configure AI security guardrails (allow/deny domains, read_only, high_risk_approval_required).", json!({"type":"object","properties":{"allow_domains":{"type":"array","items":{"type":"string"}},"deny_domains":{"type":"array","items":{"type":"string"}},"read_only":{"type":"boolean"},"high_risk_approval_required":{"type":"boolean"},"allow_internal_schemes":{"type":"boolean"}}})),
+                tool_def("guardrail_approve", "Approve or deny a pending high-risk action approval_id.", json!({"type":"object","required":["approval_id","approve"],"properties":{"approval_id":{"type":"string"},"approve":{"type":"boolean"}}})),
+                tool_def("storage_state_export", "Export redacted cookies/storage state snapshot (sensitive tokens masked).", json!({"type":"object","properties":{"raw_state":{"type":"object"}}})),
+                tool_def("handoff_request", "Pause automation and request HITL live handoff in a visible tab (login/2FA/CAPTCHA/payment).", json!({"type":"object","required":["reason"],"properties":{"context_id":{"type":"string"},"reason":{"type":"string"},"instructions":{"type":"string"}}})),
+                tool_def("handoff_resolve", "Resolve an active HITL handoff so the agent can resume.", json!({"type":"object","required":["handoff_id","action"],"properties":{"handoff_id":{"type":"string"},"action":{"type":"string","enum":["open_visible","complete","cancel"]},"note":{"type":"string"}}})),
+                tool_def("recorder_control", "Start, stop, parameterize, replay, or export recorded action flows as APE plugin manifests.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["start","stop","status","parameterize","export_ape","replay"]},"name":{"type":"string"},"seq":{"type":"integer"},"param_key":{"type":"string"},"param_name":{"type":"string"},"default_value":{"type":"string"},"bindings":{"type":"object"}}})),
+                tool_def("copilot_action", "Invoke the built-in AI Copilot sidebar plugin manifest or prompt-injection-hardened bundle.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["manifest","summarize_page","ask_page"]},"question":{"type":"string"},"page_text":{"type":"string"},"url":{"type":"string"}}})),
             ]
         })
     }
@@ -144,6 +164,69 @@ impl McpSession {
         let before_url = self.current_url(&context_id);
         let started = Instant::now();
         let mut diff_text: Option<String> = None;
+
+        // HITL pause gate: block mutating/navigation tools while human handoff is active.
+        if self.handoff.is_context_paused(&context_id)
+            && (is_mutating_tool(name) || matches!(name, "navigate" | "tab_open"))
+        {
+            let err = format!(
+                "context `{context_id}` is paused for HITL live handoff; resolve handoff before calling `{name}`"
+            );
+            self.trace.record(
+                &context_id,
+                name,
+                args.clone(),
+                false,
+                0,
+                before_url.clone(),
+                before_url,
+                None,
+                Some(err.clone()),
+            );
+            return (false, Value::Null, err);
+        }
+
+        // Guardrail check (allowlist/denylist, read_only, high-risk approval gate).
+        let approval_id = args.get("approval_id").and_then(|v| v.as_str());
+        match self.guardrails.check_tool_call(name, &before_url, args, approval_id) {
+            GuardrailDecision::Allow => {}
+            GuardrailDecision::Deny { reason } => {
+                self.trace.record(
+                    &context_id,
+                    name,
+                    args.clone(),
+                    false,
+                    0,
+                    before_url.clone(),
+                    before_url,
+                    None,
+                    Some(reason.clone()),
+                );
+                return (false, Value::Null, reason);
+            }
+            GuardrailDecision::RequireApproval {
+                approval_id,
+                risk_category,
+                reason,
+            } => {
+                let msg = format!(
+                    "guardrail approval required ({}): {reason} [approval_id={approval_id}]",
+                    risk_category.as_str()
+                );
+                self.trace.record(
+                    &context_id,
+                    name,
+                    args.clone(),
+                    false,
+                    0,
+                    before_url.clone(),
+                    before_url,
+                    None,
+                    Some(msg.clone()),
+                );
+                return (false, Value::Null, msg);
+            }
+        }
 
         let res: Result<Value, String> = match name {
             "tabs_list" => self.route_adp(&context_id, "tabs.list", args),
@@ -305,21 +388,25 @@ impl McpSession {
                 if let Some(raw_html) = args.get("html").and_then(|v| v.as_str()) {
                     let src = args.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
                     let art = extract_reader_autodown(src, raw_html);
+                    let env = wrap_untrusted_content(src, &art.autodown_body);
                     Ok(json!({
                         "title": art.title,
                         "source_url": art.source_url,
                         "word_count": art.word_count,
                         "autodown": art.autodown_body,
+                        "untrusted_envelope": env,
                     }))
                 } else {
                     self.pool
                         .with_context_mut(&context_id, |ctx| {
                             let tab = ctx.host.active_tab();
                             if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
+                                let env = wrap_untrusted_content(&web.address, &web.body);
                                 Ok(json!({
                                     "title": web.title,
                                     "source_url": web.address,
                                     "autodown": web.body,
+                                    "untrusted_envelope": env,
                                 }))
                             } else if matches!(
                                 tab.committed.as_ref().map(|p| &p.target.kind),
@@ -329,10 +416,12 @@ impl McpSession {
                                 Ok(json!({ "status": "reader_extraction_queued" }))
                             } else {
                                 let snap = capture_host_snapshot(&ctx.host, 0);
+                                let env = wrap_untrusted_content(&snap.url, &snap.compact_text);
                                 Ok(json!({
                                     "title": snap.title,
                                     "source_url": snap.url,
                                     "autodown": snap.compact_text,
+                                    "untrusted_envelope": env,
                                 }))
                             }
                         })
@@ -427,6 +516,166 @@ impl McpSession {
                     other => Err(format!("unknown context_manage action `{other}`")),
                 }
             }
+            "guardrail_configure" => {
+                let mut pol = self.guardrails.policy.clone();
+                if let Some(arr) = args.get("allow_domains").and_then(|v| v.as_array()) {
+                    pol.allow_domains = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                }
+                if let Some(arr) = args.get("deny_domains").and_then(|v| v.as_array()) {
+                    pol.deny_domains = arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+                }
+                if let Some(ro) = args.get("read_only").and_then(|v| v.as_bool()) {
+                    pol.read_only = ro;
+                }
+                if let Some(hr) = args.get("high_risk_approval_required").and_then(|v| v.as_bool()) {
+                    pol.high_risk_approval_required = hr;
+                }
+                if let Some(internal) = args.get("allow_internal_schemes").and_then(|v| v.as_bool()) {
+                    pol.allow_internal_schemes = internal;
+                }
+                self.guardrails.update_policy(pol.clone());
+                Ok(json!({ "policy": pol, "pending_approvals": self.guardrails.pending_approvals() }))
+            }
+            "guardrail_approve" => {
+                let aid = args.get("approval_id").and_then(|v| v.as_str()).unwrap_or("");
+                let approve = args.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.guardrails
+                    .resolve_approval(aid, approve)
+                    .map(|req| serde_json::to_value(req).unwrap_or(json!({})))
+            }
+            "storage_state_export" => {
+                let raw: StorageStateSnapshot = args
+                    .get("raw_state")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let redacted = redact_storage_state(&raw);
+                Ok(serde_json::to_value(redacted).unwrap_or(json!({})))
+            }
+            "handoff_request" => {
+                let reason = HandoffReason::parse(
+                    args.get("reason").and_then(|v| v.as_str()).unwrap_or("user_attention"),
+                );
+                let instructions = args
+                    .get("instructions")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Complete the required step in the visible tab and resolve handoff.");
+                let tab_index = self
+                    .pool
+                    .with_context_mut(&context_id, |ctx| ctx.host.active_index())
+                    .unwrap_or(0);
+                let req = self.handoff.request_handoff(
+                    &context_id,
+                    tab_index,
+                    &before_url,
+                    reason,
+                    instructions,
+                );
+                Ok(serde_json::to_value(req).unwrap_or(json!({})))
+            }
+            "handoff_resolve" => {
+                let hid = args.get("handoff_id").and_then(|v| v.as_str()).unwrap_or("");
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("complete");
+                let note = args.get("note").and_then(|v| v.as_str());
+                let res = match action {
+                    "open_visible" => self.handoff.mark_visible_tab_opened(hid),
+                    "complete" => self.handoff.complete_handoff(hid, note),
+                    "cancel" => self.handoff.cancel_handoff(hid, note),
+                    other => Err(format!("unknown handoff_resolve action `{other}`")),
+                };
+                res.map(|r| serde_json::to_value(r).unwrap_or(json!({})))
+            }
+            "recorder_control" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                match action {
+                    "start" => {
+                        let flow_name = args.get("name").and_then(|v| v.as_str()).unwrap_or("recorded-flow");
+                        self.recorder.start(flow_name);
+                        Ok(json!({ "recording": true, "name": flow_name }))
+                    }
+                    "stop" => self
+                        .recorder
+                        .stop()
+                        .map(|f| serde_json::to_value(f).unwrap_or(json!({}))),
+                    "status" => Ok(json!({
+                        "recording": self.recorder.is_recording(),
+                        "flow": self.recorder.current_flow(),
+                    })),
+                    "parameterize" => {
+                        let seq = args.get("seq").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let key = args.get("param_key").and_then(|v| v.as_str()).unwrap_or("text");
+                        let pname = args.get("param_name").and_then(|v| v.as_str()).unwrap_or("value");
+                        let defv = args.get("default_value").and_then(|v| v.as_str()).unwrap_or("");
+                        self.recorder
+                            .parameterize_field(seq, key, pname, defv, "")
+                            .map(|()| json!({ "parameterized": pname, "seq": seq }))
+                    }
+                    "export_ape" => self.recorder.export_ape_plugin_manifest(),
+                    "replay" => {
+                        let Some(flow) = self.recorder.current_flow() else {
+                            return (false, Value::Null, "no recorded flow available".into());
+                        };
+                        let bindings: BTreeMap<String, String> = args
+                            .get("bindings")
+                            .and_then(|v| v.as_object())
+                            .map(|m| {
+                                m.iter()
+                                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        resolve_flow_actions(&flow, &bindings)
+                            .map(|steps| json!({ "flow": flow.name, "resolved_steps": steps }))
+                    }
+                    other => Err(format!("unknown recorder_control action `{other}`")),
+                }
+            }
+            "copilot_action" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("manifest");
+                match action {
+                    "manifest" => Ok(copilot_plugin_manifest()),
+                    "summarize_page" => {
+                        let url = args
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&before_url)
+                            .to_string();
+                        let text = args
+                            .get("page_text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let bundle = build_copilot_bundle(&CopilotCommand::SummarizePage {
+                            url,
+                            page_text: text,
+                        });
+                        Ok(serde_json::to_value(bundle).unwrap_or(json!({})))
+                    }
+                    "ask_page" => {
+                        let url = args
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&before_url)
+                            .to_string();
+                        let text = args
+                            .get("page_text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let q = args
+                            .get("question")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let bundle = build_copilot_bundle(&CopilotCommand::AskPage {
+                            url,
+                            page_text: text,
+                            question: q,
+                        });
+                        Ok(serde_json::to_value(bundle).unwrap_or(json!({})))
+                    }
+                    other => Err(format!("unknown copilot_action `{other}`")),
+                }
+            }
             other => Err(format!("unknown MCP tool `{other}`")),
         };
 
@@ -434,6 +683,17 @@ impl McpSession {
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match res {
             Ok(payload) => {
+                if !matches!(
+                    name,
+                    "recorder_control"
+                        | "guardrail_configure"
+                        | "guardrail_approve"
+                        | "handoff_request"
+                        | "handoff_resolve"
+                        | "trace_export"
+                ) {
+                    self.recorder.record(name, &after_url, args);
+                }
                 self.trace.record(
                     &context_id,
                     name,

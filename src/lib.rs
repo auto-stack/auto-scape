@@ -1,8 +1,10 @@
 //! The native AutoScape application, using AutoUI sessions and ACE execution.
 
+pub mod action_recorder;
 pub mod add_doc;
 pub mod adp;
 pub mod adp_gateway;
+pub mod ai_guardrails;
 pub mod ai_snapshot;
 pub mod ape_ext_host;
 pub mod ape_host;
@@ -10,10 +12,12 @@ pub mod auto_shell;
 pub mod browser_shell;
 pub mod browsing_data;
 pub mod app_link;
+pub mod copilot_plugin;
 pub mod daily_browsing;
 pub mod downloads;
 pub mod headless;
 pub mod history_store;
+pub mod hitl_handoff;
 pub mod install_layout;
 pub mod mcp_server;
 pub mod page_tools;
