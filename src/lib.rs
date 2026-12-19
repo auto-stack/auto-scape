@@ -23,6 +23,7 @@ pub mod install_layout;
 pub mod mcp_server;
 pub mod net_request;
 pub mod page_tools;
+pub mod privacy_shield;
 pub mod proxy_manager;
 pub mod remote_app;
 pub mod session_store;

@@ -213,6 +213,9 @@ pub enum WebViewCommand {
     SetResourceBlockPolicy {
         policy: crate::headless::ResourceBlockPolicy,
     },
+    SetPrivacyShield {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -458,6 +461,8 @@ struct ProbeState {
     permissions: permissions::Permissions,
     browsing_data: browsing_data_platform::BrowsingData,
     resource_block_policy: crate::headless::ResourceBlockPolicy,
+    privacy_shield_enabled: bool,
+    shield_net_engine: crate::net_request::NetRequestEngine,
     outcomes: VecDeque<WebViewOutcome>,
     last_layout: Option<WebViewLayout>,
     last_bounds: Option<(i32, i32, i32, i32)>,
@@ -495,6 +500,18 @@ impl ProbeState {
             permissions: permissions::Permissions::default(),
             browsing_data: browsing_data_platform::BrowsingData::default(),
             resource_block_policy: crate::headless::ResourceBlockPolicy::default(),
+            privacy_shield_enabled: true,
+            shield_net_engine: {
+                let mut eng = crate::net_request::NetRequestEngine::new();
+                let mut perms = std::collections::BTreeSet::new();
+                perms.insert(crate::net_request::CAP_BROWSER_NET_REQUEST.to_string());
+                let _ = eng.install_plugin_rules(
+                    crate::net_request::ADBLOCK_PLUGIN_ID,
+                    &perms,
+                    crate::net_request::default_ad_blocker_rules(),
+                );
+                eng
+            },
             outcomes: VecDeque::new(),
             last_layout: None,
             last_bounds: None,
@@ -2596,7 +2613,15 @@ unsafe fn configure_security_and_handlers(
             }
             let uri = take_pwstr(raw);
             let blocked_env = with_probe(|state| {
-                let reason = state.resource_block_policy.should_block(&uri, rtype)?;
+                let reason = state.resource_block_policy.should_block(&uri, rtype).or_else(|| {
+                    if state.privacy_shield_enabled
+                        && state.shield_net_engine.evaluate(&uri, rtype).blocked
+                    {
+                        Some("Blocked by AutoScape Privacy Shield")
+                    } else {
+                        None
+                    }
+                })?;
                 state.report.callbacks.push(json!({
                     "event": "WebResourceBlocked",
                     "tab_id": tab_id,
@@ -3669,6 +3694,9 @@ pub fn sync_on_ui_thread(
                 }
                 WebViewCommand::SetResourceBlockPolicy { policy } => {
                     state.resource_block_policy = policy;
+                }
+                WebViewCommand::SetPrivacyShield { enabled } => {
+                    state.privacy_shield_enabled = enabled;
                 }
             }
         }

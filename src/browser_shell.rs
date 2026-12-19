@@ -927,6 +927,8 @@ pub struct AutoscapeHost {
     cdp_responses: std::collections::BTreeMap<u64, crate::adp::CdpCallResult>,
     /// PLAN-031：受控声明式 `browser.netRequest` 拦截引擎。
     net_request_engine: crate::net_request::NetRequestEngine,
+    /// PLAN-033：实时隐私护盾（追踪参数剥离、HTTPS-Only、指纹防御、拦截计数）。
+    privacy_shield: crate::privacy_shield::PrivacyShield,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1086,6 +1088,14 @@ impl AutoscapeHost {
                 )
             }
         };
+        let mut net_request_engine = crate::net_request::NetRequestEngine::new();
+        let mut adblock_perms = std::collections::BTreeSet::new();
+        adblock_perms.insert(crate::net_request::CAP_BROWSER_NET_REQUEST.to_string());
+        let _ = net_request_engine.install_plugin_rules(
+            crate::net_request::ADBLOCK_PLUGIN_ID,
+            &adblock_perms,
+            crate::net_request::default_ad_blocker_rules(),
+        );
         let mut shell = AutoscapeHost {
             apps,
             fixture_root: fixture_root.clone(),
@@ -1193,7 +1203,8 @@ impl AutoscapeHost {
             resource_stats: crate::headless::ResourceBlockStats::default(),
             cdp_next_req_id: 1,
             cdp_responses: std::collections::BTreeMap::new(),
-            net_request_engine: crate::net_request::NetRequestEngine::new(),
+            net_request_engine,
+            privacy_shield: crate::privacy_shield::PrivacyShield::default(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1742,7 +1753,38 @@ impl AutoscapeHost {
         url: &str,
         resource_type: &str,
     ) -> crate::net_request::NetRequestOutcome {
-        self.net_request_engine.evaluate(url, resource_type)
+        if !self.privacy_shield.is_active_for_url(url) {
+            return crate::net_request::NetRequestOutcome::default();
+        }
+        let outcome = self.net_request_engine.evaluate(url, resource_type);
+        if outcome.blocked {
+            self.privacy_shield.record_blocked(url);
+        }
+        outcome
+    }
+
+    // ── PLAN-033: Live Privacy Shield ──
+
+    pub fn privacy_shield(&self) -> &crate::privacy_shield::PrivacyShield {
+        &self.privacy_shield
+    }
+
+    pub fn privacy_shield_mut(&mut self) -> &mut crate::privacy_shield::PrivacyShield {
+        &mut self.privacy_shield
+    }
+
+    pub fn toggle_privacy_shield(&mut self) -> bool {
+        let enabled = self.privacy_shield.toggle_global();
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SetPrivacyShield { enabled });
+        }
+        enabled
+    }
+
+    pub fn toggle_site_shield(&mut self, host: &str) -> bool {
+        self.privacy_shield.toggle_site(host)
     }
 
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
@@ -1931,6 +1973,10 @@ impl AutoscapeHost {
             }
             "cmd:hibernate_idle" => {
                 let _ = self.hibernate_idle_tabs(self.hibernation.idle_threshold_secs, 64_000);
+                Ok(())
+            }
+            "cmd:toggle_shield" => {
+                let _ = self.toggle_privacy_shield();
                 Ok(())
             }
             "cmd:open_devtools" => {
@@ -2443,7 +2489,8 @@ impl AutoscapeHost {
     /// 呈现时一次提交）。解析/装载失败 → 记入该页签 failure（重试入口），
     /// 已提交页面不动。
     pub fn navigate(&mut self, input: &str) -> Result<(), String> {
-        self.navigate_with_mode(input, NavMode::New)
+        let cleaned = self.privacy_shield.evaluate_navigation(input).url;
+        self.navigate_with_mode(&cleaned, NavMode::New)
     }
 
     /// PLAN-025: Interactive omnibox navigation using the configured search engine

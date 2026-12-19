@@ -122,7 +122,9 @@ widget App {
         HibernateIdleTabs,
         SyncWorkspaceUx(bool, str, bool, str, str, int),
         ClearPaletteItems,
-        PushPaletteItem(int, str, str, str)
+        PushPaletteItem(int, str, str, str),
+        TogglePrivacyShield,
+        SyncPrivacyShield(bool, int, str)
     }
 
     bind {
@@ -232,6 +234,9 @@ widget App {
         var active_workspace str = "default"
         var hibernated_count int = 0
         var palette_items List<PaletteItem> = []
+        var shield_enabled bool = true
+        var shield_blocked int = 0
+        var shield_badge str = "护盾: 开"
     }
 
     view {
@@ -833,6 +838,7 @@ widget App {
                 if .hibernated_count > 0 {
                     text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
                 }
+                button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
                 }
@@ -1515,6 +1521,15 @@ widget App {
                 title: title,
                 subtitle: subtitle
             })
+        }
+        .TogglePrivacyShield -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_privacy_shield"
+        }
+        .SyncPrivacyShield(enabled bool, blocked int, badge str) -> {
+            .shield_enabled = enabled
+            .shield_blocked = blocked
+            .shield_badge = badge
         }
     }
 }

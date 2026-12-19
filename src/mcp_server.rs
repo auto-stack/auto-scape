@@ -90,6 +90,7 @@ impl McpSession {
                 tool_def("handoff_resolve", "Resolve an active HITL handoff so the agent can resume.", json!({"type":"object","required":["handoff_id","action"],"properties":{"handoff_id":{"type":"string"},"action":{"type":"string","enum":["open_visible","complete","cancel"]},"note":{"type":"string"}}})),
                 tool_def("recorder_control", "Start, stop, parameterize, replay, or export recorded action flows as APE plugin manifests.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["start","stop","status","parameterize","export_ape","replay"]},"name":{"type":"string"},"seq":{"type":"integer"},"param_key":{"type":"string"},"param_name":{"type":"string"},"default_value":{"type":"string"},"bindings":{"type":"object"}}})),
                 tool_def("copilot_action", "Invoke the built-in AI Copilot sidebar plugin manifest or prompt-injection-hardened bundle.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["manifest","summarize_page","ask_page"]},"question":{"type":"string"},"page_text":{"type":"string"},"url":{"type":"string"}}})),
+                tool_def("privacy_shield_status", "Inspect or toggle the live Privacy Shield (ad/tracker blocking, stripped params, HTTPS-Only mode).", json!({"type":"object","properties":{"context_id":{"type":"string"},"toggle":{"type":"boolean"}}})),
             ]
         })
     }
@@ -675,6 +676,23 @@ impl McpSession {
                     }
                     other => Err(format!("unknown copilot_action `{other}`")),
                 }
+            }
+            "privacy_shield_status" => {
+                let do_toggle = args.get("toggle").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    if do_toggle {
+                        let _ = ctx.host.toggle_privacy_shield();
+                    }
+                    let s = ctx.host.privacy_shield();
+                    json!({
+                        "enabled": s.enabled,
+                        "https_only": s.https_only,
+                        "strip_trackers": s.strip_trackers,
+                        "total_blocked": s.total_blocked,
+                        "total_trackers_stripped": s.total_trackers_stripped,
+                        "badge": s.badge_text(),
+                    })
+                })
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

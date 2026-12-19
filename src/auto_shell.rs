@@ -180,6 +180,14 @@ struct SyncSnapshot {
     page_tools: PageToolsSyncRow,
     workspace_ux: WorkspaceUxSyncRow,
     palette_items: Vec<PaletteSyncRow>,
+    privacy_shield: PrivacyShieldSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrivacyShieldSyncRow {
+    enabled: bool,
+    blocked: i32,
+    badge: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -719,6 +727,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 subtitle: e.subtitle.clone(),
             })
             .collect(),
+        privacy_shield: PrivacyShieldSyncRow {
+            enabled: host.privacy_shield().enabled,
+            blocked: (host.privacy_shield().total_blocked
+                + host.privacy_shield().total_trackers_stripped) as i32,
+            badge: host.privacy_shield().badge_text(),
+        },
     }
 }
 
@@ -1204,6 +1218,18 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.privacy_shield != snap.privacy_shield) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncPrivacyShield",
+                &[
+                    AceStateValue::Bool(snap.privacy_shield.enabled),
+                    AceStateValue::Int(snap.privacy_shield.blocked),
+                    AceStateValue::Str(snap.privacy_shield.badge.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1627,6 +1653,10 @@ impl AutoShellRuntime {
             "switch_workspace" => host.switch_workspace(arg).map(|_| ()),
             "hibernate_idle_tabs" => {
                 let _ = host.hibernate_idle_tabs(host.hibernation().idle_threshold_secs, 64_000);
+                Ok(())
+            }
+            "toggle_privacy_shield" => {
+                let _ = host.toggle_privacy_shield();
                 Ok(())
             }
             "open_address" => host.navigate(arg),
