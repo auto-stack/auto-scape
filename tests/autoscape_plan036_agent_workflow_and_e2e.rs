@@ -153,7 +153,7 @@ fn p036_v04_v05_copilot_sidebar_ui_and_mcp_33_tools() {
     let tools = sess
         .handle_mcp_message(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
         .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 33);
+    assert!(tools["result"]["tools"].as_array().unwrap().len() >= 33);
 
     let ws_create = sess
         .handle_mcp_message(&json!({

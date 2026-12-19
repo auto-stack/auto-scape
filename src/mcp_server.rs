@@ -98,6 +98,7 @@ impl McpSession {
                 tool_def("tabs_synthesize", "Synthesize cross-tab RAG context across supplied or open tabs.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"tabs":{"type":"array","items":{"type":"object"}}}})),
                 tool_def("workspace_manage", "Create, list, or switch browser workspaces.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","create","switch"]},"id":{"type":"string"},"name":{"type":"string"}}})),
                 tool_def("agent_run_workflow", "Run bounded-concurrency multi-agent browser tasks with guardrails, HITL pause, AutoDown compression, and optional memory indexing.", json!({"type":"object","required":["tasks"],"properties":{"context_id":{"type":"string"},"name":{"type":"string"},"max_concurrency":{"type":"integer"},"tasks":{"type":"array","items":{"type":"object"}}}})),
+                tool_def("migration_import", "Detect Chrome/Edge/Firefox profiles, import Chromium Bookmarks JSON, or encrypt CSV passwords directly into the zero-knowledge vault.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["detect","bookmarks_json","passwords_csv"]},"raw":{"type":"string"},"path":{"type":"string"},"master_password":{"type":"string"}}})),
             ]
         })
     }
@@ -836,6 +837,49 @@ impl McpSession {
                     None,
                 );
                 Ok(serde_json::to_value(report).unwrap_or(json!({})))
+            }
+            "migration_import" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("detect");
+                match action {
+                    "detect" => {
+                        let profiles = crate::browser_migration::detect_installed_browsers();
+                        Ok(json!({ "profiles": profiles }))
+                    }
+                    "bookmarks_json" => {
+                        let raw = if let Some(s) = args.get("raw").and_then(|v| v.as_str()) {
+                            s.to_string()
+                        } else if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+                            match std::fs::read_to_string(p) {
+                                Ok(t) => t,
+                                Err(e) => return (false, Value::Null, e.to_string()),
+                            }
+                        } else {
+                            return (false, Value::Null, "bookmarks_json requires raw or path".into());
+                        };
+                        crate::browser_migration::parse_chromium_bookmarks_json(&raw)
+                            .map(|r| serde_json::to_value(r).unwrap_or(json!({})))
+                    }
+                    "passwords_csv" => {
+                        let raw = args.get("raw").and_then(|v| v.as_str()).unwrap_or("");
+                        let pw = args.get("master_password").and_then(|v| v.as_str()).unwrap_or("");
+                        let vpath = self
+                            .pool
+                            .with_context_mut(&context_id, |ctx| {
+                                crate::credential_vault::CredentialVault::vault_path(
+                                    ctx.host.store().root(),
+                                )
+                            })
+                            .unwrap_or_else(|_| std::env::temp_dir().join("vault.enc.json"));
+                        crate::browser_migration::import_passwords_csv_to_vault(raw, &vpath, pw)
+                            .map(|r| json!({
+                                "imported": r.imported,
+                                "skipped_invalid_origin": r.skipped_invalid_origin,
+                                "skipped_empty": r.skipped_empty,
+                                "secrets_exposed": false,
+                            }))
+                    }
+                    other => Err(format!("unknown migration_import action `{other}`")),
+                }
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

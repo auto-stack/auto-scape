@@ -12,6 +12,7 @@ pub mod ape_host;
 pub mod app_link;
 pub mod app_sandbox;
 pub mod auto_shell;
+pub mod browser_migration;
 pub mod browser_shell;
 pub mod browsing_data;
 pub mod copilot_plugin;

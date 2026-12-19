@@ -3308,6 +3308,55 @@ impl AutoscapeHost {
         Ok(added)
     }
 
+    /// PLAN-037: Detect installed Chrome / Edge / Brave / Firefox profiles.
+    pub fn detect_migration_sources(&self) -> Vec<crate::browser_migration::DetectedBrowserProfile> {
+        crate::browser_migration::detect_installed_browsers()
+    }
+
+    /// PLAN-037: Import nested Chromium `Bookmarks` JSON into host bookmarks & folder metadata.
+    pub fn import_chromium_bookmarks_json(
+        &mut self,
+        path: &Path,
+    ) -> Result<crate::browser_migration::BookmarkMigrationReport, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut rep = crate::browser_migration::parse_chromium_bookmarks_json(&raw)?;
+        let mut added = 0usize;
+        for item in &rep.bookmarks {
+            let exists = self
+                .bookmarks
+                .iter()
+                .any(|b| b.address.eq_ignore_ascii_case(&item.url));
+            if !exists {
+                let route = if item.url.starts_with("add://") {
+                    Some(BookmarkRoute::AddDoc)
+                } else if item.url.starts_with("app://") {
+                    Some(BookmarkRoute::App)
+                } else {
+                    Some(BookmarkRoute::WebView)
+                };
+                self.bookmarks.push(Bookmark {
+                    title: item.title.clone(),
+                    address: item.url.clone(),
+                    open_as: default_open_as(),
+                    route,
+                });
+                added += 1;
+            } else {
+                rep.skipped_duplicate += 1;
+            }
+            if !item.folder.is_empty() {
+                self.bookmark_meta_map
+                    .entry(item.url.clone())
+                    .or_default()
+                    .folder = item.folder.clone();
+            }
+        }
+        rep.imported = added;
+        let _ = self.store.save(&self.bookmarks);
+        let _ = self.bookmark_meta.save(&self.bookmark_meta_map);
+        Ok(rep)
+    }
+
     pub fn toggle_pin_tab(&mut self, index: usize) -> Result<bool, String> {
         if index >= self.tabs.len() {
             return Err(format!("pin tab refused: index {index} out of range"));
