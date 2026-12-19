@@ -394,6 +394,7 @@ pub fn builtin_palette_commands() -> Vec<(&'static str, &'static str, &'static s
         ("Open Task Manager (任务管理器)", "Shift+Esc", "cmd:open_task_manager"),
         ("Reader Mode (阅读模式)", "AutoDown", "cmd:reader_mode"),
         ("Toggle Bilingual Translate (双语对照翻译)", "Translate", "cmd:bilingual_translate"),
+        ("Capture Full Page (整页长截屏)", "Capture", "cmd:capture_full_page"),
         ("Export Page (导出页面)", "PDF / MD", "cmd:export_page"),
         ("Open Proxy Panel (代理设置)", "Proxy", "cmd:open_proxy"),
         ("Open Extensions (扩展管理)", "APE", "cmd:open_extensions"),

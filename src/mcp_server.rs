@@ -101,6 +101,7 @@ impl McpSession {
                 tool_def("migration_import", "Detect Chrome/Edge/Firefox profiles, import Chromium Bookmarks JSON, or encrypt CSV passwords directly into the zero-knowledge vault.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["detect","bookmarks_json","passwords_csv"]},"raw":{"type":"string"},"path":{"type":"string"},"master_password":{"type":"string"}}})),
                 tool_def("page_translate_bilingual", "Translate AutoDown/Markdown prose into bilingual form while preserving fenced code blocks.", json!({"type":"object","required":["markdown"],"properties":{"context_id":{"type":"string"},"markdown":{"type":"string"},"target":{"type":"string"}}})),
                 tool_def("task_manager_list", "List browser shell, multi-kernel tabs, APE extensions, and AI headless contexts with estimated memory.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("page_capture_full", "Capture a full-page annotated SVG (native kernels) or queue CDP full-page PNG screenshot (WebView2).", json!({"type":"object","properties":{"context_id":{"type":"string"},"path":{"type":"string"},"annotations":{"type":"array","items":{"type":"object"}}}})),
             ]
         })
     }
@@ -911,6 +912,23 @@ impl McpSession {
                     let snap = crate::task_manager::capture_task_manager_snapshot(&ctx.host, &ctx_ids);
                     serde_json::to_value(snap).unwrap_or(json!({}))
                 })
+            }
+            "page_capture_full" => {
+                let annotations: Vec<crate::page_capture::CaptureAnnotation> = args
+                    .get("annotations")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let explicit_path = args.get("path").and_then(|v| v.as_str()).map(Path::new);
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        if let Some(p) = explicit_path {
+                            ctx.host.capture_full_page_to_path(p, &annotations)
+                        } else {
+                            ctx.host.capture_full_page_default()
+                        }
+                    })
+                    .and_then(|r| r)
+                    .map(|rec| serde_json::to_value(rec).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

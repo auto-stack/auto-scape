@@ -943,6 +943,8 @@ pub struct AutoscapeHost {
     /// PLAN-039：内置任务管理器（`Shift+Esc`）状态。
     task_manager_open: bool,
     task_manager_snapshot: crate::task_manager::TaskManagerSnapshot,
+    /// PLAN-040：最近一次整页长截屏路径。
+    last_capture_path: String,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1229,6 +1231,7 @@ impl AutoscapeHost {
             bilingual_status: "双语: 关".into(),
             task_manager_open: false,
             task_manager_snapshot: crate::task_manager::TaskManagerSnapshot::default(),
+            last_capture_path: String::new(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1973,6 +1976,69 @@ impl AutoscapeHost {
         Ok(())
     }
 
+    // ── PLAN-040: Full-Page Long Screenshot & Vector Annotations ──
+
+    pub fn last_capture_path(&self) -> &str {
+        &self.last_capture_path
+    }
+
+    pub fn capture_full_page_to_path(
+        &mut self,
+        out_path: &Path,
+        annotations: &[crate::page_capture::CaptureAnnotation],
+    ) -> Result<crate::page_capture::CaptureReceipt, String> {
+        let is_wv = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        if is_wv {
+            let params = crate::page_capture::build_cdp_full_page_screenshot_params(
+                None,
+                &crate::page_capture::CaptureMode::FullPage,
+            );
+            let req_id = self.cdp_send_async(None, "Page.captureScreenshot", params)?;
+            self.last_capture_path = out_path.to_string_lossy().to_string();
+            return Ok(crate::page_capture::CaptureReceipt {
+                kernel: "webview2_cdp".into(),
+                path: self.last_capture_path.clone(),
+                bytes: 0,
+                cdp_request_id: Some(req_id),
+                annotation_count: annotations.len(),
+            });
+        }
+        let snap = crate::ai_snapshot::capture_host_snapshot(self, 0);
+        let lines: Vec<String> = snap.compact_text.lines().map(str::to_string).collect();
+        let svg = crate::page_capture::render_annotated_svg(
+            &snap.title,
+            &snap.url,
+            &lines,
+            annotations,
+            1024,
+            240,
+        );
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create capture dir: {e}"))?;
+        }
+        std::fs::write(out_path, svg.as_bytes()).map_err(|e| format!("write capture svg: {e}"))?;
+        self.last_capture_path = out_path.to_string_lossy().to_string();
+        Ok(crate::page_capture::CaptureReceipt {
+            kernel: snap.kernel,
+            path: self.last_capture_path.clone(),
+            bytes: svg.len(),
+            cdp_request_id: None,
+            annotation_count: annotations.len(),
+        })
+    }
+
+    pub fn capture_full_page_default(&mut self) -> Result<crate::page_capture::CaptureReceipt, String> {
+        let out = self
+            .store
+            .root()
+            .join("captures")
+            .join(format!("page-tab-{}.svg", self.active_tab().id));
+        self.capture_full_page_to_path(&out, &[])
+    }
+
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
 
     pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
@@ -2190,6 +2256,7 @@ impl AutoscapeHost {
                 self.open_task_manager();
                 Ok(())
             }
+            "cmd:capture_full_page" => self.capture_full_page_default().map(|_| ()),
             "cmd:open_devtools" => {
                 let _ = self.open_devtools_entry();
                 Ok(())
