@@ -76,3 +76,11 @@ pub type ApePluginItem {
     authorized bool
     has_tab bool
 }
+
+// PLAN-032: command palette row (`Ctrl+K`).
+pub type PaletteItem {
+    index int
+    kind str
+    title str
+    subtitle str
+}

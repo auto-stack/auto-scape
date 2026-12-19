@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -111,7 +111,18 @@ widget App {
         ExitReaderMode,
         ExportPageDefault,
         ExportBookmarksDefault,
-        SyncPageTools(bool, str)
+        SyncPageTools(bool, str),
+        OpenCommandPalette,
+        CloseCommandPalette,
+        EditPaletteQuery(str),
+        RunPaletteItem(int),
+        ToggleSplitView,
+        SwapSplitPanes,
+        SwitchWorkspace(str),
+        HibernateIdleTabs,
+        SyncWorkspaceUx(bool, str, bool, str, str, int),
+        ClearPaletteItems,
+        PushPaletteItem(int, str, str, str)
     }
 
     bind {
@@ -123,6 +134,8 @@ widget App {
         "Ctrl+F" -> .OpenFind
         "Ctrl+R" -> .Refresh
         "Ctrl+P" -> .ExportPageDefault
+        "Ctrl+K" -> .OpenCommandPalette
+        "Ctrl+\\" -> .ToggleSplitView
         "Ctrl+Shift+T" -> .ReopenClosedTab
         "F12" -> .OpenDevTools
         "Ctrl+=" -> .ZoomIn
@@ -212,6 +225,13 @@ widget App {
         var devtools_snapshot str = ""
         var in_reader_mode bool = false
         var export_status str = ""
+        var palette_open bool = false
+        var palette_query str = ""
+        var split_active bool = false
+        var split_summary str = ""
+        var active_workspace str = "default"
+        var hibernated_count int = 0
+        var palette_items List<PaletteItem> = []
     }
 
     view {
@@ -807,8 +827,25 @@ widget App {
                 if .export_status != "" {
                     text .export_status { style: "text-xs text-muted-foreground" }
                 }
+                if .split_active {
+                    text .split_summary { style: "text-xs text-primary" }
+                }
+                if .hibernated_count > 0 {
+                    text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
+                }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
+                }
+            }
+            if .palette_open {
+                col (style: "absolute top-12 left-1/2 -translate-x-1/2 w-[520px] p-2 gap-1 rounded-lg border bg-popover shadow-lg z-50") {
+                    row (style: "gap-1 items-center") {
+                        input .palette_query { placeholder: "输入命令、页签、工作区或记忆... (Ctrl+K)", oninput: .EditPaletteQuery, style: "flex-1 h-8 px-2 rounded border bg-background text-sm" }
+                        button "关闭" { onclick: .CloseCommandPalette, style: "h-8 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    for item in .palette_items {
+                        button f"[${item.kind}] ${item.title}" { onclick: .RunPaletteItem(item.index), style: "w-full h-7 px-2 justify-start rounded bg-transparent text-xs hover:bg-accent" }
+                    }
                 }
             }
         }
@@ -1423,6 +1460,61 @@ widget App {
         .SyncPageTools(in_reader_mode bool, export_status str) -> {
             .in_reader_mode = in_reader_mode
             .export_status = export_status
+        }
+        .OpenCommandPalette -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_command_palette"
+        }
+        .CloseCommandPalette -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_command_palette"
+        }
+        .EditPaletteQuery(text str) -> {
+            .palette_query = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_palette_query"
+            .cmd_arg = text
+        }
+        .RunPaletteItem(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "run_palette_item"
+            .cmd_index = index
+        }
+        .ToggleSplitView -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_split_view"
+        }
+        .SwapSplitPanes -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "swap_split_panes"
+        }
+        .SwitchWorkspace(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "switch_workspace"
+            .cmd_arg = id
+        }
+        .HibernateIdleTabs -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "hibernate_idle_tabs"
+        }
+        .SyncWorkspaceUx(palette_open bool, palette_query str, split_active bool, split_summary str, active_workspace str, hibernated_count int) -> {
+            .palette_open = palette_open
+            .palette_query = palette_query
+            .split_active = split_active
+            .split_summary = split_summary
+            .active_workspace = active_workspace
+            .hibernated_count = hibernated_count
+        }
+        .ClearPaletteItems -> {
+            .palette_items = []
+        }
+        .PushPaletteItem(index int, kind str, title str, subtitle str) -> {
+            .palette_items.push(PaletteItem {
+                index: index,
+                kind: kind,
+                title: title,
+                subtitle: subtitle
+            })
         }
     }
 }

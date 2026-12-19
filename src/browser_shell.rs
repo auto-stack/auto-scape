@@ -927,6 +927,13 @@ pub struct AutoscapeHost {
     cdp_responses: std::collections::BTreeMap<u64, crate::adp::CdpCallResult>,
     /// PLAN-031：受控声明式 `browser.netRequest` 拦截引擎。
     net_request_engine: crate::net_request::NetRequestEngine,
+    /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
+    workspaces: crate::workspace_ux::WorkspaceManager,
+    split_view: crate::workspace_ux::SplitViewState,
+    hibernation: crate::workspace_ux::TabHibernationManager,
+    palette_open: bool,
+    palette_query: String,
+    palette_results: Vec<crate::workspace_ux::PaletteEntry>,
 }
 
 impl AutoscapeHost {
@@ -1187,6 +1194,12 @@ impl AutoscapeHost {
             cdp_next_req_id: 1,
             cdp_responses: std::collections::BTreeMap::new(),
             net_request_engine: crate::net_request::NetRequestEngine::new(),
+            workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
+            split_view: crate::workspace_ux::SplitViewState::default(),
+            hibernation: crate::workspace_ux::TabHibernationManager::default(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_results: Vec::new(),
         };
         shell.new_gallery_tab();
         shell
@@ -1730,6 +1743,213 @@ impl AutoscapeHost {
         resource_type: &str,
     ) -> crate::net_request::NetRequestOutcome {
         self.net_request_engine.evaluate(url, resource_type)
+    }
+
+    // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
+
+    pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
+        &self.workspaces
+    }
+
+    pub fn create_workspace(&mut self, id: &str, name: &str, icon: &str, color: &str) -> Result<crate::workspace_ux::Workspace, String> {
+        let ws = self.workspaces.create_workspace(id, name, icon, color)?;
+        self.refresh_palette_results();
+        Ok(ws)
+    }
+
+    pub fn switch_workspace(&mut self, id: &str) -> Result<crate::workspace_ux::Workspace, String> {
+        let ws = self.workspaces.switch_workspace(id)?;
+        self.refresh_palette_results();
+        Ok(ws)
+    }
+
+    pub fn assign_active_tab_to_workspace(&mut self, workspace_id: &str) -> Result<(), String> {
+        let tid = self.active_tab().id;
+        self.workspaces.assign_tab(tid, workspace_id)
+    }
+
+    pub fn split_view(&self) -> &crate::workspace_ux::SplitViewState {
+        &self.split_view
+    }
+
+    pub fn toggle_split_view(&mut self) -> Result<bool, String> {
+        if self.split_view.active {
+            self.split_view.close();
+            return Ok(false);
+        }
+        if self.tabs.len() < 2 {
+            return Err("分屏视图至少需要两个打开的页签".into());
+        }
+        let primary = self.tabs[self.active].id;
+        let secondary_idx = if self.active + 1 < self.tabs.len() {
+            self.active + 1
+        } else {
+            self.active - 1
+        };
+        let secondary = self.tabs[secondary_idx].id;
+        self.split_view.open(primary, secondary)?;
+        Ok(true)
+    }
+
+    pub fn swap_split_panes(&mut self) {
+        self.split_view.swap();
+    }
+
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        self.split_view.set_ratio(ratio);
+    }
+
+    pub fn hibernation(&self) -> &crate::workspace_ux::TabHibernationManager {
+        &self.hibernation
+    }
+
+    pub fn hibernate_tab(&mut self, index: usize, estimated_kb: u64) -> Result<(), String> {
+        let tab = self.tabs.get(index).ok_or_else(|| "tab index out of range".to_string())?;
+        if index == self.active {
+            return Err("cannot hibernate the active tab".into());
+        }
+        if tab.pinned {
+            return Err("cannot hibernate a pinned tab".into());
+        }
+        if tab.playing_audio && !tab.muted {
+            return Err("cannot hibernate an audible tab".into());
+        }
+        let url = tab.committed_address().unwrap_or("about:blank").to_string();
+        let title = tab.title().to_string();
+        let id = tab.id;
+        self.hibernation.hibernate_tab(id, &url, &title, 0.0, estimated_kb);
+        Ok(())
+    }
+
+    pub fn hibernate_idle_tabs(&mut self, idle_secs: u64, estimated_kb_each: u64) -> usize {
+        let cands: Vec<crate::workspace_ux::HibernationCandidate> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::workspace_ux::HibernationCandidate {
+                tab_id: t.id,
+                url: t.committed_address().unwrap_or("about:blank").to_string(),
+                title: t.title().to_string(),
+                active: i == self.active,
+                pinned: t.pinned,
+                audible: t.playing_audio && !t.muted,
+                idle_secs,
+                estimated_kb: estimated_kb_each,
+            })
+            .collect();
+        self.hibernation.hibernate_idle_candidates(&cands).len()
+    }
+
+    pub fn wake_tab(&mut self, tab_id: usize) -> Option<crate::workspace_ux::HibernatedTabSnapshot> {
+        self.hibernation.wake_tab(tab_id)
+    }
+
+    pub fn palette_open(&self) -> bool {
+        self.palette_open
+    }
+
+    pub fn palette_query(&self) -> &str {
+        &self.palette_query
+    }
+
+    pub fn palette_results(&self) -> &[crate::workspace_ux::PaletteEntry] {
+        &self.palette_results
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.palette_open = true;
+        self.refresh_palette_results();
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_query.clear();
+        self.palette_results.clear();
+    }
+
+    pub fn update_palette_query(&mut self, query: String) {
+        self.palette_query = query;
+        self.refresh_palette_results();
+    }
+
+    fn refresh_palette_results(&mut self) {
+        let tab_rows: Vec<crate::workspace_ux::PaletteSourceRow> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::workspace_ux::PaletteSourceRow {
+                title: t.title().to_string(),
+                subtitle: t.committed_address().unwrap_or("").to_string(),
+                action_id: format!("tab:{i}"),
+            })
+            .collect();
+        let bookmark_rows: Vec<crate::workspace_ux::PaletteSourceRow> = self
+            .bookmarks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| crate::workspace_ux::PaletteSourceRow {
+                title: b.title.clone(),
+                subtitle: b.address.clone(),
+                action_id: format!("bookmark:{i}"),
+            })
+            .collect();
+        self.palette_results = crate::workspace_ux::build_command_palette(
+            &self.palette_query,
+            &tab_rows,
+            self.workspaces.list(),
+            &bookmark_rows,
+            &[],
+            &[],
+            12,
+        );
+    }
+
+    pub fn execute_palette_item(&mut self, index: usize) -> Result<(), String> {
+        let Some(entry) = self.palette_results.get(index).cloned() else {
+            return Err("palette item index out of range".into());
+        };
+        self.close_command_palette();
+        let aid = entry.action_id.as_str();
+        if let Some(tab_i) = aid.strip_prefix("tab:").and_then(|s| s.parse::<usize>().ok()) {
+            return self.select_tab(tab_i);
+        }
+        if let Some(bm_i) = aid.strip_prefix("bookmark:").and_then(|s| s.parse::<usize>().ok()) {
+            return self.open_favorite(bm_i);
+        }
+        if let Some(ws_id) = aid.strip_prefix("workspace:") {
+            return self.switch_workspace(ws_id).map(|_| ());
+        }
+        match aid {
+            "cmd:new_tab" => {
+                self.new_gallery_tab();
+                Ok(())
+            }
+            "cmd:toggle_split" => self.toggle_split_view().map(|_| ()),
+            "cmd:swap_split" => {
+                self.swap_split_panes();
+                Ok(())
+            }
+            "cmd:hibernate_idle" => {
+                let _ = self.hibernate_idle_tabs(self.hibernation.idle_threshold_secs, 64_000);
+                Ok(())
+            }
+            "cmd:open_devtools" => {
+                let _ = self.open_devtools_entry();
+                Ok(())
+            }
+            "cmd:reader_mode" => self.enter_reader_mode(),
+            "cmd:export_page" => self.export_active_page_default().map(|_| ()),
+            "cmd:open_proxy" => {
+                self.open_proxy_panel();
+                Ok(())
+            }
+            "cmd:open_extensions" => {
+                self.open_extensions_panel();
+                Ok(())
+            }
+            "cmd:reopen_closed" => self.reopen_closed_tab().map(|_| ()),
+            _ => Ok(()),
+        }
     }
 
     fn sync_proxy_to_host_and_webview(&mut self) {
@@ -2809,6 +3029,10 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.palette_open {
+            self.close_command_palette();
+            return true;
+        }
         if self.open_menu.is_some() {
             self.close_menu();
             return true;
@@ -5544,6 +5768,12 @@ impl AutoscapeHost {
                         "open_extensions" => self.open_extensions_panel(),
                         "open_devtools" => {
                             let _ = self.open_devtools_entry();
+                        }
+                        "open_command_palette" => {
+                            self.open_command_palette();
+                        }
+                        "toggle_split_view" => {
+                            let _ = self.toggle_split_view();
                         }
                         "escape_overlay" => {
                             self.escape_overlay();

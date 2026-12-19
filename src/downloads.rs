@@ -414,6 +414,7 @@ pub fn progress_bar_style(task: &Task) -> String {
 
 /// Visits every element in `items` once in original order, keeping those for
 /// which `step` returns `false` and preserving any items pushed while stepping.
+#[cfg(test)]
 fn step_all_in_order<T>(items: &mut Vec<T>, mut step: impl FnMut(&mut T) -> bool) {
     let current = std::mem::take(items);
     let mut kept = Vec::with_capacity(current.len());

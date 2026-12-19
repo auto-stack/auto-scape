@@ -30,3 +30,4 @@ pub mod site_permissions;
 pub mod web_engine;
 #[cfg(windows)]
 pub mod webview_probe;
+pub mod workspace_ux;

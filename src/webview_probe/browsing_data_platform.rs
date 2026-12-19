@@ -146,7 +146,7 @@ fn site_uri(site: &SiteScope) -> String {
     format!("{}://{}/", site.scheme, site.host)
 }
 
-unsafe fn cookie_text(cookie: &ICoreWebView2Cookie, get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
+unsafe fn cookie_text(_cookie: &ICoreWebView2Cookie, get: impl FnOnce(*mut PWSTR) -> windows::core::Result<()>) -> String {
     let mut value = PWSTR::null();
     if get(&mut value).is_err() {
         return String::new();

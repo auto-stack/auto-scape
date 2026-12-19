@@ -178,6 +178,26 @@ struct SyncSnapshot {
     extensions_panel: ExtensionsPanelSyncRow,
     devtools_panel: DevToolsPanelSyncRow,
     page_tools: PageToolsSyncRow,
+    workspace_ux: WorkspaceUxSyncRow,
+    palette_items: Vec<PaletteSyncRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkspaceUxSyncRow {
+    palette_open: bool,
+    palette_query: String,
+    split_active: bool,
+    split_summary: String,
+    active_workspace: String,
+    hibernated_count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaletteSyncRow {
+    index: i32,
+    kind: String,
+    title: String,
+    subtitle: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -680,6 +700,25 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             in_reader_mode: host.in_reader_mode(),
             export_status: host.last_export_status().to_string(),
         },
+        workspace_ux: WorkspaceUxSyncRow {
+            palette_open: host.palette_open(),
+            palette_query: host.palette_query().to_string(),
+            split_active: host.split_view().active,
+            split_summary: host.split_view().summary(),
+            active_workspace: host.workspaces().active_id().to_string(),
+            hibernated_count: host.hibernation().hibernated_count() as i32,
+        },
+        palette_items: host
+            .palette_results()
+            .iter()
+            .enumerate()
+            .map(|(i, e)| PaletteSyncRow {
+                index: i as i32,
+                kind: e.kind.label().to_string(),
+                title: e.title.clone(),
+                subtitle: e.subtitle.clone(),
+            })
+            .collect(),
     }
 }
 
@@ -1133,6 +1172,38 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.workspace_ux != snap.workspace_ux) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncWorkspaceUx",
+                &[
+                    AceStateValue::Bool(snap.workspace_ux.palette_open),
+                    AceStateValue::Str(snap.workspace_ux.palette_query.clone()),
+                    AceStateValue::Bool(snap.workspace_ux.split_active),
+                    AceStateValue::Str(snap.workspace_ux.split_summary.clone()),
+                    AceStateValue::Str(snap.workspace_ux.active_workspace.clone()),
+                    AceStateValue::Int(snap.workspace_ux.hibernated_count),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.palette_items != snap.palette_items) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearPaletteItems", &[])?;
+            for item in &snap.palette_items {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushPaletteItem",
+                    &[
+                        AceStateValue::Int(item.index),
+                        AceStateValue::Str(item.kind.clone()),
+                        AceStateValue::Str(item.title.clone()),
+                        AceStateValue::Str(item.subtitle.clone()),
+                    ],
+                )?;
+            }
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1534,6 +1605,29 @@ impl AutoShellRuntime {
             "export_bookmarks_default" => {
                 let path = host.store().root().join("exports").join("bookmarks.html");
                 host.export_bookmarks_html(&path).map(|_| ())
+            }
+            "open_command_palette" => {
+                host.open_command_palette();
+                Ok(())
+            }
+            "close_command_palette" => {
+                host.close_command_palette();
+                Ok(())
+            }
+            "edit_palette_query" => {
+                host.update_palette_query(arg.to_string());
+                Ok(())
+            }
+            "run_palette_item" => host.execute_palette_item(index),
+            "toggle_split_view" => host.toggle_split_view().map(|_| ()),
+            "swap_split_panes" => {
+                host.swap_split_panes();
+                Ok(())
+            }
+            "switch_workspace" => host.switch_workspace(arg).map(|_| ()),
+            "hibernate_idle_tabs" => {
+                let _ = host.hibernate_idle_tabs(host.hibernation().idle_threshold_secs, 64_000);
+                Ok(())
             }
             "open_address" => host.navigate(arg),
             "hover_in" => {
