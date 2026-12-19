@@ -619,6 +619,17 @@ fn parse_script(spec: &str) -> Vec<(usize, ShellAction)> {
                     std::process::exit(2);
                 }
             },
+            "reopentab" => ShellAction::ReopenClosedTab,
+            "find" => ShellAction::FindOpen(rest.join(":")),
+            "findnext" => ShellAction::FindNext,
+            "findprev" => ShellAction::FindPrev,
+            "findclose" => ShellAction::FindClose,
+            "zoomin" => ShellAction::ZoomIn,
+            "zoomout" => ShellAction::ZoomOut,
+            "zoomreset" => ShellAction::ZoomReset,
+            "devtools" => ShellAction::OpenDevTools,
+            "proxyopen" => ShellAction::OpenProxyPanel,
+            "extopen" => ShellAction::OpenExtensionsPanel,
             "resize" => {
                 let dims = rest.join(":");
                 let Some((w, h)) = dims.split_once('x') else {

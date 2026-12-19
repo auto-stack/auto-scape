@@ -315,6 +315,37 @@ pub fn resolve_address_with_webview(
     })
 }
 
+/// PLAN-025: Interactive omnibox resolver that preserves strict protocol refusal
+/// (delegates to [`resolve_address_with_webview`] first) and routes plain text
+/// queries to the configured [`SearchEngine`] only when WebView2 is enabled and
+/// input is not an explicit/forbidden URI scheme.
+pub fn resolve_address_with_search(
+    input: &str,
+    apps: &[ShellApp],
+    webview_enabled: bool,
+    search: Option<&crate::daily_browsing::SearchEngine>,
+) -> Result<ResolvedTarget, ResolveRefusal> {
+    match resolve_address_with_webview(input, apps, webview_enabled) {
+        Ok(target) => Ok(target),
+        Err(refusal) => {
+            let trimmed = input.trim();
+            if webview_enabled
+                && !trimmed.is_empty()
+                && !crate::daily_browsing::is_explicit_or_forbidden_scheme(trimmed)
+            {
+                if let Some(engine) = search {
+                    let url = engine.build_search_url(trimmed);
+                    if let Ok(mut target) = parse_webview_url(&url) {
+                        target.display = format!("{trimmed} - {}", engine.label());
+                        return Ok(target);
+                    }
+                }
+            }
+            Err(refusal)
+        }
+    }
+}
+
 /// 权威 fixture 根解析：env `ASE_M0_TEXT_ROOT` → 组内 auto-lang 兄弟树
 /// （与 ase_m0_sessions 测试同型；两级皆缺 → None，具名准备失败）。
 pub fn resolve_fixture_root() -> Option<PathBuf> {
@@ -727,6 +758,18 @@ pub enum ShellAction {
     WebViewCrashRenderer,
     WebViewCrashGpu,
     WebViewCrashBrowser,
+    /// PLAN-025：日用浏览、查找、缩放、代理/扩展/DevTools 脚本动作。
+    ReopenClosedTab,
+    FindOpen(String),
+    FindNext,
+    FindPrev,
+    FindClose,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    OpenDevTools,
+    OpenProxyPanel,
+    OpenExtensionsPanel,
 }
 
 /// AutoScape 浏览器宿主：冻结登记表 + 页签表 + 导航状态机 + 收藏 +
@@ -836,6 +879,22 @@ pub struct AutoscapeHost {
     adp_audit: Vec<crate::adp::AdpAuditEntry>,
     adp_next_seq: u64,
     adp_last_response: serde_json::Value,
+    /// PLAN-025：日用浏览能力状态与 Proxy/APE/DevTools 原生面板状态。
+    closed_tabs: crate::daily_browsing::ClosedTabStack,
+    search_store: crate::daily_browsing::SearchEngineStore,
+    search_engine: crate::daily_browsing::SearchEngine,
+    zoom: crate::daily_browsing::ZoomManager,
+    find_state: crate::daily_browsing::FindInPageState,
+    omnibox_query: String,
+    omnibox_suggestions: Vec<crate::daily_browsing::OmniboxSuggestion>,
+    proxy_panel_open: bool,
+    proxy_panel_error: String,
+    proxy_panel_status: String,
+    extensions_panel_open: bool,
+    extensions_panel_error: String,
+    devtools_panel_open: bool,
+    devtools_domain: String,
+    devtools_snapshot_json: String,
 }
 
 impl AutoscapeHost {
@@ -870,6 +929,9 @@ impl AutoscapeHost {
             }
         }
         let store = BookmarkStore::new(config_root.clone());
+        let search_store = crate::daily_browsing::SearchEngineStore::new(config_root.clone());
+        let search_engine = search_store.load();
+        let zoom = crate::daily_browsing::ZoomManager::load(config_root.clone());
         let mut proxy_manager = crate::proxy_manager::ProxyManager::open(config_root.clone());
         if let Some(err) = proxy_manager.load_error.take() {
             errors.push(format!("proxy_manager: {err}"));
@@ -1064,6 +1126,21 @@ impl AutoscapeHost {
             adp_audit: Vec::new(),
             adp_next_seq: 0,
             adp_last_response: serde_json::Value::Null,
+            closed_tabs: crate::daily_browsing::ClosedTabStack::new(),
+            search_store,
+            search_engine,
+            zoom,
+            find_state: crate::daily_browsing::FindInPageState::default(),
+            omnibox_query: String::new(),
+            omnibox_suggestions: Vec::new(),
+            proxy_panel_open: false,
+            proxy_panel_error: String::new(),
+            proxy_panel_status: String::new(),
+            extensions_panel_open: false,
+            extensions_panel_error: String::new(),
+            devtools_panel_open: false,
+            devtools_domain: "elements".to_string(),
+            devtools_snapshot_json: String::new(),
         };
         shell.new_gallery_tab();
         shell
@@ -1997,6 +2074,14 @@ impl AutoscapeHost {
                 }
             }
         }
+        self.sync_active_webview_zoom();
+        if self.find_state.open && !self.find_state.query.is_empty() {
+            let q = self.find_state.query.clone();
+            self.set_find_query(&q);
+        }
+        if self.devtools_panel_open {
+            self.refresh_devtools_snapshot();
+        }
     }
 
     /// 关闭页签：释放其 guest 会话（引擎 owner 释放）；活动权交给相邻
@@ -2026,6 +2111,18 @@ impl AutoscapeHost {
             });
         }
         if let Some(committed) = tab.committed {
+            let should_record_closed = !matches!(
+                committed.target.kind,
+                ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::ApeToolTab { .. }
+            );
+            if should_record_closed {
+                self.closed_tabs.push(crate::daily_browsing::ClosedTabRecord {
+                    canonical: committed.target.canonical.clone(),
+                    title: committed.target.display.clone(),
+                    is_webview: matches!(committed.target.kind, ShellAppKind::WebView),
+                    closed_at_tick: self.tick_no,
+                });
+            }
             if let Some(session) = committed.session {
                 if let Err(error) = self.sessions.close_session(session) {
                     self.errors.push(format!("close tab: {error}"));
@@ -2062,6 +2159,624 @@ impl AutoscapeHost {
     /// 已提交页面不动。
     pub fn navigate(&mut self, input: &str) -> Result<(), String> {
         self.navigate_with_mode(input, NavMode::New)
+    }
+
+    /// PLAN-025: Interactive omnibox navigation using the configured search engine
+    /// for plain non-URL queries while keeping explicit/malformed schemes strictly refused.
+    pub fn navigate_omnibox(&mut self, input: &str) -> Result<(), String> {
+        self.omnibox_query.clear();
+        self.omnibox_suggestions.clear();
+        let webview_enabled = self.webview_probe_enabled();
+        let resolved = resolve_address_with_search(
+            input,
+            &self.apps,
+            webview_enabled,
+            webview_enabled.then_some(&self.search_engine),
+        );
+        match resolved {
+            Ok(target) => self.navigate_with_mode_and_webview(
+                &target.canonical,
+                NavMode::New,
+                None,
+                Some(webview_enabled),
+            ),
+            Err(refusal) => {
+                let message = refusal.0.clone();
+                self.tabs[self.active].failure = Some(NavFailure {
+                    address: input.trim().to_string(),
+                    message: message.clone(),
+                    generation: self.tabs[self.active].nav_generation,
+                    is_crash: false,
+                });
+                self.log("navigate-omnibox", input, format!("refused: {message}"));
+                Err(message)
+            }
+        }
+    }
+
+    // ----- PLAN-025: 日用浏览（撤销关页/轮换/搜索/联想/缩放/查找/面板） -----
+
+    pub fn closed_tabs_len(&self) -> usize {
+        self.closed_tabs.len()
+    }
+
+    pub fn reopen_closed_tab(&mut self) -> Result<usize, String> {
+        let Some(record) = self.closed_tabs.pop() else {
+            return Err("no closed tab to reopen".to_string());
+        };
+        let tab_id = self.new_tab();
+        let res = self.navigate_with_mode_and_webview(
+            &record.canonical,
+            NavMode::New,
+            None,
+            if record.is_webview { Some(true) } else { None },
+        );
+        if let Err(err) = res {
+            self.errors.push(format!("reopen closed tab: {err}"));
+            return Err(err);
+        }
+        Ok(tab_id)
+    }
+
+    pub fn select_next_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let next = (self.active + 1) % self.tabs.len();
+        let _ = self.select_tab(next);
+    }
+
+    pub fn select_prev_tab(&mut self) {
+        if self.tabs.len() <= 1 {
+            return;
+        }
+        let prev = if self.active == 0 {
+            self.tabs.len() - 1
+        } else {
+            self.active - 1
+        };
+        let _ = self.select_tab(prev);
+    }
+
+    pub fn search_engine(&self) -> &crate::daily_browsing::SearchEngine {
+        &self.search_engine
+    }
+
+    pub fn set_search_engine(&mut self, engine: crate::daily_browsing::SearchEngine) {
+        self.search_engine = engine;
+        if let Err(err) = self.search_store.save(&self.search_engine) {
+            self.errors.push(format!("search engine save: {err}"));
+        }
+        if !self.omnibox_query.is_empty() {
+            let q = self.omnibox_query.clone();
+            self.update_omnibox_query(&q);
+        }
+    }
+
+    pub fn omnibox_suggestions(&self) -> &[crate::daily_browsing::OmniboxSuggestion] {
+        &self.omnibox_suggestions
+    }
+
+    pub fn clear_omnibox_suggestions(&mut self) {
+        self.omnibox_query.clear();
+        self.omnibox_suggestions.clear();
+    }
+
+    pub fn update_omnibox_query(&mut self, query: &str) {
+        self.omnibox_query = query.to_string();
+        if query.trim().is_empty() {
+            self.omnibox_suggestions.clear();
+            return;
+        }
+        let tab_rows: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                let addr = t.committed_address()?.to_string();
+                if addr.eq_ignore_ascii_case(SHELL_ADDRESS_BLANK) {
+                    return None;
+                }
+                Some((t.title().to_string(), addr))
+            })
+            .collect();
+        let tabs: Vec<crate::daily_browsing::SuggestionSourceItem<'_>> = tab_rows
+            .iter()
+            .map(|(title, target)| crate::daily_browsing::SuggestionSourceItem {
+                title,
+                target,
+                subtitle: "已打开页签",
+            })
+            .collect();
+        let cat_rows: Vec<(String, String, String)> = self
+            .catalog
+            .iter()
+            .map(|c| (c.title.clone(), c.canonical(), c.identity.clone()))
+            .collect();
+        let catalog: Vec<crate::daily_browsing::SuggestionSourceItem<'_>> = cat_rows
+            .iter()
+            .map(|(title, target, subtitle)| crate::daily_browsing::SuggestionSourceItem {
+                title,
+                target,
+                subtitle,
+            })
+            .collect();
+        let bookmarks: Vec<crate::daily_browsing::SuggestionSourceItem<'_>> = self
+            .bookmarks
+            .iter()
+            .map(|b| crate::daily_browsing::SuggestionSourceItem {
+                title: &b.title,
+                target: &b.address,
+                subtitle: "收藏",
+            })
+            .collect();
+        let history: Vec<crate::daily_browsing::SuggestionSourceItem<'_>> = self
+            .history
+            .entries
+            .iter()
+            .rev()
+            .map(|h| crate::daily_browsing::SuggestionSourceItem {
+                title: &h.title,
+                target: &h.address,
+                subtitle: &h.display,
+            })
+            .collect();
+        self.omnibox_suggestions = crate::daily_browsing::build_omnibox_suggestions(
+            query,
+            &tabs,
+            &catalog,
+            &bookmarks,
+            &history,
+            self.webview_probe_enabled(),
+            &self.search_engine,
+            crate::daily_browsing::DEFAULT_OMNIBOX_SUGGESTIONS,
+        );
+    }
+
+    pub fn pick_omnibox_suggestion(&mut self, index: usize) -> Result<(), String> {
+        let Some(item) = self.omnibox_suggestions.get(index).cloned() else {
+            return Err(format!("omnibox suggestion {index} out of range"));
+        };
+        self.omnibox_query.clear();
+        self.omnibox_suggestions.clear();
+        self.navigate(&item.target)
+    }
+
+    fn active_zoom_origin(&self) -> String {
+        let addr = self
+            .active_tab()
+            .committed_address()
+            .unwrap_or("app://auto.gallery/");
+        crate::daily_browsing::origin_key_for_address(addr)
+    }
+
+    pub fn current_zoom_percent(&self) -> i32 {
+        let origin = self.active_zoom_origin();
+        self.zoom.percent_for(&origin)
+    }
+
+    pub fn sync_active_webview_zoom(&mut self) {
+        #[cfg(windows)]
+        if self.webview_probe_enabled()
+            && matches!(
+                self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+                Some(ShellAppKind::WebView)
+            )
+        {
+            let tab_id = self.active_tab().id;
+            let origin = self.active_zoom_origin();
+            let factor = self.zoom.factor_for(&origin);
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SetZoomFactor { tab_id, factor });
+        }
+    }
+
+    pub fn zoom_in(&mut self) -> i32 {
+        let origin = self.active_zoom_origin();
+        let factor = self.zoom.step_in(&origin);
+        self.sync_active_webview_zoom();
+        (factor * 100.0).round() as i32
+    }
+
+    pub fn zoom_out(&mut self) -> i32 {
+        let origin = self.active_zoom_origin();
+        let factor = self.zoom.step_out(&origin);
+        self.sync_active_webview_zoom();
+        (factor * 100.0).round() as i32
+    }
+
+    pub fn zoom_reset(&mut self) -> i32 {
+        let origin = self.active_zoom_origin();
+        let _ = self.zoom.reset(&origin);
+        self.sync_active_webview_zoom();
+        100
+    }
+
+    pub fn find_state(&self) -> &crate::daily_browsing::FindInPageState {
+        &self.find_state
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_state.open = true;
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_state.open = false;
+        self.find_state.active_match = 0;
+        self.find_state.total_matches = 0;
+        #[cfg(windows)]
+        if self.webview_probe_enabled()
+            && matches!(
+                self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+                Some(ShellAppKind::WebView)
+            )
+        {
+            let tab_id = self.active_tab().id;
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::FindInPage {
+                    tab_id,
+                    query: String::new(),
+                    forward: true,
+                    clear: true,
+                });
+        }
+    }
+
+    fn compute_local_find_total(&self, query: &str) -> Option<usize> {
+        let tab = self.active_tab();
+        if let Some(preview) = &tab.preview {
+            return Some(crate::daily_browsing::count_text_matches(
+                &preview.body,
+                query,
+                self.find_state.case_sensitive,
+            ));
+        }
+        match tab.committed.as_ref().map(|p| &p.target.kind) {
+            Some(ShellAppKind::WebDoc) => {
+                let body = tab
+                    .committed
+                    .as_ref()
+                    .and_then(|p| p.web.as_ref())
+                    .map(|w| w.body.as_str())
+                    .unwrap_or("");
+                Some(crate::daily_browsing::count_text_matches(
+                    body,
+                    query,
+                    self.find_state.case_sensitive,
+                ))
+            }
+            Some(ShellAppKind::Node { .. }) => {
+                let combined = auto_ui_runtime::ui::ace_node_desktop::current_session(|s| {
+                    s.texts
+                        .iter()
+                        .flat_map(|row| row.iter())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+                Some(crate::daily_browsing::count_text_matches(
+                    &combined,
+                    query,
+                    self.find_state.case_sensitive,
+                ))
+            }
+            Some(ShellAppKind::Gallery) => {
+                let combined = self
+                    .catalog
+                    .iter()
+                    .map(|c| format!("{} {} {}", c.title, c.identity, c.summary))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(crate::daily_browsing::count_text_matches(
+                    &combined,
+                    query,
+                    self.find_state.case_sensitive,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn dispatch_find_step(&mut self, forward: bool) {
+        let query = self.find_state.query.clone();
+        if query.is_empty() {
+            self.find_state.total_matches = 0;
+            self.find_state.active_match = 0;
+            return;
+        }
+        if matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        ) {
+            #[cfg(windows)]
+            if self.webview_probe_enabled() {
+                let tab_id = self.active_tab().id;
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::FindInPage {
+                        tab_id,
+                        query,
+                        forward,
+                        clear: false,
+                    });
+            }
+            return;
+        }
+        if let Some(total) = self.compute_local_find_total(&query) {
+            self.find_state.total_matches = total;
+            self.find_state.active_match = crate::daily_browsing::advance_match(
+                self.find_state.active_match,
+                total,
+                forward,
+            );
+        } else {
+            self.find_state.total_matches = 0;
+            self.find_state.active_match = 0;
+        }
+    }
+
+    pub fn set_find_query(&mut self, query: &str) {
+        self.find_state.open = true;
+        self.find_state.query = query.to_string();
+        self.find_state.active_match = 0;
+        self.dispatch_find_step(true);
+    }
+
+    pub fn find_next(&mut self) {
+        self.find_state.open = true;
+        self.dispatch_find_step(true);
+    }
+
+    pub fn find_prev(&mut self) {
+        self.find_state.open = true;
+        self.dispatch_find_step(false);
+    }
+
+    #[cfg(windows)]
+    pub fn apply_find_result_for_test(&mut self, tab_id: usize, query: String, total_matches: usize, found: bool) {
+        self.handle_webview_outcome(crate::webview_probe::WebViewOutcome::FindResult {
+            tab_id,
+            query,
+            total_matches,
+            found,
+        });
+    }
+
+    pub fn proxy_panel_open(&self) -> bool {
+        self.proxy_panel_open
+    }
+
+    pub fn proxy_panel_error(&self) -> &str {
+        &self.proxy_panel_error
+    }
+
+    pub fn proxy_panel_status(&self) -> &str {
+        &self.proxy_panel_status
+    }
+
+    pub fn open_proxy_panel(&mut self) {
+        self.close_menu();
+        self.browsing_panel = false;
+        self.site_permission_panel = false;
+        self.extensions_panel_open = false;
+        self.devtools_panel_open = false;
+        self.proxy_panel_open = true;
+        self.proxy_panel_error.clear();
+        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+    }
+
+    pub fn close_proxy_panel(&mut self) {
+        self.proxy_panel_open = false;
+    }
+
+    pub fn apply_builtin_proxy_mode(&mut self, mode: &str, host_port: &str) -> Result<u64, String> {
+        let cfg = match mode.trim().to_ascii_lowercase().as_str() {
+            "direct" => crate::proxy_manager::ProxyConfig::Direct,
+            "system" => crate::proxy_manager::ProxyConfig::System,
+            scheme @ ("http" | "socks5") => {
+                let Some((host, port_s)) = host_port.trim().rsplit_once(':') else {
+                    let msg = "代理地址格式应为 host:port".to_string();
+                    self.proxy_panel_error = msg.clone();
+                    return Err(msg);
+                };
+                let port: u16 = port_s.trim().parse().map_err(|_| {
+                    let msg = format!("无效端口号: {port_s}");
+                    self.proxy_panel_error = msg.clone();
+                    msg
+                })?;
+                let proxy_scheme = if scheme == "socks5" {
+                    crate::proxy_manager::ProxyScheme::Socks5
+                } else {
+                    crate::proxy_manager::ProxyScheme::Http
+                };
+                crate::proxy_manager::ProxyConfig::Fixed {
+                    endpoint: crate::proxy_manager::ProxyEndpoint {
+                        scheme: proxy_scheme,
+                        host: host.trim().to_string(),
+                        port,
+                    },
+                    bypass_list: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+                }
+            }
+            other => {
+                let msg = format!("不支持的代理模式: {other}");
+                self.proxy_panel_error = msg.clone();
+                return Err(msg);
+            }
+        };
+        match self.set_builtin_proxy(cfg) {
+            Ok(rev) => {
+                self.proxy_panel_error.clear();
+                self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+                Ok(rev)
+            }
+            Err(err) => {
+                self.proxy_panel_error = err.clone();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn extensions_panel_open(&self) -> bool {
+        self.extensions_panel_open
+    }
+
+    pub fn extensions_panel_error(&self) -> &str {
+        &self.extensions_panel_error
+    }
+
+    pub fn open_extensions_panel(&mut self) {
+        self.close_menu();
+        self.browsing_panel = false;
+        self.site_permission_panel = false;
+        self.proxy_panel_open = false;
+        self.devtools_panel_open = false;
+        self.extensions_panel_open = true;
+        self.extensions_panel_error.clear();
+    }
+
+    pub fn close_extensions_panel(&mut self) {
+        self.extensions_panel_open = false;
+    }
+
+    pub fn open_extension_tool_tab(&mut self, plugin_id: &str) -> Result<(usize, String), String> {
+        match self.open_ape_tool_tab(plugin_id, "main", serde_json::Value::Null) {
+            Ok(res) => {
+                self.extensions_panel_open = false;
+                self.extensions_panel_error.clear();
+                Ok(res)
+            }
+            Err(err) => {
+                self.extensions_panel_error = err.clone();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn toggle_extension_auth(&mut self, plugin_id: &str, authorize: bool) -> Result<(), String> {
+        let res = if authorize {
+            self.ape_host
+                .authorize(plugin_id)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            self.revoke_ape_plugin(plugin_id)
+        };
+        if let Err(err) = &res {
+            self.extensions_panel_error = err.clone();
+        } else {
+            self.extensions_panel_error.clear();
+        }
+        res
+    }
+
+    pub fn devtools_panel_open(&self) -> bool {
+        self.devtools_panel_open
+    }
+
+    pub fn devtools_domain(&self) -> &str {
+        &self.devtools_domain
+    }
+
+    pub fn devtools_snapshot_json(&self) -> &str {
+        &self.devtools_snapshot_json
+    }
+
+    pub fn open_devtools_entry(&mut self) -> Result<crate::adp::DualKernelDevToolsOutcome, String> {
+        self.close_menu();
+        let devtools_pid = self
+            .ape_host
+            .sdk()
+            .active_summaries()
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find_map(|p| {
+                    (p.authorized
+                        && self
+                            .ape_host
+                            .has_capability(&p.id, crate::ape_host::CAP_BROWSER_DEVTOOLS))
+                    .then_some(p.id)
+                })
+            });
+        let outcome = self.open_dual_kernel_devtools(devtools_pid.as_deref())?;
+        if matches!(
+            outcome,
+            crate::adp::DualKernelDevToolsOutcome::NativeAdp {
+                ape_tab_id: None,
+                ..
+            }
+        ) {
+            self.browsing_panel = false;
+            self.site_permission_panel = false;
+            self.proxy_panel_open = false;
+            self.extensions_panel_open = false;
+            self.devtools_panel_open = true;
+            self.refresh_devtools_snapshot();
+        }
+        Ok(outcome)
+    }
+
+    pub fn select_devtools_domain(&mut self, domain: &str) {
+        self.devtools_domain = match domain.trim().to_ascii_lowercase().as_str() {
+            "console" => "console",
+            "state" => "state",
+            "network" => "network",
+            "profiler" => "profiler",
+            "application" => "application",
+            _ => "elements",
+        }
+        .to_string();
+        self.refresh_devtools_snapshot();
+    }
+
+    pub fn refresh_devtools_snapshot(&mut self) {
+        let method = format!("adp.{}.snapshot", self.devtools_domain);
+        let resp = self.adp_execute_builtin(crate::adp::AdpRequest {
+            method,
+            tab_id: None,
+            params: serde_json::Value::Null,
+        });
+        self.devtools_snapshot_json =
+            serde_json::to_string_pretty(&resp.data).unwrap_or_else(|_| resp.err);
+    }
+
+    pub fn close_devtools_panel(&mut self) {
+        self.devtools_panel_open = false;
+    }
+
+    pub fn escape_overlay(&mut self) -> bool {
+        if self.open_menu.is_some() {
+            self.close_menu();
+            return true;
+        }
+        if !self.omnibox_suggestions.is_empty() {
+            self.clear_omnibox_suggestions();
+            return true;
+        }
+        if self.find_state.open {
+            self.close_find();
+            return true;
+        }
+        if self.browsing_panel {
+            self.close_browsing_data();
+            return true;
+        }
+        if self.site_permission_panel {
+            self.close_site_permissions();
+            return true;
+        }
+        if self.proxy_panel_open {
+            self.close_proxy_panel();
+            return true;
+        }
+        if self.extensions_panel_open {
+            self.close_extensions_panel();
+            return true;
+        }
+        if self.devtools_panel_open {
+            self.close_devtools_panel();
+            return true;
+        }
+        false
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
@@ -3316,6 +4031,44 @@ impl AutoscapeHost {
                 }
                 Err("webview crash simulation refused outside --webview-probe".to_string())
             }
+            ShellAction::ReopenClosedTab => self.reopen_closed_tab().map(|_| ()),
+            ShellAction::FindOpen(q) => {
+                self.set_find_query(q);
+                Ok(())
+            }
+            ShellAction::FindNext => {
+                self.find_next();
+                Ok(())
+            }
+            ShellAction::FindPrev => {
+                self.find_prev();
+                Ok(())
+            }
+            ShellAction::FindClose => {
+                self.close_find();
+                Ok(())
+            }
+            ShellAction::ZoomIn => {
+                let _ = self.zoom_in();
+                Ok(())
+            }
+            ShellAction::ZoomOut => {
+                let _ = self.zoom_out();
+                Ok(())
+            }
+            ShellAction::ZoomReset => {
+                let _ = self.zoom_reset();
+                Ok(())
+            }
+            ShellAction::OpenDevTools => self.open_devtools_entry().map(|_| ()),
+            ShellAction::OpenProxyPanel => {
+                self.open_proxy_panel();
+                Ok(())
+            }
+            ShellAction::OpenExtensionsPanel => {
+                self.open_extensions_panel();
+                Ok(())
+            }
         }
     }
 
@@ -3728,6 +4481,7 @@ impl AutoscapeHost {
             show_favorites_bar: self.show_favorites_bar,
             favorites_panel_open: self.favorites_panel_open,
             open_menu: self.open_menu.is_some(),
+            find_open: self.find_state.open,
             has_failure_banner: active_tab.failure.is_some(),
             has_pending_banner: active_tab.pending.is_some(),
             tab_strip_drag_left_dip: drag_left_dip,
@@ -3863,6 +4617,9 @@ impl AutoscapeHost {
                             outcome: "committed".to_string(),
                         });
                         self.mark_user_browsed_and_checkpoint();
+                        if index == self.active {
+                            self.sync_active_webview_zoom();
+                        }
                     } else if in_page_matches {
                         // PLAN-014：页内发起的新文档导航（真实链接点击、重定向
                         // 终点）计入全局历史；WebView2 段内遍历/刷新不生成记录。
@@ -4221,6 +4978,29 @@ impl AutoscapeHost {
                         }
                         "open_site_permissions" => self.open_site_permissions(),
                         "open_browsing_data" => self.open_browsing_data(),
+                        "reopen_closed_tab" => {
+                            let _ = self.reopen_closed_tab();
+                        }
+                        "next_tab" => self.select_next_tab(),
+                        "prev_tab" => self.select_prev_tab(),
+                        "find_open" => self.open_find(),
+                        "zoom_in" => {
+                            let _ = self.zoom_in();
+                        }
+                        "zoom_out" => {
+                            let _ = self.zoom_out();
+                        }
+                        "zoom_reset" => {
+                            let _ = self.zoom_reset();
+                        }
+                        "open_proxy" => self.open_proxy_panel(),
+                        "open_extensions" => self.open_extensions_panel(),
+                        "open_devtools" => {
+                            let _ = self.open_devtools_entry();
+                        }
+                        "escape_overlay" => {
+                            self.escape_overlay();
+                        }
                         _ => {}
                     }
                 }
@@ -4235,6 +5015,25 @@ impl AutoscapeHost {
                 }
                 crate::webview_probe::WebViewOutcome::BrowsingDataReport(report) => {
                     self.apply_browsing_report(report);
+                }
+                crate::webview_probe::WebViewOutcome::FindResult {
+                    tab_id,
+                    query,
+                    total_matches,
+                    found,
+                } => {
+                    if self.active_tab().id == tab_id && self.find_state.query == query {
+                        self.find_state.total_matches = total_matches;
+                        self.find_state.active_match = if found && total_matches > 0 {
+                            crate::daily_browsing::advance_match(
+                                self.find_state.active_match,
+                                total_matches,
+                                true,
+                            )
+                        } else {
+                            0
+                        };
+                    }
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
                     self.site_permission_error = format!("站点权限错误：{error}");

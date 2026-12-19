@@ -59,6 +59,10 @@ pub enum ShellAutoMsg {
     },
     FrameClick(usize),
     Package(NodeDesktopMsg),
+    ApeTabEvent {
+        ape_tab_id: String,
+        action: String,
+    },
     ShellTick,
 }
 
@@ -168,6 +172,58 @@ struct SyncSnapshot {
     site_permissions: SitePermissionsSync,
     downloads: DownloadsSync,
     browsing_data: BrowsingDataSync,
+    daily: DailySyncRow,
+    omnibox_suggestions: Vec<OmniboxSuggestionSyncRow>,
+    proxy_panel: ProxyPanelSyncRow,
+    extensions_panel: ExtensionsPanelSyncRow,
+    devtools_panel: DevToolsPanelSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DailySyncRow {
+    zoom_percent: i32,
+    search_engine_key: String,
+    find_open: bool,
+    find_query: String,
+    find_summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OmniboxSuggestionSyncRow {
+    index: i32,
+    kind: String,
+    title: String,
+    target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyPanelSyncRow {
+    open: bool,
+    status: String,
+    error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApePluginSyncRow {
+    id: String,
+    version: String,
+    authorized: bool,
+    has_tab: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExtensionsPanelSyncRow {
+    open: bool,
+    tier: String,
+    error: String,
+    plugins: Vec<ApePluginSyncRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsPanelSyncRow {
+    open: bool,
+    domain: String,
+    snapshot: String,
 }
 
 /// PLAN-019：浏览数据与隐私面板。
@@ -393,7 +449,11 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         .as_ref()
         .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView));
     let has_preview = tab.preview.is_some();
-    let show_outlet = has_web || has_webview || has_preview || committed_is_guest;
+    let has_ape_tool = tab
+        .committed
+        .as_ref()
+        .is_some_and(|p| matches!(p.target.kind, ShellAppKind::ApeToolTab { .. }));
+    let show_outlet = has_web || has_webview || has_preview || committed_is_guest || has_ape_tool;
     let show_gallery = !show_outlet
         && tab
             .committed
@@ -537,6 +597,58 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                         .collect()
                 })
                 .unwrap_or_default(),
+        },
+        daily: DailySyncRow {
+            zoom_percent: host.current_zoom_percent(),
+            search_engine_key: host.search_engine().key().to_string(),
+            find_open: host.find_state().open,
+            find_query: host.find_state().query.clone(),
+            find_summary: host.find_state().summary(),
+        },
+        omnibox_suggestions: host
+            .omnibox_suggestions()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| OmniboxSuggestionSyncRow {
+                index: i as i32,
+                kind: s.kind.label().to_string(),
+                title: s.title.clone(),
+                target: s.target.clone(),
+            })
+            .collect(),
+        proxy_panel: ProxyPanelSyncRow {
+            open: host.proxy_panel_open(),
+            status: host.proxy_panel_status().to_string(),
+            error: host.proxy_panel_error().to_string(),
+        },
+        extensions_panel: ExtensionsPanelSyncRow {
+            open: host.extensions_panel_open(),
+            tier: match host.ape_host().execution_tier() {
+                crate::ape_host::ApeExecutionTier::Tier1InProcess => "Tier 1".to_string(),
+                crate::ape_host::ApeExecutionTier::Tier2ExtensionHostProcess => "Tier 2".to_string(),
+            },
+            error: host.extensions_panel_error().to_string(),
+            plugins: if host.extensions_panel_open() {
+                host.ape_host()
+                    .sdk()
+                    .active_summaries()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| ApePluginSyncRow {
+                        has_tab: true,
+                        id: p.id,
+                        version: p.active_version,
+                        authorized: p.authorized,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        },
+        devtools_panel: DevToolsPanelSyncRow {
+            open: host.devtools_panel_open(),
+            domain: host.devtools_domain().to_string(),
+            snapshot: host.devtools_snapshot_json().to_string(),
         },
     }
 }
@@ -900,6 +1012,86 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.daily != snap.daily) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDaily",
+                &[
+                    AceStateValue::Int(snap.daily.zoom_percent),
+                    AceStateValue::Str(snap.daily.search_engine_key.clone()),
+                    AceStateValue::Bool(snap.daily.find_open),
+                    AceStateValue::Str(snap.daily.find_query.clone()),
+                    AceStateValue::Str(snap.daily.find_summary.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.omnibox_suggestions != snap.omnibox_suggestions) {
+            self.engine
+                .dispatch(SHELL_INSTANCE_ID, "ClearOmniboxSuggestions")?;
+            for s in &snap.omnibox_suggestions {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushOmniboxSuggestion",
+                    &[
+                        AceStateValue::Int(s.index),
+                        AceStateValue::Str(s.kind.clone()),
+                        AceStateValue::Str(s.title.clone()),
+                        AceStateValue::Str(s.target.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.proxy_panel != snap.proxy_panel) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncProxyPanel",
+                &[
+                    AceStateValue::Bool(snap.proxy_panel.open),
+                    AceStateValue::Str(snap.proxy_panel.status.clone()),
+                    AceStateValue::Str(snap.proxy_panel.error.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.extensions_panel != snap.extensions_panel) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncExtensionsPanel",
+                &[
+                    AceStateValue::Bool(snap.extensions_panel.open),
+                    AceStateValue::Str(snap.extensions_panel.tier.clone()),
+                    AceStateValue::Str(snap.extensions_panel.error.clone()),
+                ],
+            )?;
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearApePlugins")?;
+            for plug in &snap.extensions_panel.plugins {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushApePlugin",
+                    &[
+                        AceStateValue::Str(plug.id.clone()),
+                        AceStateValue::Str(plug.version.clone()),
+                        AceStateValue::Bool(plug.authorized),
+                        AceStateValue::Bool(plug.has_tab),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.devtools_panel != snap.devtools_panel) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDevToolsPanel",
+                &[
+                    AceStateValue::Bool(snap.devtools_panel.open),
+                    AceStateValue::Str(snap.devtools_panel.domain.clone()),
+                    AceStateValue::Str(snap.devtools_panel.snapshot.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -954,8 +1146,9 @@ impl AutoShellRuntime {
             let kind = state_str(&states, "cmd_kind");
             let arg = state_str(&states, "cmd_arg");
             let index = state_int(&states, "cmd_index").unwrap_or(0).max(0) as usize;
+            let proxy_input = state_str(&states, "proxy_input");
             self.host_commands += 1;
-            let exec_res = self.execute_host_command(host, &kind, &arg, index);
+            let exec_res = self.execute_host_command(host, &kind, &arg, index, &proxy_input);
             let _ = self.sync_from_host(host, narrow);
             return exec_res;
         }
@@ -1117,7 +1310,18 @@ impl AutoShellRuntime {
             | ShellAction::ResizeWindow { .. }
             | ShellAction::WebViewCrashRenderer
             | ShellAction::WebViewCrashGpu
-            | ShellAction::WebViewCrashBrowser => host.execute_script_action(action),
+            | ShellAction::WebViewCrashBrowser
+            | ShellAction::ReopenClosedTab
+            | ShellAction::FindOpen(_)
+            | ShellAction::FindNext
+            | ShellAction::FindPrev
+            | ShellAction::FindClose
+            | ShellAction::ZoomIn
+            | ShellAction::ZoomOut
+            | ShellAction::ZoomReset
+            | ShellAction::OpenDevTools
+            | ShellAction::OpenProxyPanel
+            | ShellAction::OpenExtensionsPanel => host.execute_script_action(action),
         }
     }
 
@@ -1127,6 +1331,7 @@ impl AutoShellRuntime {
         kind: &str,
         arg: &str,
         index: usize,
+        proxy_input: &str,
     ) -> Result<(), String> {
         if host.open_menu() == Some(ShellMenu::Window)
             && !matches!(
@@ -1189,7 +1394,91 @@ impl AutoShellRuntime {
             }
             "submit_address" => {
                 host.address_edited(arg.to_string());
-                host.submit_address()
+                host.navigate_omnibox(arg)
+            }
+            "edit_address" => {
+                host.address_edited(arg.to_string());
+                host.update_omnibox_query(arg);
+                Ok(())
+            }
+            "pick_omnibox_suggestion" => host.pick_omnibox_suggestion(index),
+            "reopen_closed_tab" => host.reopen_closed_tab().map(|_| ()),
+            "find_open" => {
+                host.open_find();
+                Ok(())
+            }
+            "find_close" => {
+                host.close_find();
+                Ok(())
+            }
+            "find_query" => {
+                host.set_find_query(arg);
+                Ok(())
+            }
+            "find_next" => {
+                host.find_next();
+                Ok(())
+            }
+            "find_prev" => {
+                host.find_prev();
+                Ok(())
+            }
+            "zoom_in" => {
+                let _ = host.zoom_in();
+                Ok(())
+            }
+            "zoom_out" => {
+                let _ = host.zoom_out();
+                Ok(())
+            }
+            "zoom_reset" => {
+                let _ = host.zoom_reset();
+                Ok(())
+            }
+            "set_search_engine" => {
+                if let Some(engine) = crate::daily_browsing::SearchEngine::from_preset(arg) {
+                    host.set_search_engine(engine);
+                }
+                Ok(())
+            }
+            "proxy_open" => {
+                host.open_proxy_panel();
+                Ok(())
+            }
+            "proxy_close" => {
+                host.close_proxy_panel();
+                Ok(())
+            }
+            "proxy_apply" => {
+                let _ = host.apply_builtin_proxy_mode(arg, proxy_input);
+                Ok(())
+            }
+            "extensions_open" => {
+                host.open_extensions_panel();
+                Ok(())
+            }
+            "extensions_close" => {
+                host.close_extensions_panel();
+                Ok(())
+            }
+            "extensions_open_tab" => host.open_extension_tool_tab(arg).map(|_| ()),
+            "extensions_toggle_auth" => host.toggle_extension_auth(arg, index != 0),
+            "devtools_open" => host.open_devtools_entry().map(|_| ()),
+            "devtools_close" => {
+                host.close_devtools_panel();
+                Ok(())
+            }
+            "devtools_domain" => {
+                host.select_devtools_domain(arg);
+                Ok(())
+            }
+            "devtools_refresh" => {
+                host.refresh_devtools_snapshot();
+                Ok(())
+            }
+            "escape_overlay" => {
+                host.escape_overlay();
+                Ok(())
             }
             "open_address" => host.navigate(arg),
             "hover_in" => {
@@ -1576,6 +1865,42 @@ pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<
         return doc.build();
     }
 
+    if let Some(ShellAppKind::ApeToolTab {
+        plugin_id,
+        ape_tab_id,
+        ..
+    }) = tab.committed.as_ref().map(|p| &p.target.kind)
+    {
+        if let Some(snap) = host.ape_host().tab_snapshot(ape_tab_id) {
+            let mut col = View::col().spacing(8).padding(12);
+            col = col.child(View::text_styled(
+                format!("{} · {} ({:?})", snap.title, plugin_id, snap.status),
+                "text-sm font-semibold",
+            ));
+            if !snap.err.is_empty() {
+                col = col.child(View::text_styled(
+                    format!("故障: {}", snap.err),
+                    "text-xs text-destructive",
+                ));
+            }
+            if let Some(node) = snap.view.as_ref() {
+                let tid = ape_tab_id.clone();
+                col = col.child(crate::ape_host::project_ui_node_to_view(
+                    node,
+                    &move |action| ShellAutoMsg::ApeTabEvent {
+                        ape_tab_id: tid.clone(),
+                        action: action.to_string(),
+                    },
+                ));
+            }
+            return col.build();
+        }
+        return View::col()
+            .padding(12)
+            .child(View::text(format!("APE 工具页签 {plugin_id} 不可用")))
+            .build();
+    }
+
     let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
         matches!(p.target.kind, ShellAppKind::Node { .. })
     });
@@ -1669,8 +1994,18 @@ impl Component for AutoscapeAutoWindow {
             ShellAutoMsg::Package(pkg_msg) => {
                 let _ = with_shell_host(|host| host.package_message(pkg_msg));
             }
+            ShellAutoMsg::ApeTabEvent { ape_tab_id, action } => {
+                let _ = with_shell_host(|host| {
+                    if let Err(err) =
+                        host.dispatch_ape_tab_event(&ape_tab_id, &action, serde_json::Value::Null)
+                    {
+                        host.errors.push(format!("ape tab event {action}: {err}"));
+                    }
+                });
+            }
             ShellAutoMsg::ShellTick => {
                 let _ = with_shell_host(|host| {
+                    host.poll_ape_updates();
                     host.step_with_script(|h, action| {
                         if let Some(res) = with_auto_shell(|rt| {
                             rt.dispatch_script_action(h, narrow, action)

@@ -8,6 +8,7 @@ pub mod auto_shell;
 pub mod browser_shell;
 pub mod browsing_data;
 pub mod app_link;
+pub mod daily_browsing;
 pub mod downloads;
 pub mod history_store;
 pub mod install_layout;

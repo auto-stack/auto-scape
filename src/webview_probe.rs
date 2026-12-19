@@ -28,6 +28,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
     ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2NavigationStartingEventArgs3,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
     COREWEBVIEW2_NAVIGATION_KIND_RELOAD,
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
@@ -60,7 +61,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ADD,
+    VK_CONTROL, VK_ESCAPE, VK_F12, VK_F5, VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS,
+    VK_OEM_PLUS, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -167,6 +170,18 @@ pub enum WebViewCommand {
     OpenDevTools {
         tab_id: usize,
     },
+    /// PLAN-025：设置指定页签 WebView2 缩放比例。
+    SetZoomFactor {
+        tab_id: usize,
+        factor: f64,
+    },
+    /// PLAN-025：在指定页签 WebView2 内执行安全页内查找。
+    FindInPage {
+        tab_id: usize,
+        query: String,
+        forward: bool,
+        clear: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -232,6 +247,12 @@ pub enum WebViewOutcome {
     DownloadControl { task_id: String, action: String },
     DownloadOpenCenter,
     BrowsingDataReport(crate::browsing_data::ClearReport),
+    FindResult {
+        tab_id: usize,
+        query: String,
+        total_matches: usize,
+        found: bool,
+    },
     ProcessFailed {
         tab_id: usize,
         env_generation: u64,
@@ -257,6 +278,7 @@ pub struct WebViewLayout {
     pub show_favorites_bar: bool,
     pub favorites_panel_open: bool,
     pub open_menu: bool,
+    pub find_open: bool,
     pub has_failure_banner: bool,
     pub has_pending_banner: bool,
     pub tab_strip_drag_left_dip: f32,
@@ -2218,33 +2240,108 @@ unsafe fn configure_security_and_handlers(
             let Some(args) = args else {
                 return Ok(());
             };
+            let mut kind = Default::default();
+            args.KeyEventKind(&mut kind)?;
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+            {
+                return Ok(());
+            }
             let mut vk = 0u32;
             args.VirtualKey(&mut vk)?;
             let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
-            if ctrl_down && vk == ('L' as u32) {
-                args.SetHandled(true)?;
+            let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
+
+            let emit_menu = |cmd: &str, event: &str| {
                 with_probe(|state| {
                     state.report.focus_transitions.push(json!({
-                        "event": "ctrl_l_accelerator_intercepted",
+                        "event": event,
                         "tab_id": tab_id,
                     }));
                     state
                         .outcomes
-                        .push_back(WebViewOutcome::FocusAddressBarRequested);
+                        .push_back(WebViewOutcome::MenuCommand(cmd.to_string()));
                 });
-            }
-            // PLAN-014：WebView 聚焦时 Ctrl+H 打开历史页（复用快捷键转发接口）。
-            if ctrl_down && vk == ('H' as u32) {
-                args.SetHandled(true)?;
-                with_probe(|state| {
-                    state.report.focus_transitions.push(json!({
-                        "event": "ctrl_h_accelerator_intercepted",
-                        "tab_id": tab_id,
-                    }));
-                    state
-                        .outcomes
-                        .push_back(WebViewOutcome::MenuCommand("open_history".to_string()));
-                });
+            };
+
+            if ctrl_down && !alt_down {
+                if vk == ('L' as u32) {
+                    args.SetHandled(true)?;
+                    with_probe(|state| {
+                        state.report.focus_transitions.push(json!({
+                            "event": "ctrl_l_accelerator_intercepted",
+                            "tab_id": tab_id,
+                        }));
+                        state
+                            .outcomes
+                            .push_back(WebViewOutcome::FocusAddressBarRequested);
+                    });
+                } else if vk == ('H' as u32) && !shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("open_history", "ctrl_h_accelerator_intercepted");
+                } else if vk == ('T' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("reopen_closed_tab", "ctrl_shift_t_accelerator_intercepted");
+                } else if vk == ('T' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("new_tab", "ctrl_t_accelerator_intercepted");
+                } else if vk == ('W' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("close_active_tab", "ctrl_w_accelerator_intercepted");
+                } else if vk == ('D' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("fav_add", "ctrl_d_accelerator_intercepted");
+                } else if vk == ('F' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("find_open", "ctrl_f_accelerator_intercepted");
+                } else if vk == ('R' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("refresh", "ctrl_r_accelerator_intercepted");
+                } else if vk == (VK_TAB.0 as u32) {
+                    args.SetHandled(true)?;
+                    if shift_down {
+                        emit_menu("prev_tab", "ctrl_shift_tab_accelerator_intercepted");
+                    } else {
+                        emit_menu("next_tab", "ctrl_tab_accelerator_intercepted");
+                    }
+                } else if vk == (VK_OEM_PLUS.0 as u32) || vk == (VK_ADD.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("zoom_in", "ctrl_plus_accelerator_intercepted");
+                } else if vk == (VK_OEM_MINUS.0 as u32) || vk == (VK_SUBTRACT.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("zoom_out", "ctrl_minus_accelerator_intercepted");
+                } else if vk == ('0' as u32) || vk == (VK_NUMPAD0.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("zoom_reset", "ctrl_0_accelerator_intercepted");
+                }
+            } else if alt_down && !ctrl_down {
+                if vk == (VK_LEFT.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("back", "alt_left_accelerator_intercepted");
+                } else if vk == (VK_RIGHT.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("forward", "alt_right_accelerator_intercepted");
+                }
+            } else if !ctrl_down && !alt_down {
+                if vk == (VK_F5.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("refresh", "f5_accelerator_intercepted");
+                } else if vk == (VK_F12.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("open_devtools", "f12_accelerator_intercepted");
+                } else if vk == (VK_ESCAPE.0 as u32) {
+                    let host_overlay_open = with_probe(|state| {
+                        state
+                            .last_layout
+                            .is_some_and(|l| l.open_menu || l.find_open)
+                    })
+                    .unwrap_or(false);
+                    if host_overlay_open {
+                        args.SetHandled(true)?;
+                        emit_menu("escape_overlay", "escape_accelerator_intercepted");
+                    }
+                }
             }
             Ok(())
         })),
@@ -2370,6 +2467,7 @@ enum MenuRowSpec {
 
 const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "新建页签", cmd: "new_tab" },
+    MenuRowSpec::Item { label: "重新打开关闭的页签", cmd: "reopen_closed_tab" },
     MenuRowSpec::Item { label: "关闭页签", cmd: "close_active_tab" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "后退", cmd: "back" },
@@ -2377,9 +2475,17 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "刷新", cmd: "refresh" },
     MenuRowSpec::Item { label: "停止", cmd: "stop" },
     MenuRowSpec::Separator,
+    MenuRowSpec::Item { label: "页内查找", cmd: "find_open" },
+    MenuRowSpec::Item { label: "放大", cmd: "zoom_in" },
+    MenuRowSpec::Item { label: "缩小", cmd: "zoom_out" },
+    MenuRowSpec::Item { label: "重置缩放", cmd: "zoom_reset" },
+    MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "浏览历史", cmd: "open_history" },
     MenuRowSpec::Item { label: "站点权限", cmd: "open_site_permissions" },
     MenuRowSpec::Item { label: "浏览数据与隐私", cmd: "open_browsing_data" },
+    MenuRowSpec::Item { label: "网络代理", cmd: "open_proxy" },
+    MenuRowSpec::Item { label: "扩展与工具", cmd: "open_extensions" },
+    MenuRowSpec::Item { label: "开发者工具", cmd: "open_devtools" },
     MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "收藏栏", cmd: "toggle_bar" },
     MenuRowSpec::Item { label: "添加收藏", cmd: "fav_add" },
@@ -2956,6 +3062,18 @@ enum DeferredComAction {
         tab_id: usize,
         webview: ICoreWebView2,
     },
+    SetZoomFactor {
+        tab_id: usize,
+        factor: f64,
+        controller: ICoreWebView2Controller,
+    },
+    FindInPage {
+        tab_id: usize,
+        query: String,
+        forward: bool,
+        clear: bool,
+        webview: ICoreWebView2,
+    },
     FocusWebView {
         tab_id: usize,
         controller: ICoreWebView2Controller,
@@ -3279,6 +3397,31 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::SetZoomFactor { tab_id, factor } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::SetZoomFactor {
+                            tab_id,
+                            factor,
+                            controller: com.controller.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::FindInPage {
+                    tab_id,
+                    query,
+                    forward,
+                    clear,
+                } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::FindInPage {
+                            tab_id,
+                            query,
+                            forward,
+                            clear,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -3340,6 +3483,63 @@ pub fn sync_on_ui_thread(
                         "ok": res.is_ok(),
                     }));
                 });
+            }
+            DeferredComAction::SetZoomFactor {
+                tab_id,
+                factor,
+                controller,
+            } => {
+                let res = unsafe { controller.SetZoomFactor(factor) };
+                with_probe(|state| {
+                    state.report.callbacks.push(json!({
+                        "event": "SetZoomFactor",
+                        "tab_id": tab_id,
+                        "factor": factor,
+                        "ok": res.is_ok(),
+                    }));
+                });
+            }
+            DeferredComAction::FindInPage {
+                tab_id,
+                query,
+                forward,
+                clear,
+                webview,
+            } => {
+                let script =
+                    crate::daily_browsing::build_webview_find_script(&query, forward, clear);
+                let hscript = HSTRING::from(script.as_str());
+                let fallback_query = query.clone();
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                    move |err, result_json| {
+                        let (total_matches, found) = if err.is_ok() {
+                            serde_json::from_str::<serde_json::Value>(&result_json)
+                                .ok()
+                                .map(|v| {
+                                    (
+                                        v.get("total").and_then(|x| x.as_u64()).unwrap_or(0)
+                                            as usize,
+                                        v.get("found").and_then(|x| x.as_bool()).unwrap_or(false),
+                                    )
+                                })
+                                .unwrap_or((0, false))
+                        } else {
+                            (0, false)
+                        };
+                        with_probe(|state| {
+                            state.outcomes.push_back(WebViewOutcome::FindResult {
+                                tab_id,
+                                query: fallback_query.clone(),
+                                total_matches,
+                                found,
+                            });
+                        });
+                        Ok(())
+                    },
+                ));
+                let _ = unsafe {
+                    webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
+                };
             }
             DeferredComAction::FocusWebView { tab_id, controller } => {
                 let res = unsafe {

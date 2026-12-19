@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -72,7 +72,39 @@ widget App {
         OpenDownloadCenter,
         SyncDownloads(bool, bool, bool, bool, bool, str),
         ClearDownloadTasks,
-        PushDownloadTask(int, str, str, str, str, bool, bool, bool)
+        PushDownloadTask(int, str, str, str, str, bool, bool, bool),
+        ReopenClosedTab,
+        OpenFind,
+        CloseFind,
+        EditFindQuery(str),
+        FindNext,
+        FindPrev,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        PickOmniboxSuggestion(int),
+        SetSearchEngine(str),
+        OpenProxyPanel,
+        CloseProxyPanel,
+        EditProxyInput(str),
+        ApplyProxyMode(str),
+        OpenExtensionsPanel,
+        CloseExtensionsPanel,
+        OpenExtensionTab(str),
+        ToggleExtensionAuth(str, bool),
+        OpenDevTools,
+        CloseDevTools,
+        SelectDevToolsDomain(str),
+        RefreshDevTools,
+        EscapeOverlay,
+        SyncDaily(int, str, bool, str, str),
+        ClearOmniboxSuggestions,
+        PushOmniboxSuggestion(int, str, str, str),
+        SyncProxyPanel(bool, str, str),
+        SyncExtensionsPanel(bool, str, str),
+        ClearApePlugins,
+        PushApePlugin(str, str, bool, bool),
+        SyncDevToolsPanel(bool, str, str)
     }
 
     bind {
@@ -81,6 +113,14 @@ widget App {
         "Ctrl+D" -> .FavoriteAdd
         "Ctrl+L" -> .FocusAddress
         "Ctrl+H" -> .OpenHistory
+        "Ctrl+F" -> .OpenFind
+        "Ctrl+R" -> .Refresh
+        "Ctrl+Shift+T" -> .ReopenClosedTab
+        "F12" -> .OpenDevTools
+        "Ctrl+=" -> .ZoomIn
+        "Ctrl+-" -> .ZoomOut
+        "Ctrl+0" -> .ZoomReset
+        "Escape" -> .EscapeOverlay
     }
 
     model {
@@ -145,6 +185,23 @@ widget App {
         var browsing_pending str = ""
         var browsing_pending_id int = 0
         var browsing_results List<BrowsingResult> = []
+        var zoom_percent int = 100
+        var search_engine_key str = "duckduckgo"
+        var find_open bool = false
+        var find_query str = ""
+        var find_summary str = ""
+        var omnibox_suggestions List<OmniboxSuggestionItem> = []
+        var proxy_open bool = false
+        var proxy_input str = "127.0.0.1:7890"
+        var proxy_status str = ""
+        var proxy_error str = ""
+        var extensions_open bool = false
+        var extensions_tier str = "Tier 1"
+        var extensions_error str = ""
+        var ape_plugins List<ApePluginItem> = []
+        var devtools_open bool = false
+        var devtools_domain str = "elements"
+        var devtools_snapshot str = ""
     }
 
     view {
@@ -243,12 +300,18 @@ widget App {
             if .open_menu == "window" {
                 col (style: "absolute top-[89px] right-3 w-48 p-1 gap-0.5 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50") {
                     button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "重新打开关闭的页签" { onclick: .ReopenClosedTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "后退" { onclick: .Back, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "前进" { onclick: .Forward, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "刷新" { onclick: .Refresh, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "停止" { onclick: .Stop, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    row (style: "w-full my-1 border-t border-border") {}
+                    button "页内查找" { onclick: .OpenFind, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "放大" { onclick: .ZoomIn, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "缩小" { onclick: .ZoomOut, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "重置缩放" { onclick: .ZoomReset, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "浏览历史" { onclick: .OpenHistory, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     if .site_permissions_available {
@@ -257,6 +320,9 @@ widget App {
                     if .browsing_available {
                         button "浏览数据与隐私" { onclick: .OpenBrowsingData, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     }
+                    button "网络代理与搜索" { onclick: .OpenProxyPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "扩展与工具" { onclick: .OpenExtensionsPanel, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "开发者工具 (F12)" { onclick: .OpenDevTools, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "收藏栏" { onclick: .ToggleFavoritesBar, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "添加收藏" { onclick: .FavoriteAdd, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
@@ -311,6 +377,36 @@ widget App {
                 }
             }
 
+            // ── Region 2.5: Omnibox autocomplete suggestions & Find-in-page bar (PLAN-025) ──
+            if .address_dirty && .omnibox_suggestions.len() > 0 {
+                col (style: "w-full px-3 py-1 gap-0.5 bg-popover border-b shadow-sm z-40") {
+                    for s in .omnibox_suggestions {
+                        row (style: "w-full items-center gap-2") {
+                            text f"[${s.kind}]" { style: "text-xs text-muted-foreground" }
+                            button f"${s.title} — ${s.target}" { onclick: .PickOmniboxSuggestion(s.index), style: "flex-1 px-2 py-1 rounded bg-transparent text-sm text-left text-foreground hover:bg-accent" }
+                        }
+                    }
+                }
+            }
+            if .find_open {
+                row (style: "w-full px-3 py-1.5 gap-2 items-center bg-background border-b") {
+                    text "查找" { style: "text-xs text-muted-foreground" }
+                    input {
+                        value: .find_query
+                        placeholder: "页内查找…"
+                        oninput: .EditFindQuery
+                        onenter: .FindNext
+                        style: "w-56 h-7 px-2 rounded-md border bg-muted text-sm text-foreground"
+                    }
+                    if .find_summary != "" {
+                        text .find_summary { style: "text-xs text-muted-foreground" }
+                    }
+                    button "上一个" { onclick: .FindPrev, style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                    button "下一个" { onclick: .FindNext, style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                    button "关闭" { onclick: .CloseFind, style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                }
+            }
+
             // ── Region 3: Favorites bar ──
             if .show_favorites_bar && !.narrow {
                 row (style: "w-full px-3 py-1 gap-1 items-center bg-background border-b") {
@@ -344,7 +440,96 @@ widget App {
                             button "返回目录" { onclick: .ClosePreview, style: "px-2 py-1 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                         }
                     }
-                    if .browsing_open {
+                    if .devtools_open {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "开发者工具 · ADP v1" { style: "text-lg font-semibold text-foreground" }
+                                row (style: "gap-1") {
+                                    button "刷新" { onclick: .RefreshDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                    button "关闭" { onclick: .CloseDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                }
+                            }
+                            row (style: "gap-1") {
+                                button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                            }
+                            text f"当前域: ${.devtools_domain}" { style: "text-xs text-muted-foreground" }
+                            col (style: "w-full p-3 rounded-lg border bg-card") {
+                                text .devtools_snapshot { style: "font-mono text-xs text-foreground" }
+                            }
+                        }
+                    } else if .extensions_open {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text f"扩展与工具 (${.extensions_tier})" { style: "text-lg font-semibold text-foreground" }
+                                button "关闭" { onclick: .CloseExtensionsPanel, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                            }
+                            if .extensions_error != "" {
+                                text .extensions_error { style: "text-sm text-destructive" }
+                            }
+                            if .ape_plugins.len() == 0 {
+                                text "当前未安装 APE 插件" { style: "text-sm text-muted-foreground" }
+                            }
+                            for plug in .ape_plugins {
+                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                    col (style: "flex-1 gap-0.5") {
+                                        text plug.id { style: "text-sm font-medium text-foreground" }
+                                        text f"v${plug.version}" { style: "text-xs text-muted-foreground" }
+                                    }
+                                    if plug.has_tab {
+                                        button "打开工具页签" { onclick: .OpenExtensionTab(plug.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    }
+                                    if plug.authorized {
+                                        button "撤权" { onclick: .ToggleExtensionAuth(plug.id, false), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                                    } else {
+                                        button "授权" { onclick: .ToggleExtensionAuth(plug.id, true), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                                    }
+                                }
+                            }
+                        }
+                    } else if .proxy_open {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "网络代理与默认搜索引擎" { style: "text-lg font-semibold text-foreground" }
+                                button "关闭" { onclick: .CloseProxyPanel, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                            }
+                            if .proxy_error != "" {
+                                text .proxy_error { style: "text-sm text-destructive" }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text "代理策略" { style: "text-sm font-semibold text-foreground" }
+                                row (style: "gap-2") {
+                                    button "直连" { onclick: .ApplyProxyMode("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    button "跟随系统" { onclick: .ApplyProxyMode("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                                row (style: "gap-2 items-center") {
+                                    input {
+                                        value: .proxy_input
+                                        placeholder: "127.0.0.1:7890"
+                                        oninput: .EditProxyInput
+                                        style: "w-56 h-8 px-2 rounded-md border bg-background text-sm text-foreground"
+                                    }
+                                    button "应用 HTTP 代理" { onclick: .ApplyProxyMode("http"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    button "应用 SOCKS5 代理" { onclick: .ApplyProxyMode("socks5"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                }
+                                if .proxy_status != "" {
+                                    text .proxy_status { style: "font-mono text-xs text-muted-foreground" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text f"默认搜索引擎（当前：${.search_engine_key}）" { style: "text-sm font-semibold text-foreground" }
+                                row (style: "gap-2") {
+                                    button "DuckDuckGo" { onclick: .SetSearchEngine("duckduckgo"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    button "Bing" { onclick: .SetSearchEngine("bing"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    button "Google" { onclick: .SetSearchEngine("google"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                            }
+                        }
+                    } else if .browsing_open {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "浏览数据与隐私" { style: "text-lg font-semibold text-foreground" }
@@ -594,6 +779,9 @@ widget App {
             // ── Region 6: Bottom status bar ──
             row (style: "w-full px-3 py-1 gap-3 items-center border-t bg-background") {
                 text .status_line { style: "text-xs text-muted-foreground" }
+                if .zoom_percent != 100 {
+                    text f"缩放 ${.zoom_percent}%" { style: "text-xs text-primary" }
+                }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
                 }
@@ -682,6 +870,9 @@ widget App {
         .EditAddress(text str) -> {
             .address_text = text
             .address_dirty = true
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_address"
+            .cmd_arg = text
         }
         .SubmitAddress -> {
             .cmd_seq = .cmd_seq + 1
@@ -1026,6 +1217,159 @@ widget App {
                 can_resume: can_resume,
                 can_cancel: can_cancel
             })
+        }
+        .ReopenClosedTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "reopen_closed_tab"
+        }
+        .OpenFind -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "find_open"
+        }
+        .CloseFind -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "find_close"
+        }
+        .EditFindQuery(text str) -> {
+            .find_query = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "find_query"
+            .cmd_arg = text
+        }
+        .FindNext -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "find_next"
+        }
+        .FindPrev -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "find_prev"
+        }
+        .ZoomIn -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "zoom_in"
+        }
+        .ZoomOut -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "zoom_out"
+        }
+        .ZoomReset -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "zoom_reset"
+        }
+        .PickOmniboxSuggestion(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "pick_omnibox_suggestion"
+            .cmd_index = index
+            .address_dirty = false
+        }
+        .SetSearchEngine(key str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_search_engine"
+            .cmd_arg = key
+        }
+        .OpenProxyPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "proxy_open"
+        }
+        .CloseProxyPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "proxy_close"
+        }
+        .EditProxyInput(text str) -> {
+            .proxy_input = text
+        }
+        .ApplyProxyMode(mode str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "proxy_apply"
+            .cmd_arg = mode
+        }
+        .OpenExtensionsPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "extensions_open"
+        }
+        .CloseExtensionsPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "extensions_close"
+        }
+        .OpenExtensionTab(plugin_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "extensions_open_tab"
+            .cmd_arg = plugin_id
+        }
+        .ToggleExtensionAuth(plugin_id str, authorize bool) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "extensions_toggle_auth"
+            .cmd_arg = plugin_id
+            if authorize {
+                .cmd_index = 1
+            } else {
+                .cmd_index = 0
+            }
+        }
+        .OpenDevTools -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_open"
+        }
+        .CloseDevTools -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_close"
+        }
+        .SelectDevToolsDomain(domain str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_domain"
+            .cmd_arg = domain
+        }
+        .RefreshDevTools -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_refresh"
+        }
+        .EscapeOverlay -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "escape_overlay"
+        }
+        .SyncDaily(zoom_percent int, search_engine_key str, find_open bool, find_query str, find_summary str) -> {
+            .zoom_percent = zoom_percent
+            .search_engine_key = search_engine_key
+            .find_open = find_open
+            .find_query = find_query
+            .find_summary = find_summary
+        }
+        .ClearOmniboxSuggestions -> {
+            .omnibox_suggestions = []
+        }
+        .PushOmniboxSuggestion(index int, kind str, title str, target str) -> {
+            .omnibox_suggestions.push(OmniboxSuggestionItem {
+                index: index,
+                kind: kind,
+                title: title,
+                target: target
+            })
+        }
+        .SyncProxyPanel(open bool, status str, error str) -> {
+            .proxy_open = open
+            .proxy_status = status
+            .proxy_error = error
+        }
+        .SyncExtensionsPanel(open bool, tier str, error str) -> {
+            .extensions_open = open
+            .extensions_tier = tier
+            .extensions_error = error
+        }
+        .ClearApePlugins -> {
+            .ape_plugins = []
+        }
+        .PushApePlugin(id str, version str, authorized bool, has_tab bool) -> {
+            .ape_plugins.push(ApePluginItem {
+                id: id,
+                version: version,
+                authorized: authorized,
+                has_tab: has_tab
+            })
+        }
+        .SyncDevToolsPanel(open bool, domain str, snapshot str) -> {
+            .devtools_open = open
+            .devtools_domain = domain
+            .devtools_snapshot = snapshot
         }
     }
 }

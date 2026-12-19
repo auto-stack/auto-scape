@@ -232,3 +232,15 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 2026-12-04 r23 新增 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md) 与 §4.7 分期路线（含 [APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) 指针），明确包/会话/视图三层解耦、AV/ABC 同进程到独立进程分级演进、Proxy 分层及双内核 ADP DevTools 定位，供后续在 AutoScape 仓单独立项实施。
 
 2026-12-08 r24 完成 AutoScape APE Phase 1–4 全部落地归档：[021](../../plans/archived/021-autoscape-ape-host-phase1.md)（APE 宿主接入与双原生工具页签）、[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)（`browser.proxy` 与 Proxy 插件）、[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)（ADP 六大域与双内核 DevTools）、[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)（Tier 2 独立扩展宿主进程隔离 + ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载）。
+
+2026-12-20 r25 新增 [Design 32 · 日用浏览体验与 AI / Headless 演进设计](../autoscape/32-daily-browser-and-ai-headless.md)，按三梯队七个独立计划推进：
+
+| 梯队 | Plan | 状态 | 范围 |
+|---|---|---|---|
+| Tier 1A | [025 · 外壳产品化补齐、高频快捷键与日用浏览体验](../../plans/archived/025-shell-daily-browsing-and-ui-wiring.md) | 已归档 | Proxy/APE/DevTools UI 接入、全套快捷键、页内查找、页面缩放、撤销关闭页签、搜索引擎与地址栏联想 |
+| Tier 1B | 026 · 页面输出、书签树、阅读模式与收口 | 待启动 | PDF/文档导出、书签树与 HTML 导入导出、阅读模式、页签固定/分组/静音、PLAN-017/018 收口 |
+| Tier 2A | 027 · ADP v2、CDP 桥接与 Headless 模式 | 待启动 | 跨进程 JSON-RPC/WS 网关、WebView2 CDP 桥接、`--headless`、省流阻断与并发隔离上下文池 |
+| Tier 2B | 028 · 内置 MCP Server 与 LLM 语义快照 | 待启动 | MCP 工具集、AXTree/VTree/BlockTree Ref ID 快照与 Diff、SoM 标注截屏、AutoDown 蒸馏、智能等待与 Trace |
+| Tier 2C | 029 · AI 安全护栏、HITL 接管与 Copilot 插件 | 待启动 | 域名白名单/审批闸门/注入隔离、Live Handoff、官方 AI Copilot 侧边栏 APE 插件与录制回放 |
+| Tier 3A | 030 · 公网 `app://` 安全沙箱与远程服务绑定 | 待启动 | 目录沙箱、SQLite、特权关闸、Ed25519 验签、缓存配额/换装 UI、远程 ServiceBinding |
+| Tier 3B | 031 · 多窗口/无痕、`browser.netRequest` 与跨平台 | 待启动 | 多窗口/InPrivate/多 Profile、扩展权限、内容拦截原语与广告拦截插件、`WebEngineBackend` 抽象 |

@@ -60,3 +60,19 @@ pub type DownloadTask {
     can_resume bool
     can_cancel bool
 }
+
+// PLAN-025: omnibox autocomplete row.
+pub type OmniboxSuggestionItem {
+    index int
+    kind str
+    title str
+    target str
+}
+
+// PLAN-025: installed APE plugin row.
+pub type ApePluginItem {
+    id str
+    version str
+    authorized bool
+    has_tab bool
+}
