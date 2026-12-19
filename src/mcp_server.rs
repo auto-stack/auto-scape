@@ -99,6 +99,7 @@ impl McpSession {
                 tool_def("workspace_manage", "Create, list, or switch browser workspaces.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","create","switch"]},"id":{"type":"string"},"name":{"type":"string"}}})),
                 tool_def("agent_run_workflow", "Run bounded-concurrency multi-agent browser tasks with guardrails, HITL pause, AutoDown compression, and optional memory indexing.", json!({"type":"object","required":["tasks"],"properties":{"context_id":{"type":"string"},"name":{"type":"string"},"max_concurrency":{"type":"integer"},"tasks":{"type":"array","items":{"type":"object"}}}})),
                 tool_def("migration_import", "Detect Chrome/Edge/Firefox profiles, import Chromium Bookmarks JSON, or encrypt CSV passwords directly into the zero-knowledge vault.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["detect","bookmarks_json","passwords_csv"]},"raw":{"type":"string"},"path":{"type":"string"},"master_password":{"type":"string"}}})),
+                tool_def("page_translate_bilingual", "Translate AutoDown/Markdown prose into bilingual form while preserving fenced code blocks.", json!({"type":"object","required":["markdown"],"properties":{"context_id":{"type":"string"},"markdown":{"type":"string"},"target":{"type":"string"}}})),
             ]
         })
     }
@@ -880,6 +881,23 @@ impl McpSession {
                     }
                     other => Err(format!("unknown migration_import action `{other}`")),
                 }
+            }
+            "page_translate_bilingual" => {
+                let md = args.get("markdown").and_then(|v| v.as_str()).unwrap_or("");
+                let target = crate::bilingual_translate::LangCode::parse(
+                    args.get("target").and_then(|v| v.as_str()).unwrap_or("zh-CN"),
+                );
+                let target = if target == crate::bilingual_translate::LangCode::Auto {
+                    crate::bilingual_translate::LangCode::ZhCn
+                } else {
+                    target
+                };
+                crate::bilingual_translate::translate_autodown_bilingual(
+                    md,
+                    target,
+                    &crate::bilingual_translate::OfflineGlossaryTranslator,
+                )
+                .map(|doc| serde_json::to_value(doc).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

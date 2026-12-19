@@ -260,6 +260,6 @@ M0测量报告分阶段编译/初始化/首交互、进程/线程/listener、资
 | 批次 | Plan | 状态 | 范围 |
 |---|---|---|---|
 | Batch 2A | [037 · Chrome / Edge / Firefox 一键迁移向导](../../plans/archived/037-chrome-edge-firefox-migration-wizard.md) | 已归档 | Profile 探测、嵌套书签 JSON、RFC 4180 CSV 密码直入零知识库、引擎/历史导入 |
-| Batch 2B | 038 · 沉浸式双语对照翻译与划词百科 | 待启动 | 语言检测、离线词表 + 可选 OpenAI 兼容、AutoDown 保代码块双语、划词入库 |
+| Batch 2B | [038 · 沉浸式双语对照翻译与划词百科](../../plans/archived/038-immersive-bilingual-translation.md) | 已归档 | 语言检测、离线词表 + 可选 OpenAI 兼容、AutoDown 保代码块双语、划词入库 |
 | Batch 2C | 039 · 内置任务管理器（`Shift+Esc`）与资源监控 | 待启动 | 聚合主进程/三内核页签/APE/AI 上下文、休眠与终止保护、`Shift+Esc` 浮层 |
 | Batch 2D | 040 · 整页长截屏、矢量标注与第二批收口 | 待启动 | CDP 整页/区域截图参数、Base64 PNG 校验、SVG 矢量标注、37 MCP 工具与全量回归 |

@@ -936,6 +936,10 @@ pub struct AutoscapeHost {
     copilot_prompt: String,
     copilot_status: String,
     copilot_response: String,
+    /// PLAN-038：沉浸式双语对照翻译状态。
+    bilingual_active: bool,
+    bilingual_target: crate::bilingual_translate::LangCode,
+    bilingual_status: String,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1217,6 +1221,9 @@ impl AutoscapeHost {
             copilot_prompt: String::new(),
             copilot_status: "护盾·隔离就绪".into(),
             copilot_response: String::new(),
+            bilingual_active: false,
+            bilingual_target: crate::bilingual_translate::LangCode::ZhCn,
+            bilingual_status: "双语: 关".into(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1877,6 +1884,49 @@ impl AutoscapeHost {
         self.copilot_prompt.clear();
     }
 
+    // ── PLAN-038: Immersive Bilingual Translation ──
+
+    pub fn bilingual_active(&self) -> bool {
+        self.bilingual_active
+    }
+
+    pub fn bilingual_status(&self) -> &str {
+        &self.bilingual_status
+    }
+
+    pub fn toggle_bilingual_translate(&mut self) -> bool {
+        self.bilingual_active = !self.bilingual_active;
+        self.bilingual_status = if self.bilingual_active {
+            format!("双语: {}", self.bilingual_target.as_str())
+        } else {
+            "双语: 关".into()
+        };
+        self.bilingual_active
+    }
+
+    pub fn translate_selection_and_save(
+        &mut self,
+        selection: &str,
+        save_to_memory: bool,
+    ) -> Result<crate::bilingual_translate::SelectionLookupResult, String> {
+        let url = self
+            .active_tab()
+            .committed_address()
+            .unwrap_or("about:blank")
+            .to_string();
+        let title = format!("划词: {}", self.active_tab().title());
+        let provider = crate::bilingual_translate::OfflineGlossaryTranslator;
+        let mem = save_to_memory.then_some(&mut self.page_memory);
+        crate::bilingual_translate::lookup_selection_and_optionally_save(
+            &url,
+            &title,
+            selection,
+            self.bilingual_target,
+            &provider,
+            mem,
+        )
+    }
+
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
 
     pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
@@ -2084,6 +2134,10 @@ impl AutoscapeHost {
             }
             "cmd:toggle_copilot" => {
                 let _ = self.toggle_copilot_sidebar();
+                Ok(())
+            }
+            "cmd:bilingual_translate" => {
+                let _ = self.toggle_bilingual_translate();
                 Ok(())
             }
             "cmd:open_devtools" => {

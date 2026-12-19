@@ -128,7 +128,9 @@ widget App {
         ToggleCopilotSidebar,
         EditCopilotPrompt(str),
         SubmitCopilotPrompt,
-        SyncCopilotSidebar(bool, str, str, int)
+        SyncCopilotSidebar(bool, str, str, int),
+        ToggleBilingualTranslate,
+        SyncBilingualTranslate(bool, str)
     }
 
     bind {
@@ -246,6 +248,8 @@ widget App {
         var copilot_status str = "护盾·隔离就绪"
         var copilot_response str = ""
         var copilot_hitl_count int = 0
+        var bilingual_active bool = false
+        var bilingual_status str = "双语: 关"
     }
 
     view {
@@ -848,6 +852,7 @@ widget App {
                     text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
                 }
                 button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
                 }
@@ -1575,6 +1580,14 @@ widget App {
             .copilot_status = status
             .copilot_response = response
             .copilot_hitl_count = hitl_count
+        }
+        .ToggleBilingualTranslate -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_bilingual_translate"
+        }
+        .SyncBilingualTranslate(active bool, status str) -> {
+            .bilingual_active = active
+            .bilingual_status = status
         }
     }
 }

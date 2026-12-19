@@ -182,6 +182,13 @@ struct SyncSnapshot {
     palette_items: Vec<PaletteSyncRow>,
     privacy_shield: PrivacyShieldSyncRow,
     copilot_sidebar: CopilotSidebarSyncRow,
+    bilingual: BilingualSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BilingualSyncRow {
+    active: bool,
+    status: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -748,6 +755,10 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             response: host.copilot_response().to_string(),
             hitl_count: 0,
         },
+        bilingual: BilingualSyncRow {
+            active: host.bilingual_active(),
+            status: host.bilingual_status().to_string(),
+        },
     }
 }
 
@@ -1258,6 +1269,17 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.bilingual != snap.bilingual) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncBilingualTranslate",
+                &[
+                    AceStateValue::Bool(snap.bilingual.active),
+                    AceStateValue::Str(snap.bilingual.status.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1697,6 +1719,10 @@ impl AutoShellRuntime {
             }
             "submit_copilot_prompt" => {
                 host.submit_copilot_prompt();
+                Ok(())
+            }
+            "toggle_bilingual_translate" => {
+                let _ = host.toggle_bilingual_translate();
                 Ok(())
             }
             "open_address" => host.navigate(arg),
