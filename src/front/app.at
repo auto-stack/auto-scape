@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -130,7 +130,15 @@ widget App {
         SubmitCopilotPrompt,
         SyncCopilotSidebar(bool, str, str, int),
         ToggleBilingualTranslate,
-        SyncBilingualTranslate(bool, str)
+        SyncBilingualTranslate(bool, str),
+        OpenTaskManager,
+        CloseTaskManager,
+        RefreshTaskManager,
+        TaskManagerHibernate(int),
+        TaskManagerEnd(int),
+        SyncTaskManager(bool, str),
+        ClearTaskRows,
+        PushTaskRow(int, str, str, str, str, bool, bool)
     }
 
     bind {
@@ -146,6 +154,7 @@ widget App {
         "Ctrl+\\" -> .ToggleSplitView
         "Ctrl+Shift+T" -> .ReopenClosedTab
         "F12" -> .OpenDevTools
+        "Shift+Escape" -> .OpenTaskManager
         "Ctrl+=" -> .ZoomIn
         "Ctrl+-" -> .ZoomOut
         "Ctrl+0" -> .ZoomReset
@@ -250,6 +259,9 @@ widget App {
         var copilot_hitl_count int = 0
         var bilingual_active bool = false
         var bilingual_status str = "双语: 关"
+        var task_manager_open bool = false
+        var task_manager_summary str = ""
+        var task_rows List<TaskRowItem> = []
     }
 
     view {
@@ -881,6 +893,29 @@ widget App {
                     }
                     if .copilot_response != "" {
                         text .copilot_response { style: "text-xs text-muted-foreground" }
+                    }
+                }
+            }
+            if .task_manager_open {
+                col (style: "absolute top-14 left-1/2 -translate-x-1/2 w-[560px] p-2 gap-1.5 rounded-lg border bg-popover shadow-lg z-50") {
+                    row (style: "items-center gap-1") {
+                        text "任务管理器" { style: "text-sm font-medium" }
+                        text .task_manager_summary { style: "text-xs text-muted-foreground" }
+                        button "刷新" { onclick: .RefreshTaskManager, style: "ml-auto h-6 px-2 rounded bg-transparent text-xs hover:bg-accent" }
+                        button "关闭" { onclick: .CloseTaskManager, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    for row in .task_rows {
+                        row (style: "items-center gap-1 h-7 px-1 rounded hover:bg-accent/50") {
+                            text f"[${row.category}] ${row.title}" { style: "flex-1 text-xs" }
+                            text row.status { style: "text-xs text-muted-foreground" }
+                            text row.mem { style: "text-xs text-primary" }
+                            if row.can_hibernate {
+                                button "休眠" { onclick: .TaskManagerHibernate(row.index), style: "h-5 px-1.5 rounded bg-transparent text-xs hover:bg-accent" }
+                            }
+                            if row.can_terminate {
+                                button "结束" { onclick: .TaskManagerEnd(row.index), style: "h-5 px-1.5 rounded bg-transparent text-xs text-destructive hover:bg-destructive/10" }
+                            }
+                        }
                     }
                 }
             }
@@ -1588,6 +1623,46 @@ widget App {
         .SyncBilingualTranslate(active bool, status str) -> {
             .bilingual_active = active
             .bilingual_status = status
+        }
+        .OpenTaskManager -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_task_manager"
+        }
+        .CloseTaskManager -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_task_manager"
+        }
+        .RefreshTaskManager -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "refresh_task_manager"
+        }
+        .TaskManagerHibernate(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "task_manager_hibernate"
+            .cmd_index = index
+        }
+        .TaskManagerEnd(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "task_manager_end"
+            .cmd_index = index
+        }
+        .SyncTaskManager(open bool, summary str) -> {
+            .task_manager_open = open
+            .task_manager_summary = summary
+        }
+        .ClearTaskRows -> {
+            .task_rows = []
+        }
+        .PushTaskRow(index int, category str, title str, status str, mem str, can_hibernate bool, can_terminate bool) -> {
+            .task_rows.push(TaskRowItem {
+                index: index,
+                category: category,
+                title: title,
+                status: status,
+                mem: mem,
+                can_hibernate: can_hibernate,
+                can_terminate: can_terminate
+            })
         }
     }
 }

@@ -100,6 +100,7 @@ impl McpSession {
                 tool_def("agent_run_workflow", "Run bounded-concurrency multi-agent browser tasks with guardrails, HITL pause, AutoDown compression, and optional memory indexing.", json!({"type":"object","required":["tasks"],"properties":{"context_id":{"type":"string"},"name":{"type":"string"},"max_concurrency":{"type":"integer"},"tasks":{"type":"array","items":{"type":"object"}}}})),
                 tool_def("migration_import", "Detect Chrome/Edge/Firefox profiles, import Chromium Bookmarks JSON, or encrypt CSV passwords directly into the zero-knowledge vault.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["detect","bookmarks_json","passwords_csv"]},"raw":{"type":"string"},"path":{"type":"string"},"master_password":{"type":"string"}}})),
                 tool_def("page_translate_bilingual", "Translate AutoDown/Markdown prose into bilingual form while preserving fenced code blocks.", json!({"type":"object","required":["markdown"],"properties":{"context_id":{"type":"string"},"markdown":{"type":"string"},"target":{"type":"string"}}})),
+                tool_def("task_manager_list", "List browser shell, multi-kernel tabs, APE extensions, and AI headless contexts with estimated memory.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
             ]
         })
     }
@@ -898,6 +899,18 @@ impl McpSession {
                     &crate::bilingual_translate::OfflineGlossaryTranslator,
                 )
                 .map(|doc| serde_json::to_value(doc).unwrap_or(json!({})))
+            }
+            "task_manager_list" => {
+                let ctx_ids: Vec<String> = self
+                    .pool
+                    .list_contexts()
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let snap = crate::task_manager::capture_task_manager_snapshot(&ctx.host, &ctx_ids);
+                    serde_json::to_value(snap).unwrap_or(json!({}))
+                })
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

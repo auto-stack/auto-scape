@@ -183,6 +183,25 @@ struct SyncSnapshot {
     privacy_shield: PrivacyShieldSyncRow,
     copilot_sidebar: CopilotSidebarSyncRow,
     bilingual: BilingualSyncRow,
+    task_manager: TaskManagerSyncRow,
+    task_rows: Vec<TaskManagerRowSync>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TaskManagerSyncRow {
+    open: bool,
+    summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TaskManagerRowSync {
+    index: i32,
+    category: String,
+    title: String,
+    status: String,
+    mem: String,
+    can_hibernate: bool,
+    can_terminate: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -759,6 +778,28 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             active: host.bilingual_active(),
             status: host.bilingual_status().to_string(),
         },
+        task_manager: TaskManagerSyncRow {
+            open: host.task_manager_open(),
+            summary: host.task_manager_snapshot().summary(),
+        },
+        task_rows: if host.task_manager_open() {
+            host.task_manager_snapshot()
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| TaskManagerRowSync {
+                    index: i as i32,
+                    category: r.category.label().to_string(),
+                    title: r.title.clone(),
+                    status: r.status.clone(),
+                    mem: crate::task_manager::format_kb(r.memory_kb),
+                    can_hibernate: r.can_hibernate,
+                    can_terminate: r.can_terminate,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -1280,6 +1321,37 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.task_manager != snap.task_manager) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncTaskManager",
+                &[
+                    AceStateValue::Bool(snap.task_manager.open),
+                    AceStateValue::Str(snap.task_manager.summary.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.task_rows != snap.task_rows) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearTaskRows", &[])?;
+            for row in &snap.task_rows {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushTaskRow",
+                    &[
+                        AceStateValue::Int(row.index),
+                        AceStateValue::Str(row.category.clone()),
+                        AceStateValue::Str(row.title.clone()),
+                        AceStateValue::Str(row.status.clone()),
+                        AceStateValue::Str(row.mem.clone()),
+                        AceStateValue::Bool(row.can_hibernate),
+                        AceStateValue::Bool(row.can_terminate),
+                    ],
+                )?;
+            }
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1725,6 +1797,20 @@ impl AutoShellRuntime {
                 let _ = host.toggle_bilingual_translate();
                 Ok(())
             }
+            "open_task_manager" => {
+                host.open_task_manager();
+                Ok(())
+            }
+            "close_task_manager" => {
+                host.close_task_manager();
+                Ok(())
+            }
+            "refresh_task_manager" => {
+                host.refresh_task_manager();
+                Ok(())
+            }
+            "task_manager_hibernate" => host.task_manager_hibernate(index),
+            "task_manager_end" => host.task_manager_terminate(index),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

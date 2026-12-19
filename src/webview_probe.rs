@@ -2413,6 +2413,9 @@ unsafe fn configure_security_and_handlers(
                 } else if vk == (VK_F12.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("open_devtools", "f12_accelerator_intercepted");
+                } else if vk == (VK_ESCAPE.0 as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("open_task_manager", "shift_esc_accelerator_intercepted");
                 } else if vk == (VK_ESCAPE.0 as u32) {
                     let host_overlay_open = with_probe(|state| {
                         state

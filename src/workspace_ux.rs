@@ -391,6 +391,7 @@ pub fn builtin_palette_commands() -> Vec<(&'static str, &'static str, &'static s
         ("Open AI Copilot (AI 助手侧栏)", "Copilot", "cmd:toggle_copilot"),
         ("Open Vault (零知识凭据库)", "Vault", "cmd:open_vault"),
         ("Open DevTools (开发者工具)", "F12", "cmd:open_devtools"),
+        ("Open Task Manager (任务管理器)", "Shift+Esc", "cmd:open_task_manager"),
         ("Reader Mode (阅读模式)", "AutoDown", "cmd:reader_mode"),
         ("Toggle Bilingual Translate (双语对照翻译)", "Translate", "cmd:bilingual_translate"),
         ("Export Page (导出页面)", "PDF / MD", "cmd:export_page"),

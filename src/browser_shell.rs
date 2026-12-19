@@ -940,6 +940,9 @@ pub struct AutoscapeHost {
     bilingual_active: bool,
     bilingual_target: crate::bilingual_translate::LangCode,
     bilingual_status: String,
+    /// PLAN-039：内置任务管理器（`Shift+Esc`）状态。
+    task_manager_open: bool,
+    task_manager_snapshot: crate::task_manager::TaskManagerSnapshot,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1224,6 +1227,8 @@ impl AutoscapeHost {
             bilingual_active: false,
             bilingual_target: crate::bilingual_translate::LangCode::ZhCn,
             bilingual_status: "双语: 关".into(),
+            task_manager_open: false,
+            task_manager_snapshot: crate::task_manager::TaskManagerSnapshot::default(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1927,6 +1932,47 @@ impl AutoscapeHost {
         )
     }
 
+    // ── PLAN-039: Built-in Task Manager (`Shift+Esc`) ──
+
+    pub fn task_manager_open(&self) -> bool {
+        self.task_manager_open
+    }
+
+    pub fn task_manager_snapshot(&self) -> &crate::task_manager::TaskManagerSnapshot {
+        &self.task_manager_snapshot
+    }
+
+    pub fn open_task_manager(&mut self) {
+        self.task_manager_open = true;
+        self.refresh_task_manager();
+    }
+
+    pub fn close_task_manager(&mut self) {
+        self.task_manager_open = false;
+    }
+
+    pub fn refresh_task_manager(&mut self) {
+        self.task_manager_snapshot = crate::task_manager::capture_task_manager_snapshot(self, &[]);
+    }
+
+    pub fn task_manager_hibernate(&mut self, row_index: usize) -> Result<(), String> {
+        let Some(row) = self.task_manager_snapshot.rows.get(row_index).cloned() else {
+            return Err("task manager row index out of range".into());
+        };
+        crate::task_manager::task_manager_hibernate_row(self, &row.row_id)?;
+        self.refresh_task_manager();
+        Ok(())
+    }
+
+    pub fn task_manager_terminate(&mut self, row_index: usize) -> Result<(), String> {
+        let Some(row) = self.task_manager_snapshot.rows.get(row_index).cloned() else {
+            return Err("task manager row index out of range".into());
+        };
+        crate::task_manager::task_manager_terminate_row(self, &row.row_id)?;
+        self.refresh_task_manager();
+        Ok(())
+    }
+
     // ── PLAN-032: Workspaces, Split View, Command Palette & Tab Hibernation ──
 
     pub fn workspaces(&self) -> &crate::workspace_ux::WorkspaceManager {
@@ -2138,6 +2184,10 @@ impl AutoscapeHost {
             }
             "cmd:bilingual_translate" => {
                 let _ = self.toggle_bilingual_translate();
+                Ok(())
+            }
+            "cmd:open_task_manager" => {
+                self.open_task_manager();
                 Ok(())
             }
             "cmd:open_devtools" => {
@@ -3237,6 +3287,10 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.task_manager_open {
+            self.close_task_manager();
+            return true;
+        }
         if self.palette_open {
             self.close_command_palette();
             return true;
@@ -6031,6 +6085,9 @@ impl AutoscapeHost {
                         }
                         "toggle_split_view" => {
                             let _ = self.toggle_split_view();
+                        }
+                        "open_task_manager" => {
+                            self.open_task_manager();
                         }
                         "escape_overlay" => {
                             self.escape_overlay();

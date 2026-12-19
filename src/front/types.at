@@ -84,3 +84,14 @@ pub type PaletteItem {
     title str
     subtitle str
 }
+
+// PLAN-039: Task Manager row (`Shift+Esc`).
+pub type TaskRowItem {
+    index int
+    category str
+    title str
+    status str
+    mem str
+    can_hibernate bool
+    can_terminate bool
+}
