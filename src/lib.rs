@@ -35,6 +35,7 @@ pub mod remote_app;
 pub mod session_store;
 pub mod site_permissions;
 pub mod task_manager;
+pub mod web_clipper;
 pub mod web_engine;
 #[cfg(windows)]
 pub mod webview_probe;

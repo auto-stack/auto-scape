@@ -951,6 +951,11 @@ pub struct AutoscapeHost {
     vault_status: String,
     vault_totp_preview: String,
     autofill_audit: Vec<crate::credential_vault::AutofillAuditRecord>,
+    /// PLAN-043：离线网页剪藏、高亮批注与 AutoNotes FeaturePack (`notes.fpack/1`) 桥接。
+    clipper: crate::web_clipper::WebClipperStore,
+    clipper_panel_open: bool,
+    clipper_status: String,
+    notes_fp_url: String,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1245,6 +1250,13 @@ impl AutoscapeHost {
             vault_status: "已锁定".into(),
             vault_totp_preview: String::new(),
             autofill_audit: Vec::new(),
+            clipper: crate::web_clipper::WebClipperStore::open(&config_root),
+            clipper_panel_open: false,
+            clipper_status: "就绪".into(),
+            notes_fp_url: std::env::var("AUTOSCAPE_NOTES_FP_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| crate::web_clipper::DEFAULT_NOTES_FP_URL.to_string()),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -2260,6 +2272,149 @@ impl AutoscapeHost {
         Ok(rec)
     }
 
+    // ── PLAN-043: Offline Web Clipper & AutoNotes FeaturePack (`notes.fpack/1`) ──
+
+    pub fn clipper(&self) -> &crate::web_clipper::WebClipperStore {
+        &self.clipper
+    }
+
+    pub fn clipper_mut(&mut self) -> &mut crate::web_clipper::WebClipperStore {
+        &mut self.clipper
+    }
+
+    pub fn clipper_panel_open(&self) -> bool {
+        self.clipper_panel_open
+    }
+
+    pub fn clipper_status(&self) -> &str {
+        &self.clipper_status
+    }
+
+    pub fn set_notes_fp_url(&mut self, url: impl Into<String>) {
+        self.notes_fp_url = url.into();
+    }
+
+    pub fn notes_fp_url(&self) -> &str {
+        &self.notes_fp_url
+    }
+
+    pub fn toggle_clipper_panel(&mut self) -> bool {
+        self.clipper_panel_open = !self.clipper_panel_open;
+        self.clipper_panel_open
+    }
+
+    pub fn close_clipper_panel(&mut self) {
+        self.clipper_panel_open = false;
+    }
+
+    pub fn clip_active_page(
+        &mut self,
+        tags: Vec<String>,
+    ) -> Result<crate::web_clipper::ClipRecord, String> {
+        let snap = crate::ai_snapshot::capture_host_snapshot(self, 0);
+        let url = if snap.url.trim().is_empty() {
+            "app://auto.gallery/".to_string()
+        } else {
+            snap.url
+        };
+        let title = if snap.title.trim().is_empty() {
+            url.clone()
+        } else {
+            snap.title
+        };
+        let body = if snap.compact_text.trim().is_empty() {
+            title.clone()
+        } else {
+            snap.compact_text
+        };
+        let rec = self.clipper.clip_page(&url, &title, "", &body, tags)?;
+        let _ = self
+            .page_memory
+            .index_document(&url, &title, &snap.kernel, &body, false);
+        self.clipper_status = format!("已离线剪藏 {}", rec.clip_id);
+        Ok(rec)
+    }
+
+    pub fn add_highlight_to_clip(
+        &mut self,
+        clip_id: &str,
+        quote: &str,
+        note: &str,
+        color: &str,
+    ) -> Result<crate::web_clipper::ClipHighlight, String> {
+        let hl = self.clipper.add_highlight(clip_id, quote, note, color, None)?;
+        self.clipper_status = format!("已添加批注 {}", hl.highlight_id);
+        Ok(hl)
+    }
+
+    pub fn sync_clip_to_notes_fp(
+        &mut self,
+        clip_id: &str,
+        cred: &str,
+    ) -> Result<crate::web_clipper::NotesSyncReceipt, String> {
+        let clip = self
+            .clipper
+            .get_clip(clip_id)
+            .cloned()
+            .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
+        let text = self.clipper.render_annotated_markdown(clip_id)?;
+        let source = crate::web_clipper::build_scape_source_snapshot(
+            &clip.url,
+            &clip.title,
+            &clip.author,
+            &clip.excerpt,
+            &clip.markdown_body,
+            "url",
+            &clip.url,
+        )?;
+        let op_id = format!("scape-{}-{}", clip.clip_id, &clip.source_hash[..12]);
+        let client = crate::web_clipper::NotesFeaturePackClient::new(self.notes_fp_url.clone());
+        let receipt = client.capture_source_adapter(cred, "scape", &op_id, &source, &text, "", "")?;
+        self.clipper.set_notes_receipt(clip_id, receipt.clone())?;
+        self.clipper_status = if receipt.replayed {
+            format!("已同步（幂等重放）{clip_id}")
+        } else {
+            format!("已同步至 AutoNotes {clip_id}")
+        };
+        Ok(receipt)
+    }
+
+    pub fn export_clip_to_handoff(
+        &self,
+        clip_id: &str,
+        handoff_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        let clip = self
+            .clipper
+            .get_clip(clip_id)
+            .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
+        let text = self.clipper.render_annotated_markdown(clip_id)?;
+        let source = crate::web_clipper::build_scape_source_snapshot(
+            &clip.url,
+            &clip.title,
+            &clip.author,
+            &clip.excerpt,
+            &clip.markdown_body,
+            "url",
+            &clip.url,
+        )?;
+        let op_id = format!("scape-{}-{}", clip.clip_id, &clip.source_hash[..12]);
+        crate::web_clipper::write_launcher_handoff(handoff_dir, &op_id, "scape", &source, &text)
+    }
+
+    pub fn export_clip_to_jade(
+        &self,
+        clip_id: &str,
+        export_dir: &Path,
+        export_id: &str,
+    ) -> Result<PathBuf, String> {
+        let clip = self
+            .clipper
+            .get_clip(clip_id)
+            .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
+        crate::web_clipper::export_jade_snapshot(export_dir, export_id, clip)
+    }
+
     // ── PLAN-040: Full-Page Long Screenshot & Vector Annotations ──
 
     pub fn last_capture_path(&self) -> &str {
@@ -2592,6 +2747,11 @@ impl AutoscapeHost {
             }
             "cmd:open_vault" => {
                 self.open_vault_panel();
+                Ok(())
+            }
+            "cmd:clip_page" => self.clip_active_page(Vec::new()).map(|_| ()),
+            "cmd:clipper_panel" => {
+                self.clipper_panel_open = true;
                 Ok(())
             }
             "cmd:open_task_manager" => {
@@ -3701,6 +3861,10 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.clipper_panel_open {
+            self.close_clipper_panel();
+            return true;
+        }
         if self.vault_panel_open {
             self.close_vault_panel();
             return true;

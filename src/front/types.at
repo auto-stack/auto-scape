@@ -104,3 +104,12 @@ pub type VaultEntryItem {
     has_totp bool
     totp_rem int
 }
+
+// PLAN-043: Offline web clip & AutoNotes FeaturePack sync row.
+pub type ClipItem {
+    id str
+    title str
+    domain str
+    highlights int
+    synced bool
+}

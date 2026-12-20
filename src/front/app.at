@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -159,7 +159,17 @@ widget App {
         VaultDelete(str),
         SyncVault(bool, bool, str, str, str, str),
         ClearVaultEntries,
-        PushVaultEntry(str, str, str, bool, int)
+        PushVaultEntry(str, str, str, bool, int),
+        ToggleClipperPanel,
+        CloseClipperPanel,
+        ClipActivePage,
+        EditHighlightQuote(str),
+        EditHighlightNote(str),
+        AddClipHighlight(str),
+        SyncClipNotes(str),
+        SyncClipper(bool, str, int),
+        ClearClips,
+        PushClip(str, str, str, int, bool)
     }
 
     bind {
@@ -294,6 +304,12 @@ widget App {
         var vault_new_pass str = ""
         var vault_new_totp str = ""
         var vault_entries List<VaultEntryItem> = []
+        var clipper_panel_open bool = false
+        var clipper_status str = "就绪"
+        var clipper_count int = 0
+        var highlight_quote_input str = ""
+        var highlight_note_input str = ""
+        var clips List<ClipItem> = []
     }
 
     view {
@@ -901,6 +917,7 @@ widget App {
                 }
                 button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
                 button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
@@ -995,6 +1012,27 @@ widget App {
                                 input .vault_new_totp { placeholder: "可选 TOTP Base32 密钥", oninput: .EditVaultTotp, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
                                 button "保存" { onclick: .VaultSaveEntry, style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
                             }
+                        }
+                    }
+                }
+            }
+            if .clipper_panel_open {
+                col (style: "absolute bottom-8 right-2 w-[380px] p-2.5 gap-1.5 rounded-lg border bg-popover shadow-lg z-50") {
+                    row (style: "items-center gap-1") {
+                        text "离线剪藏与批注" { style: "text-sm font-medium" }
+                        text .clipper_status { style: "ml-auto text-xs text-muted-foreground" }
+                        button "剪藏当前页" { onclick: .ClipActivePage, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                        button "关闭" { onclick: .CloseClipperPanel, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    row (style: "gap-1") {
+                        input .highlight_quote_input { placeholder: "摘录原句...", oninput: .EditHighlightQuote, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                        input .highlight_note_input { placeholder: "批注...", oninput: .EditHighlightNote, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                    }
+                    for clip in .clips {
+                        row (style: "items-center gap-1 h-7 px-1.5 rounded border bg-background") {
+                            text f"${clip.title} (${clip.highlights})" { style: "flex-1 text-xs" }
+                            button "批注" { onclick: .AddClipHighlight(clip.id), style: "h-5 px-1.5 rounded bg-secondary text-secondary-foreground text-xs" }
+                            button "同步" { onclick: .SyncClipNotes(clip.id), style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
                         }
                     }
                 }
@@ -1856,6 +1894,59 @@ widget App {
                 username: username,
                 has_totp: has_totp,
                 totp_rem: totp_rem
+            })
+        }
+        .ToggleClipperPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_clipper_panel"
+        }
+        .CloseClipperPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_clipper_panel"
+        }
+        .ClipActivePage -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "clip_active_page"
+        }
+        .EditHighlightQuote(text str) -> {
+            .highlight_quote_input = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_highlight_quote"
+            .cmd_arg = text
+        }
+        .EditHighlightNote(text str) -> {
+            .highlight_note_input = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_highlight_note"
+            .cmd_arg = text
+        }
+        .AddClipHighlight(clip_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "add_clip_highlight"
+            .cmd_arg = clip_id
+            .highlight_quote_input = ""
+            .highlight_note_input = ""
+        }
+        .SyncClipNotes(clip_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "sync_clip_notes"
+            .cmd_arg = clip_id
+        }
+        .SyncClipper(open bool, status str, count int) -> {
+            .clipper_panel_open = open
+            .clipper_status = status
+            .clipper_count = count
+        }
+        .ClearClips -> {
+            .clips = []
+        }
+        .PushClip(id str, title str, domain str, highlights int, synced bool) -> {
+            .clips.push(ClipItem {
+                id: id,
+                title: title,
+                domain: domain,
+                highlights: highlights,
+                synced: synced
             })
         }
     }

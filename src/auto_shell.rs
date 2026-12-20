@@ -187,6 +187,24 @@ struct SyncSnapshot {
     task_rows: Vec<TaskManagerRowSync>,
     vault: VaultSyncRow,
     vault_entries: Vec<VaultEntrySyncRow>,
+    clipper: ClipperSyncRow,
+    clips: Vec<ClipSyncRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipperSyncRow {
+    open: bool,
+    status: String,
+    count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClipSyncRow {
+    id: String,
+    title: String,
+    domain: String,
+    highlights: i32,
+    synced: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,6 +381,8 @@ pub struct AutoShellRuntime {
     pending_vault_user: String,
     pending_vault_pass: String,
     pending_vault_totp: String,
+    pending_hl_quote: String,
+    pending_hl_note: String,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -864,6 +884,26 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
+        clipper: ClipperSyncRow {
+            open: host.clipper_panel_open(),
+            status: host.clipper_status().to_string(),
+            count: host.clipper().list_clips(None).len() as i32,
+        },
+        clips: if host.clipper_panel_open() {
+            host.clipper()
+                .list_clips(None)
+                .into_iter()
+                .map(|c| ClipSyncRow {
+                    id: c.clip_id,
+                    title: c.title,
+                    domain: c.domain,
+                    highlights: c.highlights.len() as i32,
+                    synced: c.notes_receipt.as_ref().is_some_and(|r| r.ok),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -928,6 +968,8 @@ impl AutoShellRuntime {
             pending_vault_user: String::new(),
             pending_vault_pass: String::new(),
             pending_vault_totp: String::new(),
+            pending_hl_quote: String::new(),
+            pending_hl_note: String::new(),
         })
     }
 
@@ -1448,6 +1490,36 @@ impl AutoShellRuntime {
                         AceStateValue::Str(e.username.clone()),
                         AceStateValue::Bool(e.has_totp),
                         AceStateValue::Int(e.totp_rem),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.clipper != snap.clipper) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncClipper",
+                &[
+                    AceStateValue::Bool(snap.clipper.open),
+                    AceStateValue::Str(snap.clipper.status.clone()),
+                    AceStateValue::Int(snap.clipper.count),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.clips != snap.clips) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearClips", &[])?;
+            for c in &snap.clips {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushClip",
+                    &[
+                        AceStateValue::Str(c.id.clone()),
+                        AceStateValue::Str(c.title.clone()),
+                        AceStateValue::Str(c.domain.clone()),
+                        AceStateValue::Int(c.highlights),
+                        AceStateValue::Bool(c.synced),
                     ],
                 )?;
             }
@@ -1982,6 +2054,37 @@ impl AutoShellRuntime {
             "vault_autofill" => host.vault_autofill_active_tab(arg).map(|_| ()),
             "vault_copy_totp" => host.vault_generate_totp_preview(arg).map(|_| ()),
             "vault_delete" => host.vault_delete(arg).map(|_| ()),
+            "toggle_clipper_panel" => {
+                let _ = host.toggle_clipper_panel();
+                Ok(())
+            }
+            "close_clipper_panel" => {
+                host.close_clipper_panel();
+                Ok(())
+            }
+            "clip_active_page" => host.clip_active_page(Vec::new()).map(|_| ()),
+            "edit_highlight_quote" => {
+                self.pending_hl_quote = arg.to_string();
+                Ok(())
+            }
+            "edit_highlight_note" => {
+                self.pending_hl_note = arg.to_string();
+                Ok(())
+            }
+            "add_clip_highlight" => {
+                let res = host
+                    .add_highlight_to_clip(
+                        arg,
+                        &self.pending_hl_quote,
+                        &self.pending_hl_note,
+                        "yellow",
+                    )
+                    .map(|_| ());
+                self.pending_hl_quote.clear();
+                self.pending_hl_note.clear();
+                res
+            }
+            "sync_clip_notes" => host.sync_clip_to_notes_fp(arg, "scape-local").map(|_| ()),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

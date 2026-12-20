@@ -103,6 +103,10 @@ impl McpSession {
                 tool_def("task_manager_list", "List browser shell, multi-kernel tabs, APE extensions, and AI headless contexts with estimated memory.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
                 tool_def("page_capture_full", "Capture a full-page annotated SVG (native kernels) or queue CDP full-page PNG screenshot (WebView2).", json!({"type":"object","properties":{"context_id":{"type":"string"},"path":{"type":"string"},"annotations":{"type":"array","items":{"type":"object"}}}})),
                 tool_def("browser_split_view", "Control dual-pane split view (open, close, swap, set_ratio, status).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["open","close","swap","set_ratio","status"]},"primary_tab_id":{"type":"integer"},"secondary_tab_id":{"type":"integer"},"ratio":{"type":"number"}}})),
+                tool_def("clip_save_page", "Save active page as a permanent offline Markdown clip with SHA-256 source_hash.", json!({"type":"object","properties":{"context_id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}})),
+                tool_def("clip_add_highlight", "Attach a persistent highlight quote and annotation note to a saved clip.", json!({"type":"object","required":["clip_id","quote"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"quote":{"type":"string"},"note":{"type":"string"},"color":{"type":"string"}}})),
+                tool_def("clip_list", "List offline clips and their highlights/sync receipts.", json!({"type":"object","properties":{"context_id":{"type":"string"},"domain":{"type":"string"}}})),
+                tool_def("clip_sync_notes", "Sync a saved clip to the local AutoNotes FeaturePack (notes.fpack/1) service.", json!({"type":"object","required":["clip_id"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"cred":{"type":"string"},"notes_url":{"type":"string"}}})),
             ]
         })
     }
@@ -965,6 +969,47 @@ impl McpSession {
                         }))
                     })
                     .and_then(|r| r)
+            }
+            "clip_save_page" => {
+                let tags: Vec<String> = args
+                    .get("tags")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                self.pool
+                    .with_context_mut(&context_id, |ctx| ctx.host.clip_active_page(tags))
+                    .and_then(|r| r)
+                    .map(|c| serde_json::to_value(c).unwrap_or(json!({})))
+            }
+            "clip_add_highlight" => {
+                let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+                let quote = args.get("quote").and_then(|v| v.as_str()).unwrap_or("");
+                let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let color = args.get("color").and_then(|v| v.as_str()).unwrap_or("yellow");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| ctx.host.add_highlight_to_clip(clip_id, quote, note, color))
+                    .and_then(|r| r)
+                    .map(|hl| serde_json::to_value(hl).unwrap_or(json!({})))
+            }
+            "clip_list" => {
+                let domain = args.get("domain").and_then(|v| v.as_str());
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let list = ctx.host.clipper().list_clips(domain);
+                    serde_json::to_value(list).unwrap_or(json!([]))
+                })
+            }
+            "clip_sync_notes" => {
+                let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
+                let cred = args.get("cred").and_then(|v| v.as_str()).unwrap_or("scape-local");
+                let notes_url = args.get("notes_url").and_then(|v| v.as_str());
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        if let Some(u) = notes_url {
+                            ctx.host.set_notes_fp_url(u);
+                        }
+                        ctx.host.sync_clip_to_notes_fp(clip_id, cred)
+                    })
+                    .and_then(|r| r)
+                    .map(|rec| serde_json::to_value(rec).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };
