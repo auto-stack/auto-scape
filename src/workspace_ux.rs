@@ -465,6 +465,7 @@ pub fn builtin_palette_commands() -> Vec<(&'static str, &'static str, &'static s
         ("Capture Full Page (整页长截屏)", "Capture", "cmd:capture_full_page"),
         ("Clip Page Offline (离线剪藏当前页)", "Notes FP", "cmd:clip_page"),
         ("Open Clipper & Highlights (剪藏与批注)", "Notes FP", "cmd:clipper_panel"),
+        ("AutoLens Extract Context (结构化提取)", "AutoLens", "cmd:lens_extract"),
         ("Export Page (导出页面)", "PDF / MD", "cmd:export_page"),
         ("Open Proxy Panel (代理设置)", "Proxy", "cmd:open_proxy"),
         ("Open Extensions (扩展管理)", "APE", "cmd:open_extensions"),

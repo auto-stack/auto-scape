@@ -97,7 +97,7 @@ fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryDocument {
     pub doc_id: u64,
     pub url: String,
@@ -107,6 +107,10 @@ pub struct MemoryDocument {
     pub chunks: Vec<String>,
     pub indexed_at_ms: u64,
     pub word_count: usize,
+    #[serde(default)]
+    pub embedding: Vec<f32>,
+    #[serde(default)]
+    pub source_kind: crate::hybrid_memory::MemorySourceKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +168,18 @@ impl PageMemoryIndex {
             if let Ok(p) = serde_json::from_str::<PersistedMemory>(&raw) {
                 idx.next_doc_id = p.next_doc_id.max(1);
                 idx.docs = p.docs;
+                // Backfill missing dense embeddings for legacy persisted indexes.
+                let mut backfilled = false;
+                for d in &mut idx.docs {
+                    if d.embedding.is_empty() {
+                        let full = format!("{} {}", d.title, d.chunks.join(" "));
+                        d.embedding = crate::hybrid_memory::LocalSemanticEmbedder::embed(&full);
+                        backfilled = true;
+                    }
+                }
+                if backfilled {
+                    let _ = idx.save();
+                }
             }
         }
         idx
@@ -196,6 +212,25 @@ impl PageMemoryIndex {
         content: &str,
         in_private: bool,
     ) -> Result<Option<u64>, String> {
+        self.index_typed_document(
+            url,
+            title,
+            kernel,
+            content,
+            in_private,
+            crate::hybrid_memory::MemorySourceKind::Page,
+        )
+    }
+
+    pub fn index_typed_document(
+        &mut self,
+        url: &str,
+        title: &str,
+        kernel: &str,
+        content: &str,
+        in_private: bool,
+        source_kind: crate::hybrid_memory::MemorySourceKind,
+    ) -> Result<Option<u64>, String> {
         if in_private || url.trim().is_empty() || is_sensitive_url(url) {
             return Ok(None);
         }
@@ -205,6 +240,8 @@ impl PageMemoryIndex {
         }
         let domain = extract_host(url);
         let word_count = tokenize_multilingual(content).len();
+        let embed_input = format!("{title} {content}");
+        let embedding = crate::hybrid_memory::LocalSemanticEmbedder::embed(&embed_input);
         let doc_id = if let Some(existing) = self.docs.iter_mut().find(|d| d.url == url) {
             existing.title = title.to_string();
             existing.domain = domain;
@@ -212,6 +249,8 @@ impl PageMemoryIndex {
             existing.chunks = chunks;
             existing.indexed_at_ms = now_ms();
             existing.word_count = word_count;
+            existing.embedding = embedding;
+            existing.source_kind = source_kind;
             existing.doc_id
         } else {
             let id = self.next_doc_id;
@@ -225,11 +264,162 @@ impl PageMemoryIndex {
                 chunks,
                 indexed_at_ms: now_ms(),
                 word_count,
+                embedding,
+                source_kind,
             });
             id
         };
         let _ = self.save();
         Ok(Some(doc_id))
+    }
+
+    pub fn docs(&self) -> &[MemoryDocument] {
+        &self.docs
+    }
+
+    /// Hybrid BM25 + dense vector semantic search fused via Reciprocal Rank Fusion (RRF).
+    pub fn search_hybrid(
+        &self,
+        query: &str,
+        domain_filter: Option<&str>,
+        limit: usize,
+        _wrap_envelope: bool,
+        mode: crate::hybrid_memory::HybridSearchMode,
+    ) -> Vec<crate::hybrid_memory::HybridSearchHit> {
+        use crate::hybrid_memory::{
+            cosine_similarity, rrf_fuse, HybridSearchHit, HybridSearchMode,
+            LocalSemanticEmbedder, DEFAULT_BM25_WEIGHT, DEFAULT_VECTOR_WEIGHT, RRF_K,
+        };
+        let q = query.trim();
+        if q.is_empty() || self.docs.is_empty() {
+            return Vec::new();
+        }
+        let allowed_docs: Vec<&MemoryDocument> = self
+            .docs
+            .iter()
+            .filter(|d| {
+                domain_filter
+                    .map(|f| {
+                        d.domain.eq_ignore_ascii_case(f)
+                            || d.domain.ends_with(&format!(".{}", f.to_ascii_lowercase()))
+                    })
+                    .unwrap_or(true)
+            })
+            .collect();
+        if allowed_docs.is_empty() {
+            return Vec::new();
+        }
+
+        let bm25_hits = self.search(q, domain_filter, allowed_docs.len(), false);
+        let mut bm25_map: BTreeMap<u64, (f64, String)> = BTreeMap::new();
+        let mut bm25_ranked: Vec<(u64, f64)> = Vec::new();
+        for h in bm25_hits {
+            bm25_map.insert(h.doc_id, (h.score, h.snippet));
+            bm25_ranked.push((h.doc_id, h.score));
+        }
+
+        let q_vec = LocalSemanticEmbedder::embed(q);
+        let mut vec_map: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut vec_ranked: Vec<(u64, f64)> = Vec::new();
+        for doc in &allowed_docs {
+            let sim = if doc.embedding.is_empty() {
+                let fallback = LocalSemanticEmbedder::embed(&format!("{} {}", doc.title, doc.chunks.join(" ")));
+                cosine_similarity(&q_vec, &fallback)
+            } else {
+                cosine_similarity(&q_vec, &doc.embedding)
+            };
+            if sim > 0.01 {
+                vec_map.insert(doc.doc_id, sim);
+                vec_ranked.push((doc.doc_id, sim));
+            }
+        }
+        vec_ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let doc_by_id: BTreeMap<u64, &MemoryDocument> =
+            allowed_docs.iter().map(|d| (d.doc_id, *d)).collect();
+
+        let scored_ids: Vec<(u64, f64)> = match mode {
+            HybridSearchMode::Bm25Only => bm25_ranked.clone(),
+            HybridSearchMode::VectorOnly => vec_ranked.clone(),
+            HybridSearchMode::Hybrid => {
+                let mut fused: Vec<(u64, f64)> = rrf_fuse(
+                    &bm25_ranked,
+                    &vec_ranked,
+                    DEFAULT_BM25_WEIGHT,
+                    DEFAULT_VECTOR_WEIGHT,
+                    RRF_K,
+                )
+                .into_iter()
+                .collect();
+                fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                fused
+            }
+        };
+
+        let mut out = Vec::new();
+        for (doc_id, hybrid_score) in scored_ids.into_iter().take(limit.max(1)) {
+            let Some(doc) = doc_by_id.get(&doc_id) else {
+                continue;
+            };
+            let (bm25_score, snippet) = bm25_map
+                .get(&doc_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let s: String = doc
+                        .chunks
+                        .first()
+                        .map(|c| c.chars().take(240).collect())
+                        .unwrap_or_else(|| doc.title.clone());
+                    (0.0, s)
+                });
+            let vector_score = *vec_map.get(&doc_id).unwrap_or(&0.0);
+            out.push(HybridSearchHit {
+                doc_id: doc.doc_id,
+                url: doc.url.clone(),
+                domain: doc.domain.clone(),
+                title: doc.title.clone(),
+                snippet,
+                source_kind: doc.source_kind,
+                bm25_score,
+                vector_score,
+                hybrid_score,
+                indexed_at_ms: doc.indexed_at_ms,
+            });
+        }
+        out
+    }
+
+    pub fn find_related(
+        &self,
+        doc_id: u64,
+        limit: usize,
+    ) -> Vec<crate::hybrid_memory::RelatedDocHit> {
+        let Some(anchor) = self.docs.iter().find(|d| d.doc_id == doc_id) else {
+            return Vec::new();
+        };
+        let mut hits: Vec<crate::hybrid_memory::RelatedDocHit> = self
+            .docs
+            .iter()
+            .filter(|d| d.doc_id != doc_id)
+            .map(|d| {
+                let sim = crate::hybrid_memory::cosine_similarity(&anchor.embedding, &d.embedding);
+                crate::hybrid_memory::RelatedDocHit {
+                    doc_id: d.doc_id,
+                    url: d.url.clone(),
+                    title: d.title.clone(),
+                    source_kind: d.source_kind,
+                    similarity: sim,
+                }
+            })
+            .filter(|h| h.similarity > 0.0)
+            .collect();
+        hits.sort_by(|a, b| {
+            b.similarity
+                .partial_cmp(&a.similarity)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        hits.truncate(limit.max(1));
+        hits
     }
 
     pub fn search(

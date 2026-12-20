@@ -107,6 +107,10 @@ impl McpSession {
                 tool_def("clip_add_highlight", "Attach a persistent highlight quote and annotation note to a saved clip.", json!({"type":"object","required":["clip_id","quote"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"quote":{"type":"string"},"note":{"type":"string"},"color":{"type":"string"}}})),
                 tool_def("clip_list", "List offline clips and their highlights/sync receipts.", json!({"type":"object","properties":{"context_id":{"type":"string"},"domain":{"type":"string"}}})),
                 tool_def("clip_sync_notes", "Sync a saved clip to the local AutoNotes FeaturePack (notes.fpack/1) service.", json!({"type":"object","required":["clip_id"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"cred":{"type":"string"},"notes_url":{"type":"string"}}})),
+                tool_def("memory_hybrid_search", "Hybrid BM25 + dense semantic vector RRF search across pages, clips, highlights, and AutoLens captures.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"domain":{"type":"string"},"limit":{"type":"integer"},"mode":{"type":"string","enum":["hybrid","bm25_only","vector_only"]}}})),
+                tool_def("memory_related_docs", "Find semantically related indexed pages/clips/lens captures via cosine similarity.", json!({"type":"object","required":["doc_id"],"properties":{"context_id":{"type":"string"},"doc_id":{"type":"integer"},"limit":{"type":"integer"}}})),
+                tool_def("lens_extract_context", "Extract structured headings, links, fenced code blocks, keywords, and capability report from the active page.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
+                tool_def("lens_capture_region", "Capture an AutoLens region SVG snapshot, index into hybrid memory, and optionally sync to notes.fpack/1 as producer=lens.", json!({"type":"object","required":["region"],"properties":{"context_id":{"type":"string"},"region":{"type":"object"},"note":{"type":"string"},"sync_cred":{"type":"string"},"notes_url":{"type":"string"}}})),
             ]
         })
     }
@@ -1010,6 +1014,50 @@ impl McpSession {
                     })
                     .and_then(|r| r)
                     .map(|rec| serde_json::to_value(rec).unwrap_or(json!({})))
+            }
+            "memory_hybrid_search" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let domain = args.get("domain").and_then(|v| v.as_str());
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                let mode = match args.get("mode").and_then(|v| v.as_str()).unwrap_or("hybrid") {
+                    "bm25_only" => crate::hybrid_memory::HybridSearchMode::Bm25Only,
+                    "vector_only" => crate::hybrid_memory::HybridSearchMode::VectorOnly,
+                    _ => crate::hybrid_memory::HybridSearchMode::Hybrid,
+                };
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let hits = ctx.host.search_hybrid_memory(query, domain, limit, mode);
+                    serde_json::to_value(hits).unwrap_or(json!([]))
+                })
+            }
+            "memory_related_docs" => {
+                let doc_id = args.get("doc_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+                self.pool.with_context_mut(&context_id, |ctx| {
+                    let hits = ctx.host.page_memory().find_related(doc_id, limit);
+                    serde_json::to_value(hits).unwrap_or(json!([]))
+                })
+            }
+            "lens_extract_context" => self.pool.with_context_mut(&context_id, |ctx| {
+                let snap = ctx.host.lens_extract_active_context();
+                serde_json::to_value(snap).unwrap_or(json!({}))
+            }),
+            "lens_capture_region" => {
+                let region: crate::autolens::LensRegion = args
+                    .get("region")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let sync_cred = args.get("sync_cred").and_then(|v| v.as_str());
+                let notes_url = args.get("notes_url").and_then(|v| v.as_str());
+                self.pool
+                    .with_context_mut(&context_id, |ctx| {
+                        if let Some(u) = notes_url {
+                            ctx.host.set_notes_fp_url(u);
+                        }
+                        ctx.host.lens_capture_active_region(region, note, sync_cred)
+                    })
+                    .and_then(|r| r)
+                    .map(|snap| serde_json::to_value(snap).unwrap_or(json!({})))
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };

@@ -1886,7 +1886,13 @@ impl AutoscapeHost {
             .committed_address()
             .unwrap_or("about:blank")
             .to_string();
-        let mem_hits = self.page_memory.search(&q, None, 3, false);
+        let mem_hits = self.page_memory.search_hybrid(
+            &q,
+            None,
+            3,
+            false,
+            crate::hybrid_memory::HybridSearchMode::Hybrid,
+        );
         let page_text = if mem_hits.is_empty() {
             format!("Active tab: {} ({})", self.active_tab().title(), url)
         } else {
@@ -2328,9 +2334,14 @@ impl AutoscapeHost {
             snap.compact_text
         };
         let rec = self.clipper.clip_page(&url, &title, "", &body, tags)?;
-        let _ = self
-            .page_memory
-            .index_document(&url, &title, &snap.kernel, &body, false);
+        let _ = self.page_memory.index_typed_document(
+            &url,
+            &title,
+            &snap.kernel,
+            &body,
+            false,
+            crate::hybrid_memory::MemorySourceKind::Clip,
+        );
         self.clipper_status = format!("已离线剪藏 {}", rec.clip_id);
         Ok(rec)
     }
@@ -2413,6 +2424,102 @@ impl AutoscapeHost {
             .get_clip(clip_id)
             .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
         crate::web_clipper::export_jade_snapshot(export_dir, export_id, clip)
+    }
+
+    // ── PLAN-044: AutoLens & Hybrid BM25 + Vector RRF Memory ──
+
+    pub fn lens_extract_active_context(&self) -> crate::autolens::LensContextSnapshot {
+        let snap = crate::ai_snapshot::capture_host_snapshot(self, 0);
+        let url = if snap.url.trim().is_empty() {
+            "app://auto.gallery/".to_string()
+        } else {
+            snap.url
+        };
+        let title = if snap.title.trim().is_empty() {
+            url.clone()
+        } else {
+            snap.title
+        };
+        crate::autolens::extract_lens_context(&url, &title, &snap.compact_text)
+    }
+
+    pub fn lens_capture_active_region(
+        &mut self,
+        region: crate::autolens::LensRegion,
+        note: &str,
+        sync_cred: Option<&str>,
+    ) -> Result<crate::autolens::LensContextSnapshot, String> {
+        let page = crate::ai_snapshot::capture_host_snapshot(self, 0);
+        let url = if page.url.trim().is_empty() {
+            "app://auto.gallery/".to_string()
+        } else {
+            page.url
+        };
+        let title = if page.title.trim().is_empty() {
+            url.clone()
+        } else {
+            page.title
+        };
+        let storage_root = self.store.root().to_path_buf();
+        let snap = crate::autolens::capture_lens_region(
+            &storage_root,
+            &url,
+            &title,
+            &page.compact_text,
+            region,
+            note,
+        )?;
+        let idx_url = format!("{url}#{}", snap.capture_id);
+        let _ = self.page_memory.index_typed_document(
+            &idx_url,
+            &format!("AutoLens: {}", snap.title),
+            "autolens",
+            &format!("{} {}", snap.summary, note),
+            false,
+            crate::hybrid_memory::MemorySourceKind::LensRegion,
+        );
+        if let Some(cred) = sync_cred {
+            let (src, attach_path, attach_name) =
+                crate::autolens::build_lens_notes_payload(&snap, note)?;
+            let client = crate::web_clipper::NotesFeaturePackClient::new(self.notes_fp_url.clone());
+            let _ = client.capture_source_adapter(
+                cred,
+                "lens",
+                &snap.capture_id,
+                &src,
+                note,
+                &attach_path,
+                &attach_name,
+            )?;
+        }
+        Ok(snap)
+    }
+
+    pub fn search_hybrid_memory(
+        &self,
+        query: &str,
+        domain: Option<&str>,
+        limit: usize,
+        mode: crate::hybrid_memory::HybridSearchMode,
+    ) -> Vec<crate::hybrid_memory::HybridSearchHit> {
+        self.page_memory
+            .search_hybrid(query, domain, limit, false, mode)
+    }
+
+    pub fn related_memory_for_active_page(
+        &self,
+        limit: usize,
+    ) -> Vec<crate::hybrid_memory::RelatedDocHit> {
+        let active_url = self.active_tab_url_string();
+        let Some(anchor) = self
+            .page_memory
+            .docs()
+            .iter()
+            .find(|d| d.url == active_url)
+        else {
+            return Vec::new();
+        };
+        self.page_memory.find_related(anchor.doc_id, limit)
     }
 
     // ── PLAN-040: Full-Page Long Screenshot & Vector Annotations ──
@@ -2682,7 +2789,13 @@ impl AutoscapeHost {
             .collect();
         let knowledge_rows: Vec<crate::workspace_ux::PaletteSourceRow> = self
             .page_memory
-            .search(&self.palette_query, None, 3, false)
+            .search_hybrid(
+                &self.palette_query,
+                None,
+                3,
+                false,
+                crate::hybrid_memory::HybridSearchMode::Hybrid,
+            )
             .into_iter()
             .map(|h| crate::workspace_ux::PaletteSourceRow {
                 title: h.title,
@@ -2752,6 +2865,10 @@ impl AutoscapeHost {
             "cmd:clip_page" => self.clip_active_page(Vec::new()).map(|_| ()),
             "cmd:clipper_panel" => {
                 self.clipper_panel_open = true;
+                Ok(())
+            }
+            "cmd:lens_extract" => {
+                let _ = self.lens_extract_active_context();
                 Ok(())
             }
             "cmd:open_task_manager" => {
