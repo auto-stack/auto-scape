@@ -185,6 +185,27 @@ struct SyncSnapshot {
     bilingual: BilingualSyncRow,
     task_manager: TaskManagerSyncRow,
     task_rows: Vec<TaskManagerRowSync>,
+    vault: VaultSyncRow,
+    vault_entries: Vec<VaultEntrySyncRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VaultSyncRow {
+    open: bool,
+    unlocked: bool,
+    badge: String,
+    status: String,
+    totp_preview: String,
+    active_origin: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VaultEntrySyncRow {
+    id: String,
+    origin: String,
+    username: String,
+    has_totp: bool,
+    totp_rem: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -338,6 +359,10 @@ pub struct AutoShellRuntime {
     pending_focus: bool,
     ace_dispatches: u64,
     host_commands: u64,
+    pending_vault_origin: String,
+    pending_vault_user: String,
+    pending_vault_pass: String,
+    pending_vault_totp: String,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -800,6 +825,40 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
+        vault: VaultSyncRow {
+            open: host.vault_panel_open(),
+            unlocked: host.vault().is_unlocked(),
+            badge: host.vault_badge_text(),
+            status: host.vault_status().to_string(),
+            totp_preview: host.vault_totp_preview().to_string(),
+            active_origin: crate::credential_vault::normalize_exact_origin(
+                &host.active_tab_url_string(),
+            )
+            .unwrap_or_default(),
+        },
+        vault_entries: if host.vault_panel_open() && host.vault().is_unlocked() {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let matched = host.vault_matched_entries();
+            let list = if matched.is_empty() {
+                host.vault().all_summaries(now_secs)
+            } else {
+                matched
+            };
+            list.into_iter()
+                .map(|e| VaultEntrySyncRow {
+                    id: e.id,
+                    origin: e.origin,
+                    username: e.username,
+                    has_totp: e.has_totp,
+                    totp_rem: e.totp_remaining_secs as i32,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -860,6 +919,10 @@ impl AutoShellRuntime {
             pending_focus: false,
             ace_dispatches: 0,
             host_commands: 0,
+            pending_vault_origin: String::new(),
+            pending_vault_user: String::new(),
+            pending_vault_pass: String::new(),
+            pending_vault_totp: String::new(),
         })
     }
 
@@ -1352,6 +1415,39 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.vault != snap.vault) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncVault",
+                &[
+                    AceStateValue::Bool(snap.vault.open),
+                    AceStateValue::Bool(snap.vault.unlocked),
+                    AceStateValue::Str(snap.vault.badge.clone()),
+                    AceStateValue::Str(snap.vault.status.clone()),
+                    AceStateValue::Str(snap.vault.totp_preview.clone()),
+                    AceStateValue::Str(snap.vault.active_origin.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.vault_entries != snap.vault_entries) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearVaultEntries", &[])?;
+            for e in &snap.vault_entries {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushVaultEntry",
+                    &[
+                        AceStateValue::Str(e.id.clone()),
+                        AceStateValue::Str(e.origin.clone()),
+                        AceStateValue::Str(e.username.clone()),
+                        AceStateValue::Bool(e.has_totp),
+                        AceStateValue::Int(e.totp_rem),
+                    ],
+                )?;
+            }
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -1591,7 +1687,7 @@ impl AutoShellRuntime {
     }
 
     fn execute_host_command(
-        &self,
+        &mut self,
         host: &mut AutoscapeHost,
         kind: &str,
         arg: &str,
@@ -1811,6 +1907,60 @@ impl AutoShellRuntime {
             }
             "task_manager_hibernate" => host.task_manager_hibernate(index),
             "task_manager_end" => host.task_manager_terminate(index),
+            "toggle_vault_panel" => {
+                let _ = host.toggle_vault_panel();
+                Ok(())
+            }
+            "close_vault_panel" => {
+                host.close_vault_panel();
+                Ok(())
+            }
+            "vault_unlock" => host.vault_unlock(arg),
+            "vault_lock" => {
+                host.vault_lock();
+                self.pending_vault_pass.clear();
+                self.pending_vault_totp.clear();
+                Ok(())
+            }
+            "vault_edit_origin" => {
+                self.pending_vault_origin = arg.to_string();
+                Ok(())
+            }
+            "vault_edit_user" => {
+                self.pending_vault_user = arg.to_string();
+                Ok(())
+            }
+            "vault_edit_pass" => {
+                self.pending_vault_pass = arg.to_string();
+                Ok(())
+            }
+            "vault_edit_totp" => {
+                self.pending_vault_totp = arg.to_string();
+                Ok(())
+            }
+            "vault_save_entry" => {
+                let origin = (!self.pending_vault_origin.trim().is_empty())
+                    .then_some(self.pending_vault_origin.as_str());
+                let totp = (!self.pending_vault_totp.trim().is_empty())
+                    .then_some(self.pending_vault_totp.as_str());
+                let res = host
+                    .vault_add_for_active_origin(
+                        origin,
+                        &self.pending_vault_user,
+                        &self.pending_vault_pass,
+                        totp,
+                    )
+                    .map(|_| ());
+                self.pending_vault_pass.clear();
+                self.pending_vault_totp.clear();
+                if res.is_ok() {
+                    self.pending_vault_user.clear();
+                }
+                res
+            }
+            "vault_autofill" => host.vault_autofill_active_tab(arg).map(|_| ()),
+            "vault_copy_totp" => host.vault_generate_totp_preview(arg).map(|_| ()),
+            "vault_delete" => host.vault_delete(arg).map(|_| ()),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

@@ -95,3 +95,12 @@ pub type TaskRowItem {
     can_hibernate bool
     can_terminate bool
 }
+
+// PLAN-041: Strictly redacted credential vault entry row (no password/secret).
+pub type VaultEntryItem {
+    id str
+    origin str
+    username str
+    has_totp bool
+    totp_rem int
+}

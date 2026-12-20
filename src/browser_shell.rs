@@ -945,6 +945,12 @@ pub struct AutoscapeHost {
     task_manager_snapshot: crate::task_manager::TaskManagerSnapshot,
     /// PLAN-040：最近一次整页长截屏路径。
     last_capture_path: String,
+    /// PLAN-041：零知识凭据保险库与严格同源自动填充状态。
+    vault: crate::credential_vault::CredentialVault,
+    vault_panel_open: bool,
+    vault_status: String,
+    vault_totp_preview: String,
+    autofill_audit: Vec<crate::credential_vault::AutofillAuditRecord>,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1232,6 +1238,13 @@ impl AutoscapeHost {
             task_manager_open: false,
             task_manager_snapshot: crate::task_manager::TaskManagerSnapshot::default(),
             last_capture_path: String::new(),
+            vault: crate::credential_vault::CredentialVault::locked(
+                crate::credential_vault::CredentialVault::vault_path(&config_root),
+            ),
+            vault_panel_open: false,
+            vault_status: "已锁定".into(),
+            vault_totp_preview: String::new(),
+            autofill_audit: Vec::new(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -1976,6 +1989,277 @@ impl AutoscapeHost {
         Ok(())
     }
 
+    // ── PLAN-041: Credential Autofill UI & Origin-Bound Injection ──
+
+    pub fn vault(&self) -> &crate::credential_vault::CredentialVault {
+        &self.vault
+    }
+
+    pub fn vault_mut(&mut self) -> &mut crate::credential_vault::CredentialVault {
+        &mut self.vault
+    }
+
+    pub fn vault_panel_open(&self) -> bool {
+        self.vault_panel_open
+    }
+
+    pub fn vault_status(&self) -> &str {
+        &self.vault_status
+    }
+
+    pub fn vault_totp_preview(&self) -> &str {
+        &self.vault_totp_preview
+    }
+
+    pub fn autofill_audit(&self) -> &[crate::credential_vault::AutofillAuditRecord] {
+        &self.autofill_audit
+    }
+
+    pub fn toggle_vault_panel(&mut self) -> bool {
+        self.check_vault_auto_lock();
+        self.vault_panel_open = !self.vault_panel_open;
+        self.vault_panel_open
+    }
+
+    pub fn open_vault_panel(&mut self) {
+        self.check_vault_auto_lock();
+        self.vault_panel_open = true;
+    }
+
+    pub fn close_vault_panel(&mut self) {
+        self.vault_panel_open = false;
+        self.vault_totp_preview.clear();
+    }
+
+    pub fn check_vault_auto_lock(&mut self) -> bool {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if self.vault.check_auto_lock(now_ms) {
+            self.vault_totp_preview.clear();
+            self.vault_status = "空闲超时已自动锁定".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn touch_vault_activity(&mut self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.vault.touch_activity(now_ms);
+    }
+
+    pub fn active_tab_url_string(&self) -> String {
+        self.active_tab()
+            .committed
+            .as_ref()
+            .map(|p| p.target.canonical.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn vault_badge_text(&self) -> String {
+        if !self.vault.is_unlocked() {
+            return "🔑 锁".into();
+        }
+        let url = self.active_tab_url_string();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let count = self.vault.matched_summaries_for_url(&url, now_secs).len();
+        if count > 0 {
+            format!("🔑 {count}")
+        } else {
+            "🔑".into()
+        }
+    }
+
+    pub fn vault_matched_entries(&self) -> Vec<crate::credential_vault::AutofillMatchSummary> {
+        let url = self.active_tab_url_string();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.vault.matched_summaries_for_url(&url, now_secs)
+    }
+
+    pub fn vault_unlock(&mut self, master_password: &str) -> Result<(), String> {
+        let path = self.vault.path().to_path_buf();
+        let timeout = self.vault.auto_lock_timeout_secs();
+        match crate::credential_vault::CredentialVault::create_or_unlock(path, master_password) {
+            Ok(mut v) => {
+                v.set_auto_lock_timeout(timeout);
+                self.vault = v;
+                self.vault_totp_preview.clear();
+                self.vault_status = "已解锁".into();
+                Ok(())
+            }
+            Err(err) => {
+                self.vault_status = format!("解锁失败: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn vault_lock(&mut self) {
+        self.vault.lock();
+        self.vault_totp_preview.clear();
+        self.vault_status = "已锁定".into();
+    }
+
+    pub fn vault_add_for_active_origin(
+        &mut self,
+        origin_override: Option<&str>,
+        username: &str,
+        password: &str,
+        totp_secret: Option<&str>,
+    ) -> Result<String, String> {
+        self.check_vault_auto_lock();
+        if !self.vault.is_unlocked() {
+            return Err("vault is locked".into());
+        }
+        if username.trim().is_empty() {
+            return Err("username must not be empty".into());
+        }
+        if password.is_empty() {
+            return Err("password must not be empty".into());
+        }
+        let raw_origin = origin_override
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_tab_url_string());
+        let origin = crate::credential_vault::normalize_exact_origin(&raw_origin)?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let id = format!("cred-{now_ms}-{}", self.autofill_audit.len() + 1);
+        let totp = totp_secret
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.vault
+            .add_or_update(crate::credential_vault::CredentialEntry {
+                id: id.clone(),
+                origin: origin.clone(),
+                username: username.trim().to_string(),
+                password: password.to_string(),
+                totp_secret: totp,
+                passkey_rp_id: None,
+                notes: String::new(),
+                updated_at_ms: now_ms,
+            })?;
+        self.touch_vault_activity();
+        self.vault_status = format!("已保存至 {origin}");
+        Ok(id)
+    }
+
+    pub fn vault_delete(&mut self, entry_id: &str) -> Result<bool, String> {
+        self.check_vault_auto_lock();
+        let removed = self.vault.remove(entry_id)?;
+        self.touch_vault_activity();
+        self.vault_totp_preview.clear();
+        self.vault_status = if removed {
+            "已删除凭据".into()
+        } else {
+            "未找到凭据".into()
+        };
+        Ok(removed)
+    }
+
+    pub fn vault_generate_totp_preview(&mut self, entry_id: &str) -> Result<String, String> {
+        self.check_vault_auto_lock();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let code = self.vault.generate_totp(entry_id, now_secs)?;
+        self.touch_vault_activity();
+        let rem = 30u64.saturating_sub(now_secs % 30);
+        self.vault_totp_preview = format!("{code} ({rem}s)");
+        self.vault_status = format!("已生成 TOTP（剩余 {rem}s）");
+        Ok(code)
+    }
+
+    /// Strict exact-origin autofill for the active tab.
+    /// NEVER logs or stores plaintext passwords/TOTP secrets in audit logs or status strings.
+    pub fn vault_autofill_active_tab(
+        &mut self,
+        entry_id: &str,
+    ) -> Result<crate::credential_vault::AutofillAuditRecord, String> {
+        self.check_vault_auto_lock();
+        if !self.vault.is_unlocked() {
+            return Err("vault is locked".into());
+        }
+        let active_url = self.active_tab_url_string();
+        let active_origin = crate::credential_vault::normalize_exact_origin(&active_url)?;
+        let Some(entry) = self.vault.entry_by_id(entry_id).cloned() else {
+            return Err(format!("credential `{entry_id}` not found"));
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        if entry.origin != active_origin {
+            let rec = crate::credential_vault::AutofillAuditRecord {
+                timestamp_ms: now_ms,
+                origin: active_origin,
+                entry_id: entry_id.to_string(),
+                outcome: "rejected_origin_mismatch".into(),
+            };
+            self.autofill_audit.push(rec);
+            self.vault_status = "已拒绝：来源不匹配".into();
+            return Err("autofill rejected: origin mismatch".into());
+        }
+        let now_secs = now_ms / 1000;
+        let totp_code = if entry.totp_secret.is_some() {
+            self.vault.generate_totp(&entry.id, now_secs).ok()
+        } else {
+            None
+        };
+        let script = crate::credential_vault::build_webview_autofill_script(
+            &active_origin,
+            &entry.username,
+            &entry.password,
+            totp_code.as_deref(),
+        )?;
+        let is_wv = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        #[cfg(windows)]
+        if is_wv && self.webview_probe_enabled() {
+            let tab_id = self.active_tab().id;
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::Eval {
+                    tab_id,
+                    key: format!("vault_autofill_{now_ms}"),
+                    script,
+                });
+        }
+        #[cfg(not(windows))]
+        let _ = script;
+        let outcome = if is_wv {
+            "dispatched_webview"
+        } else {
+            "verified_origin_ready"
+        };
+        let rec = crate::credential_vault::AutofillAuditRecord {
+            timestamp_ms: now_ms,
+            origin: active_origin.clone(),
+            entry_id: entry.id,
+            outcome: outcome.into(),
+        };
+        self.autofill_audit.push(rec.clone());
+        self.touch_vault_activity();
+        self.vault_status = format!("已安全填充至 {active_origin}");
+        Ok(rec)
+    }
+
     // ── PLAN-040: Full-Page Long Screenshot & Vector Annotations ──
 
     pub fn last_capture_path(&self) -> &str {
@@ -2250,6 +2534,10 @@ impl AutoscapeHost {
             }
             "cmd:bilingual_translate" => {
                 let _ = self.toggle_bilingual_translate();
+                Ok(())
+            }
+            "cmd:open_vault" => {
+                self.open_vault_panel();
                 Ok(())
             }
             "cmd:open_task_manager" => {
@@ -3354,6 +3642,10 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.vault_panel_open {
+            self.close_vault_panel();
+            return true;
+        }
         if self.task_manager_open {
             self.close_task_manager();
             return true;

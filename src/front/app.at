@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -138,7 +138,23 @@ widget App {
         TaskManagerEnd(int),
         SyncTaskManager(bool, str),
         ClearTaskRows,
-        PushTaskRow(int, str, str, str, str, bool, bool)
+        PushTaskRow(int, str, str, str, str, bool, bool),
+        ToggleVaultPanel,
+        CloseVaultPanel,
+        EditVaultMaster(str),
+        VaultUnlock,
+        VaultLock,
+        EditVaultOrigin(str),
+        EditVaultUser(str),
+        EditVaultPass(str),
+        EditVaultTotp(str),
+        VaultSaveEntry,
+        VaultAutofill(str),
+        VaultCopyTotp(str),
+        VaultDelete(str),
+        SyncVault(bool, bool, str, str, str, str),
+        ClearVaultEntries,
+        PushVaultEntry(str, str, str, bool, int)
     }
 
     bind {
@@ -262,6 +278,17 @@ widget App {
         var task_manager_open bool = false
         var task_manager_summary str = ""
         var task_rows List<TaskRowItem> = []
+        var vault_panel_open bool = false
+        var vault_unlocked bool = false
+        var vault_badge str = "🔑 锁"
+        var vault_status str = "已锁定"
+        var vault_totp_preview str = ""
+        var vault_master_input str = ""
+        var vault_new_origin str = ""
+        var vault_new_user str = ""
+        var vault_new_pass str = ""
+        var vault_new_totp str = ""
+        var vault_entries List<VaultEntryItem> = []
     }
 
     view {
@@ -864,6 +891,7 @@ widget App {
                     text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
                 }
                 button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
@@ -914,6 +942,49 @@ widget App {
                             }
                             if row.can_terminate {
                                 button "结束" { onclick: .TaskManagerEnd(row.index), style: "h-5 px-1.5 rounded bg-transparent text-xs text-destructive hover:bg-destructive/10" }
+                            }
+                        }
+                    }
+                }
+            }
+            if .vault_panel_open {
+                col (style: "absolute bottom-8 right-2 w-[360px] p-2.5 gap-1.5 rounded-lg border bg-popover shadow-lg z-50") {
+                    row (style: "items-center gap-1") {
+                        text "凭据保险库" { style: "text-sm font-medium" }
+                        text .vault_status { style: "ml-auto text-xs text-muted-foreground" }
+                        if .vault_unlocked {
+                            button "锁定" { onclick: .VaultLock, style: "h-6 px-2 rounded bg-transparent text-xs text-destructive hover:bg-destructive/10" }
+                        }
+                        button "关闭" { onclick: .CloseVaultPanel, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    if !.vault_unlocked {
+                        row (style: "gap-1") {
+                            input .vault_master_input { placeholder: "输入主密码解锁...", oninput: .EditVaultMaster, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                            button "解锁" { onclick: .VaultUnlock, style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                        }
+                    } else {
+                        if .vault_totp_preview != "" {
+                            text f"动态码: ${.vault_totp_preview}" { style: "text-xs text-primary font-mono" }
+                        }
+                        for entry in .vault_entries {
+                            row (style: "items-center gap-1 h-7 px-1.5 rounded border bg-background") {
+                                text f"${entry.username} (${entry.origin})" { style: "flex-1 text-xs" }
+                                button "填充" { onclick: .VaultAutofill(entry.id), style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                                if entry.has_totp {
+                                    button "OTP" { onclick: .VaultCopyTotp(entry.id), style: "h-5 px-1.5 rounded bg-secondary text-secondary-foreground text-xs" }
+                                }
+                                button "删" { onclick: .VaultDelete(entry.id), style: "h-5 px-1.5 rounded bg-transparent text-xs text-destructive hover:bg-destructive/10" }
+                            }
+                        }
+                        col (style: "gap-1 pt-1 border-t") {
+                            input .vault_new_origin { placeholder: "来源 (https://example.com)", oninput: .EditVaultOrigin, style: "h-7 px-2 rounded border bg-background text-xs" }
+                            row (style: "gap-1") {
+                                input .vault_new_user { placeholder: "用户名", oninput: .EditVaultUser, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                                input .vault_new_pass { placeholder: "密码", oninput: .EditVaultPass, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                            }
+                            row (style: "gap-1") {
+                                input .vault_new_totp { placeholder: "可选 TOTP Base32 密钥", oninput: .EditVaultTotp, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                                button "保存" { onclick: .VaultSaveEntry, style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
                             }
                         }
                     }
@@ -1662,6 +1733,97 @@ widget App {
                 mem: mem,
                 can_hibernate: can_hibernate,
                 can_terminate: can_terminate
+            })
+        }
+        .ToggleVaultPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_vault_panel"
+        }
+        .CloseVaultPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_vault_panel"
+        }
+        .EditVaultMaster(text str) -> {
+            .vault_master_input = text
+        }
+        .VaultUnlock -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_unlock"
+            .cmd_arg = .vault_master_input
+            .vault_master_input = ""
+        }
+        .VaultLock -> {
+            .vault_master_input = ""
+            .vault_new_pass = ""
+            .vault_new_totp = ""
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_lock"
+        }
+        .EditVaultOrigin(text str) -> {
+            .vault_new_origin = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_edit_origin"
+            .cmd_arg = text
+        }
+        .EditVaultUser(text str) -> {
+            .vault_new_user = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_edit_user"
+            .cmd_arg = text
+        }
+        .EditVaultPass(text str) -> {
+            .vault_new_pass = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_edit_pass"
+            .cmd_arg = text
+        }
+        .EditVaultTotp(text str) -> {
+            .vault_new_totp = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_edit_totp"
+            .cmd_arg = text
+        }
+        .VaultSaveEntry -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_save_entry"
+            .vault_new_pass = ""
+            .vault_new_totp = ""
+        }
+        .VaultAutofill(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_autofill"
+            .cmd_arg = id
+        }
+        .VaultCopyTotp(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_copy_totp"
+            .cmd_arg = id
+        }
+        .VaultDelete(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_delete"
+            .cmd_arg = id
+        }
+        .SyncVault(open bool, unlocked bool, badge str, status str, totp_preview str, active_origin str) -> {
+            .vault_panel_open = open
+            .vault_unlocked = unlocked
+            .vault_badge = badge
+            .vault_status = status
+            .vault_totp_preview = totp_preview
+            if .vault_new_origin == "" && active_origin != "" {
+                .vault_new_origin = active_origin
+            }
+        }
+        .ClearVaultEntries -> {
+            .vault_entries = []
+        }
+        .PushVaultEntry(id str, origin str, username str, has_totp bool, totp_rem int) -> {
+            .vault_entries.push(VaultEntryItem {
+                id: id,
+                origin: origin,
+                username: username,
+                has_totp: has_totp,
+                totp_rem: totp_rem
             })
         }
     }

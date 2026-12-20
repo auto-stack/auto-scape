@@ -398,7 +398,7 @@ pub struct RedactedVaultSummary {
     pub masked_usernames: Vec<String>,
 }
 
-fn normalize_exact_origin(raw: &str) -> Result<String, String> {
+pub fn normalize_exact_origin(raw: &str) -> Result<String, String> {
     let s = raw.trim();
     let Some((scheme, rest)) = s.split_once("://") else {
         return Err(format!("invalid origin `{raw}`"));
@@ -423,15 +423,52 @@ fn mask_username(u: &str) -> String {
     }
 }
 
+const DEFAULT_AUTO_LOCK_TIMEOUT_SECS: u64 = 300;
+
+/// Strictly redacted credential match metadata safe for UI badges and IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutofillMatchSummary {
+    pub id: String,
+    pub origin: String,
+    pub username: String,
+    pub has_totp: bool,
+    pub totp_remaining_secs: u64,
+}
+
+/// Strictly redacted autofill audit log entry (NEVER contains passwords or TOTP secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutofillAuditRecord {
+    pub timestamp_ms: u64,
+    pub origin: String,
+    pub entry_id: String,
+    pub outcome: String,
+}
+
 pub struct CredentialVault {
     path: PathBuf,
     master_passphrase: Option<String>,
     entries: Vec<CredentialEntry>,
+    auto_lock_timeout_secs: u64,
+    last_activity_ms: u64,
 }
 
 impl CredentialVault {
     pub fn vault_path(config_home: &Path) -> PathBuf {
         config_home.join("vault.enc.json")
+    }
+
+    pub fn locked(path: PathBuf) -> Self {
+        Self {
+            path,
+            master_passphrase: None,
+            entries: Vec::new(),
+            auto_lock_timeout_secs: DEFAULT_AUTO_LOCK_TIMEOUT_SECS,
+            last_activity_ms: 0,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn create_or_unlock(path: PathBuf, master_password: &str) -> Result<Self, String> {
@@ -447,16 +484,45 @@ impl CredentialVault {
                 path,
                 master_passphrase: Some(master_password.to_string()),
                 entries,
+                auto_lock_timeout_secs: DEFAULT_AUTO_LOCK_TIMEOUT_SECS,
+                last_activity_ms: now_ms(),
             })
         } else {
             let vault = Self {
                 path,
                 master_passphrase: Some(master_password.to_string()),
                 entries: Vec::new(),
+                auto_lock_timeout_secs: DEFAULT_AUTO_LOCK_TIMEOUT_SECS,
+                last_activity_ms: now_ms(),
             };
             vault.persist()?;
             Ok(vault)
         }
+    }
+
+    pub fn auto_lock_timeout_secs(&self) -> u64 {
+        self.auto_lock_timeout_secs
+    }
+
+    pub fn set_auto_lock_timeout(&mut self, secs: u64) {
+        self.auto_lock_timeout_secs = secs;
+    }
+
+    pub fn touch_activity(&mut self, now_ms_val: u64) {
+        self.last_activity_ms = now_ms_val;
+    }
+
+    /// Automatically locks the vault if unlocked and idle >= `auto_lock_timeout_secs`.
+    pub fn check_auto_lock(&mut self, now_ms_val: u64) -> bool {
+        if !self.is_unlocked() || self.auto_lock_timeout_secs == 0 {
+            return false;
+        }
+        let elapsed_ms = now_ms_val.saturating_sub(self.last_activity_ms);
+        if elapsed_ms >= self.auto_lock_timeout_secs.saturating_mul(1000) {
+            self.lock();
+            return true;
+        }
+        false
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -476,9 +542,15 @@ impl CredentialVault {
                 for b in e.password.as_bytes_mut() {
                     std::ptr::write_volatile(b, 0);
                 }
+                if let Some(ref mut sec) = e.totp_secret {
+                    for b in sec.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
             }
         }
         self.entries.clear();
+        self.last_activity_ms = 0;
     }
 
     fn persist(&self) -> Result<(), String> {
@@ -582,6 +654,151 @@ impl CredentialVault {
             masked_usernames: matches.iter().map(|e| mask_username(&e.username)).collect(),
         }
     }
+
+    /// Returns strictly redacted exact-origin match summaries for UI rendering.
+    /// Returns empty when locked or when `url` fails strict origin validation.
+    pub fn matched_summaries_for_url(
+        &self,
+        url: &str,
+        now_secs: u64,
+    ) -> Vec<AutofillMatchSummary> {
+        if !self.is_unlocked() {
+            return Vec::new();
+        }
+        let Ok(norm) = normalize_exact_origin(url) else {
+            return Vec::new();
+        };
+        let remaining = 30u64.saturating_sub(now_secs % 30);
+        self.entries
+            .iter()
+            .filter(|e| e.origin == norm)
+            .map(|e| AutofillMatchSummary {
+                id: e.id.clone(),
+                origin: e.origin.clone(),
+                username: e.username.clone(),
+                has_totp: e.totp_secret.is_some(),
+                totp_remaining_secs: if e.totp_secret.is_some() { remaining } else { 0 },
+            })
+            .collect()
+    }
+
+    /// Lists all saved entries as strictly redacted summaries (NO passwords/secrets).
+    pub fn all_summaries(&self, now_secs: u64) -> Vec<AutofillMatchSummary> {
+        if !self.is_unlocked() {
+            return Vec::new();
+        }
+        let remaining = 30u64.saturating_sub(now_secs % 30);
+        self.entries
+            .iter()
+            .map(|e| AutofillMatchSummary {
+                id: e.id.clone(),
+                origin: e.origin.clone(),
+                username: e.username.clone(),
+                has_totp: e.totp_secret.is_some(),
+                totp_remaining_secs: if e.totp_secret.is_some() { remaining } else { 0 },
+            })
+            .collect()
+    }
+
+    pub fn entry_by_id(&self, id: &str) -> Option<&CredentialEntry> {
+        if !self.is_unlocked() {
+            return None;
+        }
+        self.entries.iter().find(|e| e.id == id)
+    }
+}
+
+/// Builds a safe, double-origin-checked WebView2 DOM autofill script.
+///
+/// Security invariants:
+/// 1. Validates `expected_origin` via `normalize_exact_origin`.
+/// 2. Escapes all injected strings strictly via `serde_json::to_string`.
+/// 3. Checks `window.location.origin !== expectedOrigin` inside the page BEFORE touching DOM.
+/// 4. Uses native `HTMLInputElement.prototype.value` setter and dispatches `input`/`change` events.
+/// 5. Return value contains ONLY boolean/origin metadata — NEVER echoes secrets.
+pub fn build_webview_autofill_script(
+    expected_origin: &str,
+    username: &str,
+    password: &str,
+    totp_code: Option<&str>,
+) -> Result<String, String> {
+    let norm_origin = normalize_exact_origin(expected_origin)?;
+    let origin_js = serde_json::to_string(&norm_origin).map_err(|e| e.to_string())?;
+    let user_js = serde_json::to_string(username).map_err(|e| e.to_string())?;
+    let pass_js = serde_json::to_string(password).map_err(|e| e.to_string())?;
+    let otp_js = match totp_code {
+        Some(c) => serde_json::to_string(c).map_err(|e| e.to_string())?,
+        None => "null".to_string(),
+    };
+    Ok(format!(
+        r#"(function() {{
+  const expectedOrigin = {origin_js};
+  if (window.location.origin !== expectedOrigin) {{
+    return {{ ok: false, reason: "origin_mismatch", origin: window.location.origin }};
+  }}
+  const isVisible = (el) => {{
+    if (!el || el.disabled || el.readOnly) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }};
+  const setNativeValue = (el, val) => {{
+    const desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+    if (desc && desc.set) {{
+      desc.set.call(el, val);
+    }} else {{
+      el.value = val;
+    }}
+    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
+  }};
+  const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible);
+  const pwEl = pwInputs[0] || null;
+  let userEl = null;
+  const form = pwEl ? pwEl.form : null;
+  const scope = form || document;
+  userEl = Array.from(scope.querySelectorAll('input[autocomplete="username"], input[autocomplete="email"], input[type="email"]')).find(isVisible) || null;
+  if (!userEl && pwEl) {{
+    const all = Array.from(scope.querySelectorAll('input[type="text"], input:not([type])')).filter(isVisible);
+    for (let i = all.length - 1; i >= 0; i--) {{
+      if (all[i].compareDocumentPosition(pwEl) & Node.DOCUMENT_POSITION_FOLLOWING) {{
+        userEl = all[i];
+        break;
+      }}
+    }}
+  }}
+  const otpEl = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="code" i]')).find(isVisible) || null;
+  let filledUsername = false;
+  let filledPassword = false;
+  let filledOtp = false;
+  const userVal = {user_js};
+  const passVal = {pass_js};
+  const otpVal = {otp_js};
+  if (userEl && userVal) {{ setNativeValue(userEl, userVal); filledUsername = true; }}
+  if (pwEl && passVal) {{ setNativeValue(pwEl, passVal); filledPassword = true; }}
+  if (otpEl && otpVal) {{ setNativeValue(otpEl, otpVal); filledOtp = true; }}
+  return {{
+    ok: true,
+    origin: window.location.origin,
+    filled_username: filledUsername,
+    filled_password: filledPassword,
+    filled_otp: filledOtp
+  }};
+}})()"#
+    ))
+}
+
+/// Probes visible password and OTP input counts without reading any input values.
+pub fn build_login_form_probe_script() -> &'static str {
+    r#"(function() {
+  const isVisible = (el) => {
+    if (!el || el.disabled) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const password_inputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisible).length;
+  const otp_inputs = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="code" i]')).filter(isVisible).length;
+  return { origin: window.location.origin, password_inputs, otp_inputs };
+})()"#
 }
 
 pub fn generate_strong_password(len: usize, seed_entropy: &[u8]) -> String {
@@ -677,5 +894,63 @@ mod tests {
             totp_rfc6238_sha1_raw(secret, 1111111109, 8, 30).unwrap(),
             "07081804"
         );
+    }
+
+    #[test]
+    fn autofill_script_escapes_and_guards_origin() {
+        let script = build_webview_autofill_script(
+            "https://auth.example.com/login",
+            "alice\"'\\@example.com",
+            "p@ss\n\"word\\123",
+            Some("482910"),
+        )
+        .unwrap();
+        assert!(script.contains("window.location.origin !== expectedOrigin"));
+        assert!(script.contains("\"https://auth.example.com\""));
+        assert!(script.contains("alice\\\"'\\\\@example.com"));
+        assert!(script.contains("p@ss\\n\\\"word\\\\123"));
+        assert!(script.contains("origin_mismatch"));
+        assert!(script.contains("filled_password: filledPassword"));
+        assert!(!script.contains("password: passVal"));
+        // Reject invalid/non-https/http-mismatch origins? check ftp scheme fails
+        assert!(build_webview_autofill_script("ftp://example.com", "a", "b", None).is_err());
+    }
+
+    #[test]
+    fn auto_lock_and_redacted_summaries() {
+        let dir = std::env::temp_dir().join(format!("autoscape-vault-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = CredentialVault::vault_path(&dir);
+        let mut vault = CredentialVault::create_or_unlock(path, "Master!23").unwrap();
+        vault.set_auto_lock_timeout(60);
+        vault.touch_activity(1_000);
+        vault
+            .add_or_update(CredentialEntry {
+                id: "c1".into(),
+                origin: "https://auth.example.com".into(),
+                username: "alice@example.com".into(),
+                password: "SUPER-SECRET-PASSWORD".into(),
+                totp_secret: Some("JBSWY3DPEHPK3PXP".into()),
+                passkey_rp_id: None,
+                notes: String::new(),
+                updated_at_ms: 0,
+            })
+            .unwrap();
+        let matches = vault.matched_summaries_for_url("https://auth.example.com/signin", 59);
+        assert_eq!(matches.len(), 1);
+        let dbg = format!("{matches:?}");
+        assert!(!dbg.contains("SUPER-SECRET-PASSWORD"));
+        assert!(!dbg.contains("JBSWY3DPEHPK3PXP"));
+        assert!(vault
+            .matched_summaries_for_url("http://auth.example.com/signin", 59)
+            .is_empty());
+        assert!(vault
+            .matched_summaries_for_url("https://evil.auth.example.com/signin", 59)
+            .is_empty());
+        assert!(!vault.check_auto_lock(59_999));
+        assert!(vault.check_auto_lock(61_000));
+        assert!(!vault.is_unlocked());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
