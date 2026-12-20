@@ -567,7 +567,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         .committed
         .as_ref()
         .is_some_and(|p| matches!(p.target.kind, ShellAppKind::ApeToolTab { .. }));
-    let show_outlet = has_web || has_webview || has_preview || committed_is_guest || has_ape_tool;
+    let show_outlet = has_web
+        || has_webview
+        || has_preview
+        || committed_is_guest
+        || has_ape_tool
+        || host.split_view().active;
     let show_gallery = !show_outlet
         && tab
             .committed
@@ -1501,10 +1506,16 @@ impl AutoShellRuntime {
             self.last_cmd_seq = cmd_seq;
             let kind = state_str(&states, "cmd_kind");
             let arg = state_str(&states, "cmd_arg");
-            let index = state_int(&states, "cmd_index").unwrap_or(0).max(0) as usize;
+            let raw_index = state_int(&states, "cmd_index").unwrap_or(0);
+            let index = raw_index.max(0) as usize;
             let proxy_input = state_str(&states, "proxy_input");
             self.host_commands += 1;
-            let exec_res = self.execute_host_command(host, &kind, &arg, index, &proxy_input);
+            let exec_res = if kind == "split_ratio_step" {
+                host.split_adjust_ratio((raw_index as f32) / 100.0);
+                Ok(())
+            } else {
+                self.execute_host_command(host, &kind, &arg, index, &proxy_input)
+            };
             let _ = self.sync_from_host(host, narrow);
             return exec_res;
         }
@@ -1866,6 +1877,16 @@ impl AutoShellRuntime {
             "toggle_split_view" => host.toggle_split_view().map(|_| ()),
             "swap_split_panes" => {
                 host.swap_split_panes();
+                Ok(())
+            }
+            "split_ratio_step" => Ok(()),
+            "split_set_ratio" => {
+                host.set_split_ratio((index as f32) / 100.0);
+                Ok(())
+            }
+            "split_focus_pane" => host.split_focus_pane(index != 0),
+            "split_close" => {
+                host.split_close();
                 Ok(())
             }
             "switch_workspace" => host.switch_workspace(arg).map(|_| ()),
@@ -2283,8 +2304,12 @@ fn project_element(
     builder.children(children).build()
 }
 
-pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<ShellAutoMsg> {
-    let tab = host.active_tab();
+fn render_single_tab_content(
+    host: &AutoscapeHost,
+    tab: &crate::browser_shell::ShellTab,
+    is_active_tab: bool,
+    frame_revision: u64,
+) -> View<ShellAutoMsg> {
     if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
         let mut doc = View::col().spacing(6).padding(12);
         doc = doc
@@ -2385,7 +2410,7 @@ pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<
     let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
         matches!(p.target.kind, ShellAppKind::Node { .. })
     });
-    if committed_is_guest {
+    if committed_is_guest && is_active_tab {
         if let Some(view) = selected_package_view() {
             return view.map_msg(ShellAutoMsg::Package);
         }
@@ -2422,7 +2447,124 @@ pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<
         }
     }
 
+    if let Some(committed) = tab.committed.as_ref() {
+        return View::col()
+            .spacing(4)
+            .padding(12)
+            .child(View::text_styled(committed.target.display.clone(), "text-sm font-semibold"))
+            .child(View::text_styled(committed.target.canonical.clone(), "text-xs text-muted-foreground"))
+            .build();
+    }
+
     View::empty()
+}
+
+fn render_split_pane_box(
+    host: &AutoscapeHost,
+    tab: &crate::browser_shell::ShellTab,
+    is_secondary: bool,
+    frame_revision: u64,
+) -> View<ShellAutoMsg> {
+    let is_active = host.active_tab().id == tab.id;
+    let label = if is_secondary {
+        format!("副栏: {}", tab.title())
+    } else {
+        format!("主栏: {}", tab.title())
+    };
+    let pane_idx = if is_secondary { 1 } else { 0 };
+    View::col()
+        .style("flex-1 h-full border rounded overflow-auto bg-background")
+        .child(
+            View::row()
+                .spacing(6)
+                .padding(4)
+                .style(if is_active {
+                    "w-full items-center border-b bg-indigo-50 dark:bg-indigo-950"
+                } else {
+                    "w-full items-center border-b bg-muted"
+                })
+                .child(View::button_styled(
+                    label,
+                    ShellAutoMsg::AutoEvent {
+                        revision: frame_revision,
+                        message: "SplitFocusPane".into(),
+                        args: vec![AceStateValue::Int(pane_idx)],
+                    },
+                    "h-6 px-2 rounded bg-transparent text-xs font-medium",
+                ))
+                .child(View::text_styled(
+                    tab.committed_address().unwrap_or("about:blank").to_string(),
+                    "text-xs text-muted-foreground",
+                ))
+                .build(),
+        )
+        .child(render_single_tab_content(host, tab, is_active, frame_revision))
+        .build()
+}
+
+pub fn render_outlet_content(host: &AutoscapeHost, frame_revision: u64) -> View<ShellAutoMsg> {
+    if let Some((primary, secondary)) = host.split_pane_tabs() {
+        let pct = (host.split_view().ratio * 100.0).round() as i32;
+        let divider = View::col()
+            .spacing(4)
+            .padding(2)
+            .style("w-10 h-full shrink-0 items-center justify-center border-x bg-muted")
+            .child(View::text_styled(format!("{pct}%"), "text-xs font-mono"))
+            .child(View::button_styled(
+                "⇄",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "SplitSwap".into(),
+                    args: Vec::new(),
+                },
+                "h-6 w-8 p-0 rounded bg-background text-xs",
+            ))
+            .child(View::button_styled(
+                "◀",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "SplitRatioStep".into(),
+                    args: vec![AceStateValue::Int(-5)],
+                },
+                "h-6 w-8 p-0 rounded bg-background text-xs",
+            ))
+            .child(View::button_styled(
+                "50",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "SplitSetRatio".into(),
+                    args: vec![AceStateValue::Int(50)],
+                },
+                "h-6 w-8 p-0 rounded bg-background text-xs",
+            ))
+            .child(View::button_styled(
+                "▶",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "SplitRatioStep".into(),
+                    args: vec![AceStateValue::Int(5)],
+                },
+                "h-6 w-8 p-0 rounded bg-background text-xs",
+            ))
+            .child(View::button_styled(
+                "✕",
+                ShellAutoMsg::AutoEvent {
+                    revision: frame_revision,
+                    message: "SplitClose".into(),
+                    args: Vec::new(),
+                },
+                "h-6 w-8 p-0 rounded bg-destructive/10 text-destructive text-xs",
+            ))
+            .build();
+        return View::row()
+            .style("w-full h-full gap-0")
+            .child(render_split_pane_box(host, primary, false, frame_revision))
+            .child(divider)
+            .child(render_split_pane_box(host, secondary, true, frame_revision))
+            .build();
+    }
+    let tab = host.active_tab();
+    render_single_tab_content(host, tab, true, frame_revision)
 }
 
 /// AutoScape `.at` 外壳窗口组件（默认产品入口）。

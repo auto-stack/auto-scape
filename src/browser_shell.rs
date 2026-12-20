@@ -2377,6 +2377,60 @@ impl AutoscapeHost {
         self.split_view.set_ratio(ratio);
     }
 
+    pub fn split_adjust_ratio(&mut self, delta: f32) {
+        self.split_view.adjust_ratio(delta);
+    }
+
+    pub fn split_close(&mut self) {
+        self.split_view.close();
+    }
+
+    pub fn split_open_tabs(
+        &mut self,
+        primary_tab_id: usize,
+        secondary_tab_id: usize,
+    ) -> Result<(), String> {
+        if !self.tabs.iter().any(|t| t.id == primary_tab_id) {
+            return Err(format!("primary tab `{primary_tab_id}` not found"));
+        }
+        if !self.tabs.iter().any(|t| t.id == secondary_tab_id) {
+            return Err(format!("secondary tab `{secondary_tab_id}` not found"));
+        }
+        self.split_view.open(primary_tab_id, secondary_tab_id)
+    }
+
+    pub fn split_focus_pane(&mut self, secondary: bool) -> Result<(), String> {
+        if !self.split_view.active {
+            return Err("split view is not active".into());
+        }
+        let target_id = if secondary {
+            self.split_view.secondary_tab_id
+        } else {
+            self.split_view.primary_tab_id
+        }
+        .ok_or_else(|| "split pane tab id missing".to_string())?;
+        let Some(idx) = self.tabs.iter().position(|t| t.id == target_id) else {
+            self.split_view.close();
+            return Err("split pane tab is no longer open".into());
+        };
+        self.activate_tab_index(idx);
+        Ok(())
+    }
+
+    pub fn split_pane_tabs(&self) -> Option<(&ShellTab, &ShellTab)> {
+        if !self.split_view.active {
+            return None;
+        }
+        let p_id = self.split_view.primary_tab_id?;
+        let s_id = self.split_view.secondary_tab_id?;
+        if p_id == s_id {
+            return None;
+        }
+        let primary = self.tabs.iter().find(|t| t.id == p_id)?;
+        let secondary = self.tabs.iter().find(|t| t.id == s_id)?;
+        Some((primary, secondary))
+    }
+
     pub fn hibernation(&self) -> &crate::workspace_ux::TabHibernationManager {
         &self.hibernation
     }
@@ -3035,13 +3089,18 @@ impl AutoscapeHost {
                 .push(crate::webview_probe::WebViewCommand::CloseTab { tab_id: tab.id });
         }
         if self.tabs.is_empty() {
+            self.split_view.on_tab_closed(tab.id);
             self.new_tab();
         } else if self.active >= self.tabs.len() {
+            self.split_view.on_tab_closed(tab.id);
             self.activate_tab_index(self.tabs.len() - 1);
         } else if index <= self.active {
+            self.split_view.on_tab_closed(tab.id);
             // 活动页签自身或其前者被关 → 相邻页签接管活动权。
             let target = self.active.min(self.tabs.len() - 1);
             self.activate_tab_index(target);
+        } else {
+            self.split_view.on_tab_closed(tab.id);
         }
         self.request_address_focus();
         self.mark_user_browsed_and_checkpoint();
@@ -5899,17 +5958,27 @@ impl AutoscapeHost {
         let drag_left_dip = self.estimate_tab_strip_drag_left_dip(narrow);
         crate::webview_probe::sync_frameless_titlebar_on_ui_thread(opts.desktop_mode, drag_left_dip);
         let active_tab = &self.tabs[self.active];
-        let active_is_webview = active_tab
-            .committed
-            .as_ref()
-            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
-            && active_tab.preview.is_none()
-            && !active_tab.webview_crashed
-            && !self.site_permission_panel;
+        let is_wv_visible = |t: &ShellTab| {
+            t.committed
+                .as_ref()
+                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+                && t.preview.is_none()
+                && !t.webview_crashed
+                && !self.site_permission_panel
+        };
+        let active_is_webview = is_wv_visible(active_tab);
+        let (split_active, split_primary_tab_id, split_secondary_tab_id, split_primary_is_webview, split_secondary_is_webview) =
+            if let Some((p, s)) = self.split_pane_tabs() {
+                (true, Some(p.id), Some(s.id), is_wv_visible(p), is_wv_visible(s))
+            } else {
+                (false, None, None, false, false)
+            };
+        let any_wv_visible = active_is_webview
+            || (split_active && (split_primary_is_webview || split_secondary_is_webview));
         let permission_tab = (!self.site_permission_panel
             && active_tab.pending.as_ref().map_or(active_is_webview, |pending| pending.is_webview))
             .then_some(active_tab.id);
-        if self.webview_commands.is_empty() && !active_is_webview && self.webview_evidence.is_none()
+        if self.webview_commands.is_empty() && !any_wv_visible && self.webview_evidence.is_none()
         {
             return;
         }
@@ -5926,6 +5995,12 @@ impl AutoscapeHost {
             has_failure_banner: active_tab.failure.is_some(),
             has_pending_banner: active_tab.pending.is_some(),
             tab_strip_drag_left_dip: drag_left_dip,
+            split_active,
+            split_primary_tab_id,
+            split_secondary_tab_id,
+            split_primary_is_webview,
+            split_secondary_is_webview,
+            split_ratio: self.split_view.ratio,
         };
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         for outcome in outcomes {

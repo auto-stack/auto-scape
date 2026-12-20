@@ -231,6 +231,31 @@ impl WorkspaceManager {
 // 2. Split View State
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PaneRect {
+    pub fn width(self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitGeometry {
+    pub primary: PaneRect,
+    pub divider: PaneRect,
+    pub secondary: PaneRect,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SplitViewState {
     pub active: bool,
@@ -264,6 +289,49 @@ impl SplitViewState {
 
     pub fn set_ratio(&mut self, ratio: f32) {
         self.ratio = ratio.clamp(0.2, 0.8);
+    }
+
+    pub fn adjust_ratio(&mut self, delta: f32) {
+        self.set_ratio(self.ratio + delta);
+    }
+
+    /// Computes pixel rectangles for primary pane, divider bar, and secondary pane.
+    /// Returns `None` when inactive or when the container is too narrow to split cleanly.
+    pub fn compute_geometry(&self, container: PaneRect, divider_px: i32) -> Option<SplitGeometry> {
+        if !self.active {
+            return None;
+        }
+        let div_w = divider_px.max(0);
+        let total_w = container.width();
+        if total_w < div_w + 20 {
+            return None;
+        }
+        let avail_w = total_w - div_w;
+        let ratio = self.ratio.clamp(0.2, 0.8);
+        let primary_w = ((avail_w as f32) * ratio).round() as i32;
+        let primary_w = primary_w.clamp(10, avail_w - 10);
+        let p_right = container.left + primary_w;
+        let d_right = p_right + div_w;
+        Some(SplitGeometry {
+            primary: PaneRect {
+                left: container.left,
+                top: container.top,
+                right: p_right,
+                bottom: container.bottom,
+            },
+            divider: PaneRect {
+                left: p_right,
+                top: container.top,
+                right: d_right,
+                bottom: container.bottom,
+            },
+            secondary: PaneRect {
+                left: d_right,
+                top: container.top,
+                right: container.right,
+                bottom: container.bottom,
+            },
+        })
     }
 
     pub fn swap(&mut self) {

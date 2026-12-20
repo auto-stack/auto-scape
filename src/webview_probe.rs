@@ -340,6 +340,93 @@ pub struct WebViewLayout {
     pub has_failure_banner: bool,
     pub has_pending_banner: bool,
     pub tab_strip_drag_left_dip: f32,
+    pub split_active: bool,
+    pub split_primary_tab_id: Option<usize>,
+    pub split_secondary_tab_id: Option<usize>,
+    pub split_primary_is_webview: bool,
+    pub split_secondary_is_webview: bool,
+    pub split_ratio: f32,
+}
+
+/// Pure geometry solver for single-pane, dual-WebView2, and hybrid split view.
+/// Returns `(host_popup_rect_in_client_px, Vec<(tab_id, local_rect_in_host_popup)>)`.
+pub fn compute_webview_pane_rects(
+    content_rect: [i32; 4],
+    layout: &WebViewLayout,
+    divider_px: i32,
+) -> (Option<[i32; 4]>, Vec<(usize, [i32; 4])>) {
+    let w = (content_rect[2] - content_rect[0]).max(1);
+    let h = (content_rect[3] - content_rect[1]).max(1);
+    if !layout.split_active {
+        if layout.active_is_webview {
+            return (Some(content_rect), vec![(layout.active_tab_id, [0, 0, w, h])]);
+        }
+        return (None, Vec::new());
+    }
+    let container = crate::workspace_ux::PaneRect {
+        left: content_rect[0],
+        top: content_rect[1],
+        right: content_rect[2],
+        bottom: content_rect[3],
+    };
+    let mut sv = crate::workspace_ux::SplitViewState::default();
+    sv.active = true;
+    sv.primary_tab_id = layout.split_primary_tab_id;
+    sv.secondary_tab_id = layout.split_secondary_tab_id;
+    sv.set_ratio(layout.split_ratio);
+    let Some(geom) = sv.compute_geometry(container, divider_px) else {
+        if layout.active_is_webview {
+            return (Some(content_rect), vec![(layout.active_tab_id, [0, 0, w, h])]);
+        }
+        return (None, Vec::new());
+    };
+    match (
+        layout.split_primary_is_webview,
+        layout.split_secondary_is_webview,
+        layout.split_primary_tab_id,
+        layout.split_secondary_tab_id,
+    ) {
+        (true, true, Some(pid), Some(sid)) => {
+            let p_local = [
+                geom.primary.left - content_rect[0],
+                0,
+                (geom.primary.right - content_rect[0]).max(1),
+                h,
+            ];
+            let s_local = [
+                geom.secondary.left - content_rect[0],
+                0,
+                (geom.secondary.right - content_rect[0]).max(1),
+                h,
+            ];
+            (Some(content_rect), vec![(pid, p_local), (sid, s_local)])
+        }
+        (true, false, Some(pid), _) => {
+            let host = [
+                geom.primary.left,
+                geom.primary.top,
+                geom.primary.right,
+                geom.primary.bottom,
+            ];
+            (
+                Some(host),
+                vec![(pid, [0, 0, geom.primary.width().max(1), h])],
+            )
+        }
+        (false, true, _, Some(sid)) => {
+            let host = [
+                geom.secondary.left,
+                geom.secondary.top,
+                geom.secondary.right,
+                geom.secondary.bottom,
+            ];
+            (
+                Some(host),
+                vec![(sid, [0, 0, geom.secondary.width().max(1), h])],
+            )
+        }
+        _ => (None, Vec::new()),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -3089,31 +3176,47 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         state.last_layout = Some(layout);
         let hwnd = resolve_host_hwnd(state)?;
         let (rect, scale, client_w, client_h) = compute_bounds(hwnd, &layout);
+        let divider_px = (40.0 * scale).round() as i32;
+        let (popup_rect_opt, pane_local_rects) = compute_webview_pane_rects(
+            [rect.left, rect.top, rect.right, rect.bottom],
+            &layout,
+            divider_px,
+        );
+        let eff_rect = match popup_rect_opt {
+            Some(r) => RECT {
+                left: r[0],
+                top: r[1],
+                right: r[2],
+                bottom: r[3],
+            },
+            None => rect,
+        };
 
-        let bounds_tuple = (rect.left, rect.top, rect.right, rect.bottom);
+        let bounds_tuple = (eff_rect.left, eff_rect.top, eff_rect.right, eff_rect.bottom);
         let bounds_changed = state.last_bounds != Some(bounds_tuple);
         if bounds_changed && !state.com_tabs.is_empty() {
             state.last_bounds = Some(bounds_tuple);
             state.report.bounds_history.push(json!({
                 "client_px": [client_w, client_h],
                 "dpi_scale": scale,
-                "webview_rect_px": [rect.left, rect.top, rect.right, rect.bottom],
+                "webview_rect_px": [eff_rect.left, eff_rect.top, eff_rect.right, eff_rect.bottom],
                 "active_tab_id": layout.active_tab_id,
                 "active_is_webview": layout.active_is_webview,
+                "split_active": layout.split_active,
             }));
         }
 
         let mut pt = POINT {
-            x: rect.left,
-            y: rect.top,
+            x: eff_rect.left,
+            y: eff_rect.top,
         };
         unsafe {
             let _ = ClientToScreen(hwnd, &mut pt);
         }
-        let w = (rect.right - rect.left).max(1);
-        let h = (rect.bottom - rect.top).max(1);
+        let w = (eff_rect.right - eff_rect.left).max(1);
+        let h = (eff_rect.bottom - eff_rect.top).max(1);
         let screen_rect = [pt.x, pt.y, pt.x + w, pt.y + h];
-        let host_visible = layout.active_is_webview
+        let host_visible = popup_rect_opt.is_some()
             && unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() };
 
         let wv_host = state
@@ -3133,7 +3236,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             .collect();
         Some((
             hwnd,
-            rect,
+            eff_rect,
             scale,
             client_w,
             client_h,
@@ -3142,6 +3245,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             host_visible,
             host_needs_update,
             handles,
+            pane_local_rects,
         ))
     })
     .flatten();
@@ -3157,6 +3261,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         host_visible,
         host_needs_update,
         handles,
+        pane_local_rects,
     )) = snapshot
     else {
         return;
@@ -3183,7 +3288,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         }
     }
 
-    let local_rect = RECT {
+    let fallback_local_rect = RECT {
         left: 0,
         top: 0,
         right: (rect.right - rect.left).max(1),
@@ -3192,9 +3297,19 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
 
     // 在释放 PROBE 借用后再调用 SetBounds / SetIsVisible，避免 Win32 焦点或大小回调重入。
     for (tab_id, controller) in handles {
-        let visible = layout.active_is_webview && tab_id == layout.active_tab_id;
+        let pane_opt = pane_local_rects.iter().find(|(id, _)| *id == tab_id);
+        let visible = pane_opt.is_some();
+        let target_rect = match pane_opt {
+            Some((_, r)) => RECT {
+                left: r[0],
+                top: r[1],
+                right: r[2],
+                bottom: r[3],
+            },
+            None => fallback_local_rect,
+        };
         unsafe {
-            let _ = controller.SetBounds(local_rect);
+            let _ = controller.SetBounds(target_rect);
             let _ = controller.SetIsVisible(visible);
         }
     }

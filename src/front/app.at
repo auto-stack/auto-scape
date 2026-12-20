@@ -118,6 +118,11 @@ widget App {
         RunPaletteItem(int),
         ToggleSplitView,
         SwapSplitPanes,
+        SplitSwap,
+        SplitRatioStep(int),
+        SplitSetRatio(int),
+        SplitFocusPane(int),
+        SplitClose,
         SwitchWorkspace(str),
         HibernateIdleTabs,
         SyncWorkspaceUx(bool, str, bool, str, str, int),
@@ -885,7 +890,11 @@ widget App {
                     text .export_status { style: "text-xs text-muted-foreground" }
                 }
                 if .split_active {
-                    text .split_summary { style: "text-xs text-primary" }
+                    row (style: "items-center gap-1") {
+                        text .split_summary { style: "text-xs text-primary" }
+                        button "⇄" { onclick: .SplitSwap, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                        button "✕" { onclick: .SplitClose, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
                 }
                 if .hibernated_count > 0 {
                     text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
@@ -1629,6 +1638,29 @@ widget App {
         .SwapSplitPanes -> {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "swap_split_panes"
+        }
+        .SplitSwap -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "swap_split_panes"
+        }
+        .SplitRatioStep(delta int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "split_ratio_step"
+            .cmd_index = delta
+        }
+        .SplitSetRatio(pct int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "split_set_ratio"
+            .cmd_index = pct
+        }
+        .SplitFocusPane(pane int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "split_focus_pane"
+            .cmd_index = pane
+        }
+        .SplitClose -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "split_close"
         }
         .SwitchWorkspace(id str) -> {
             .cmd_seq = .cmd_seq + 1

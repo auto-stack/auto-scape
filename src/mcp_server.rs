@@ -102,6 +102,7 @@ impl McpSession {
                 tool_def("page_translate_bilingual", "Translate AutoDown/Markdown prose into bilingual form while preserving fenced code blocks.", json!({"type":"object","required":["markdown"],"properties":{"context_id":{"type":"string"},"markdown":{"type":"string"},"target":{"type":"string"}}})),
                 tool_def("task_manager_list", "List browser shell, multi-kernel tabs, APE extensions, and AI headless contexts with estimated memory.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
                 tool_def("page_capture_full", "Capture a full-page annotated SVG (native kernels) or queue CDP full-page PNG screenshot (WebView2).", json!({"type":"object","properties":{"context_id":{"type":"string"},"path":{"type":"string"},"annotations":{"type":"array","items":{"type":"object"}}}})),
+                tool_def("browser_split_view", "Control dual-pane split view (open, close, swap, set_ratio, status).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["open","close","swap","set_ratio","status"]},"primary_tab_id":{"type":"integer"},"secondary_tab_id":{"type":"integer"},"ratio":{"type":"number"}}})),
             ]
         })
     }
@@ -929,6 +930,41 @@ impl McpSession {
                     })
                     .and_then(|r| r)
                     .map(|rec| serde_json::to_value(rec).unwrap_or(json!({})))
+            }
+            "browser_split_view" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "open" => {
+                                if let (Some(pid), Some(sid)) = (
+                                    args.get("primary_tab_id").and_then(|v| v.as_u64()),
+                                    args.get("secondary_tab_id").and_then(|v| v.as_u64()),
+                                ) {
+                                    ctx.host.split_open_tabs(pid as usize, sid as usize)?;
+                                } else if !ctx.host.split_view().active {
+                                    ctx.host.toggle_split_view()?;
+                                }
+                            }
+                            "close" => ctx.host.split_close(),
+                            "swap" => ctx.host.swap_split_panes(),
+                            "set_ratio" => {
+                                let r = args.get("ratio").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                                ctx.host.set_split_ratio(r);
+                            }
+                            "status" => {}
+                            other => return Err(format!("unknown split view action `{other}`")),
+                        }
+                        let sv = ctx.host.split_view();
+                        Ok(json!({
+                            "active": sv.active,
+                            "primary_tab_id": sv.primary_tab_id,
+                            "secondary_tab_id": sv.secondary_tab_id,
+                            "ratio": sv.ratio,
+                            "summary": sv.summary(),
+                        }))
+                    })
+                    .and_then(|r| r)
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };
