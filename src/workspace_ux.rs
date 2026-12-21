@@ -452,6 +452,10 @@ pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 pub fn builtin_palette_commands() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         ("New Tab (新建页签)", "Ctrl+T", "cmd:new_tab"),
+        ("New Window (新建窗口)", "Ctrl+N", "cmd:new_window"),
+        ("New InPrivate Window (新建无痕窗口)", "Ctrl+Shift+N", "cmd:new_inprivate_window"),
+        ("Toggle Fullscreen (全屏切换)", "F11", "cmd:toggle_fullscreen"),
+        ("Duplicate Tab (复制当前页签)", "Tab", "cmd:duplicate_tab"),
         ("Toggle Split View (分屏视图)", "Ctrl+\\", "cmd:toggle_split"),
         ("Swap Split Panes (对调分屏)", "Split View", "cmd:swap_split"),
         ("Hibernate Idle Tabs (休眠空闲页签)", "Memory Saver", "cmd:hibernate_idle"),

@@ -1,5 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
+> 2026-12-21 · r31 · **PLAN-047 已完成并合入 `main`**：WebView2 浮层 Z-order 避让（右侧栏预留与居中模态自动隐藏）、HTML5 视频全屏（`ContainsFullScreenElementChanged` + `F11`）、无痕窗口隔离（`--inprivate` 零历史/零会话/零记忆）、多窗口启动与页签重排/复制/循环快捷键、`window_manage` MCP 工具（总计 50 工具，0 warnings）。
 > 2026-12-21 · r30 · **PLAN-046 已完成并合入 `main`**：统一设置页（`app://auto.settings/`、`Ctrl+,`、状态栏 `⚙`）、`settings.json` 持久化（脱敏视图零 API Key 泄漏）、真实 OpenAI 兼容模型接入 Copilot 与双语翻译（失败平滑回退离线）、命令行 URL 启动参数（`--startup-url` / 位置 URL）与 `settings_manage` MCP 工具（总计 49 工具，0 warnings）。
 > 2026-12-21 · r29 · **PLAN-045 已完成并合入 `main`**：Chrome 风格首页常用网站（frecency Top Sites + 置顶/隐藏/恢复持久化）、收藏快捷区、浏览历史按日期分组与按时间段清除（1 小时/24 小时/7 天/全部），新增 `history_query` / `top_sites_manage` MCP 工具（总计 48 工具，0 warnings）。
 > 2026-12-20 · r28 · **Design 35（PLAN-041~044）已完成并合入 `main`**：凭据自动填充 UI 与严格同源 WebView2 注入、真双栏分屏渲染与混合 WebView2 几何裁剪、离线剪藏批注与 AutoNotes FeaturePack (`notes.fpack/1`) 桥接、AutoLens 区域/结构采集与混合 BM25 + 向量 RRF 记忆引擎（46 MCP 工具，0 warnings）。

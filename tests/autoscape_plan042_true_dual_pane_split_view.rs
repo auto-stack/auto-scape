@@ -60,6 +60,9 @@ fn plan042_split_geometry_and_webview_pane_rects() {
             split_primary_is_webview: false,
             split_secondary_is_webview: false,
             split_ratio: 0.5,
+            fullscreen_active: false,
+            right_sidebar_dip: 0.0,
+            modal_overlay_open: false,
         };
         // Single-pane mode unchanged.
         let (popup, rects) = compute_webview_pane_rects([0, 88, 1040, 788], &base, 40);

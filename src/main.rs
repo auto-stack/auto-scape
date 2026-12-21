@@ -82,6 +82,7 @@ fn main() {
     let mut mcp_stdio = false;
     let mut mcp_port: Option<u16> = None;
     let mut startup_url: Option<String> = None;
+    let mut in_private = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, attached) = a
@@ -208,6 +209,8 @@ fn main() {
             "--startup-url" => {
                 startup_url = attached.map(str::to_owned).or_else(|| args.next());
             }
+            "--inprivate" => in_private = true,
+            "--new-window" => {}
             "--prep-only" => {
                 auto_ui_runtime::ui::ace_node_desktop::ensure_ui980_provider()
                     .expect("ui980 provider prep");
@@ -252,12 +255,20 @@ fn main() {
     };
     theme::set_dark_mode(dark);
 
-    let config_root = config_home
-        .or_else(autoscape_config_root)
-        .unwrap_or_else(|| {
-            eprintln!("auto-scape: cannot locate the profile. Set --config-home <dir>.");
-            std::process::exit(2);
-        });
+    let in_private_temp_dir = in_private.then(|| {
+        std::env::temp_dir().join(format!("autoscape-inprivate-{}", std::process::id()))
+    });
+    let config_root = if let Some(ref tmp) = in_private_temp_dir {
+        let _ = std::fs::create_dir_all(tmp);
+        tmp.clone()
+    } else {
+        config_home
+            .or_else(autoscape_config_root)
+            .unwrap_or_else(|| {
+                eprintln!("auto-scape: cannot locate the profile. Set --config-home <dir>.");
+                std::process::exit(2);
+            })
+    };
     let fixture_root = auto_scape::install_layout::resolve_fixture_root_precedence(
         fixture_root,
         std::env::var("ASE_M0_TEXT_ROOT").ok(),
@@ -268,7 +279,8 @@ fn main() {
             eprintln!("auto-scape: cannot locate the Gallery samples. Set --fixture-root <dir>.");
             std::process::exit(2);
         });
-    let mut host = AutoscapeHost::with_roots(fixture_root, config_root.clone());
+    let mut host = AutoscapeHost::with_roots(fixture_root, config_root.clone())
+        .with_in_private(in_private);
     if std::env::var("AUTO_UI_THEME").is_err() {
         let dark_from_settings = match host.settings().theme {
             auto_scape::settings_store::ThemeMode::Dark => true,
@@ -580,6 +592,9 @@ fn main() {
     json["cleanup_error"] = serde_json::json!(cleanup.as_ref().err());
     if let Some(path) = evidence_path {
         write_evidence(&path, &json);
+    }
+    if let Some(ref tmp) = in_private_temp_dir {
+        let _ = std::fs::remove_dir_all(tmp);
     }
     if cleanup.is_err() {
         std::process::exit(8);

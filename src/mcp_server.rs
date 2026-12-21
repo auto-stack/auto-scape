@@ -114,6 +114,7 @@ impl McpSession {
                 tool_def("history_query", "Query browsing history (optionally grouped by date bucket) or clear entries within a time range (hour/day/week/all).", json!({"type":"object","properties":{"context_id":{"type":"string"},"filter":{"type":"string"},"limit":{"type":"integer"},"grouped":{"type":"boolean"},"clear_range":{"type":"string","enum":["hour","day","week","all"]}}})),
                 tool_def("top_sites_manage", "List frecency-ranked homepage Top Sites or pin/unpin/dismiss/restore shortcuts.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","pin","unpin","dismiss","restore_hidden"]},"title":{"type":"string"},"address":{"type":"string"},"limit":{"type":"integer"}}})),
                 tool_def("settings_manage", "Read, update, or reset browser settings (API keys are ALWAYS redacted).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["get","update","reset"]},"patch":{"type":"object"}}})),
+                tool_def("window_manage", "Manage window fullscreen, InPrivate status, tab reorder/duplicate, and new-window launch args.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle_fullscreen","move_tab","duplicate_tab","new_window_args"]},"from":{"type":"integer"},"to":{"type":"integer"},"in_private":{"type":"boolean"},"url":{"type":"string"}}})),
             ]
         })
     }
@@ -1172,6 +1173,43 @@ impl McpSession {
                             other => return Err(format!("unknown settings action `{other}`")),
                         }
                         Ok(serde_json::to_value(ctx.host.redacted_settings()).unwrap_or(json!({})))
+                    })
+                    .and_then(|r| r)
+            }
+            "window_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        let extra_args = match action {
+                            "status" => Vec::new(),
+                            "toggle_fullscreen" => {
+                                ctx.host.toggle_fullscreen();
+                                Vec::new()
+                            }
+                            "move_tab" => {
+                                let from = args.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let to = args.get("to").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                ctx.host.move_tab(from, to)?;
+                                Vec::new()
+                            }
+                            "duplicate_tab" => {
+                                ctx.host.duplicate_active_tab()?;
+                                Vec::new()
+                            }
+                            "new_window_args" => {
+                                let priv_mode = args.get("in_private").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let url = args.get("url").and_then(|v| v.as_str());
+                                crate::browser_shell::AutoscapeHost::build_new_window_args(priv_mode, url)
+                            }
+                            other => return Err(format!("unknown window action `{other}`")),
+                        };
+                        Ok(json!({
+                            "in_private": ctx.host.is_in_private(),
+                            "fullscreen": ctx.host.is_fullscreen(),
+                            "tab_count": ctx.host.tabs().len(),
+                            "active_index": ctx.host.active_index(),
+                            "launch_args": extra_args,
+                        }))
                     })
                     .and_then(|r| r)
             }

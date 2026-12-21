@@ -193,6 +193,13 @@ struct SyncSnapshot {
     top_sites_hidden_count: i32,
     settings_core: SettingsCoreSyncRow,
     settings_ai: SettingsAiSyncRow,
+    window_chrome: WindowChromeSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowChromeSyncRow {
+    in_private: bool,
+    fullscreen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -989,6 +996,10 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 download_dir: r.download_dir,
             }
         },
+        window_chrome: WindowChromeSyncRow {
+            in_private: host.is_in_private(),
+            fullscreen: host.is_fullscreen(),
+        },
     }
 }
 
@@ -1673,6 +1684,17 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.window_chrome != snap.window_chrome) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncWindowChrome",
+                &[
+                    AceStateValue::Bool(snap.window_chrome.in_private),
+                    AceStateValue::Bool(snap.window_chrome.fullscreen),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2338,6 +2360,24 @@ impl AutoShellRuntime {
                 self.pending_setting_download_dir = None;
                 host.reset_settings_to_defaults()
             }
+            "new_window" => host.spawn_new_window(false, None).map(|_| ()),
+            "new_inprivate_window" => host.spawn_new_window(true, None).map(|_| ()),
+            "toggle_fullscreen" => {
+                let _ = host.toggle_fullscreen();
+                Ok(())
+            }
+            "next_tab" => {
+                host.cycle_tab(1);
+                Ok(())
+            }
+            "prev_tab" => {
+                host.cycle_tab(-1);
+                Ok(())
+            }
+            "move_tab_left" => host.move_active_tab_by(-1),
+            "move_tab_right" => host.move_active_tab_by(1),
+            "duplicate_active_tab" => host.duplicate_active_tab().map(|_| ()),
+            "detach_active_tab" => host.detach_active_tab_to_new_window().map(|_| ()),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

@@ -192,7 +192,17 @@ widget App {
         EditSettingNotesUrl(str),
         EditSettingDownloadDir(str),
         SaveSettings,
-        ResetSettings
+        ResetSettings,
+        NewWindow,
+        NewInPrivateWindow,
+        ToggleFullscreen,
+        NextTab,
+        PrevTab,
+        MoveTabLeft,
+        MoveTabRight,
+        DuplicateActiveTab,
+        DetachActiveTab,
+        SyncWindowChrome(bool, bool)
     }
 
     bind {
@@ -202,6 +212,13 @@ widget App {
         "Ctrl+L" -> .FocusAddress
         "Ctrl+H" -> .OpenHistory
         "Ctrl+," -> .OpenSettings
+        "F11" -> .ToggleFullscreen
+        "Ctrl+N" -> .NewWindow
+        "Ctrl+Shift+N" -> .NewInPrivateWindow
+        "Ctrl+PageDown" -> .NextTab
+        "Ctrl+PageUp" -> .PrevTab
+        "Ctrl+Shift+PageUp" -> .MoveTabLeft
+        "Ctrl+Shift+PageDown" -> .MoveTabRight
         "Ctrl+F" -> .OpenFind
         "Ctrl+R" -> .Refresh
         "Ctrl+P" -> .ExportPageDefault
@@ -351,6 +368,8 @@ widget App {
         var setting_ai_key_input str = ""
         var setting_notes_url str = "http://127.0.0.1:17819"
         var setting_download_dir str = ""
+        var in_private bool = false
+        var fullscreen bool = false
     }
 
     view {
@@ -1085,6 +1104,9 @@ widget App {
                 button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                if .in_private {
+                    text "无痕" { style: "px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-xs font-medium" }
+                }
                 button "⚙" { onclick: .OpenSettings, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
@@ -2243,6 +2265,46 @@ widget App {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "reset_settings"
             .setting_ai_key_input = ""
+        }
+        .NewWindow -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "new_window"
+        }
+        .NewInPrivateWindow -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "new_inprivate_window"
+        }
+        .ToggleFullscreen -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_fullscreen"
+        }
+        .NextTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "next_tab"
+        }
+        .PrevTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "prev_tab"
+        }
+        .MoveTabLeft -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "move_tab_left"
+        }
+        .MoveTabRight -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "move_tab_right"
+        }
+        .DuplicateActiveTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "duplicate_active_tab"
+        }
+        .DetachActiveTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "detach_active_tab"
+        }
+        .SyncWindowChrome(in_private bool, fullscreen bool) -> {
+            .in_private = in_private
+            .fullscreen = fullscreen
         }
     }
 }

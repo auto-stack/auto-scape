@@ -42,7 +42,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
-    CallDevToolsProtocolMethodCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
@@ -311,6 +311,11 @@ pub enum WebViewOutcome {
         result_json: String,
         error: String,
     },
+    /// PLAN-047: HTML5 video/element fullscreen state changed on a WebView2 tab.
+    FullScreenChanged {
+        tab_id: usize,
+        fullscreen: bool,
+    },
     ProcessFailed {
         tab_id: usize,
         env_generation: u64,
@@ -346,6 +351,44 @@ pub struct WebViewLayout {
     pub split_primary_is_webview: bool,
     pub split_secondary_is_webview: bool,
     pub split_ratio: f32,
+    pub fullscreen_active: bool,
+    pub right_sidebar_dip: f32,
+    pub modal_overlay_open: bool,
+}
+
+/// Pure testable bounds calculator for WebView2 content rect in client pixels.
+/// Handles HTML5 fullscreen `[0, 0, W, H]` and right-sidebar avoidance (Copilot/Vault/Clipper/Favorites).
+pub fn compute_bounds_from_client(
+    client_w: i32,
+    client_h: i32,
+    scale: f64,
+    layout: &WebViewLayout,
+) -> [i32; 4] {
+    if layout.fullscreen_active {
+        return [0, 0, client_w.max(1), client_h.max(1)];
+    }
+    let mut top_dip = 40.0 + 48.0; // tab strip + toolbar
+    if layout.show_favorites_bar && !layout.narrow {
+        top_dip += 29.0;
+    }
+    if layout.has_failure_banner {
+        top_dip += 36.0;
+    }
+    if layout.has_pending_banner {
+        top_dip += 32.0;
+    }
+    let bottom_dip = 26.0; // status bar
+    let base_right = if layout.favorites_panel_open {
+        224.0
+    } else {
+        0.0
+    };
+    let right_dip = layout.right_sidebar_dip.max(base_right) as f64;
+
+    let top = (top_dip * scale).round() as i32;
+    let bottom = (client_h - (bottom_dip * scale).round() as i32).max(top + 1);
+    let right = (client_w - (right_dip * scale).round() as i32).max(1);
+    [0, top, right, bottom]
 }
 
 /// Pure geometry solver for single-pane, dual-WebView2, and hybrid split view.
@@ -355,6 +398,10 @@ pub fn compute_webview_pane_rects(
     layout: &WebViewLayout,
     divider_px: i32,
 ) -> (Option<[i32; 4]>, Vec<(usize, [i32; 4])>) {
+    // Hide WebView2 host HWND while a centered modal overlay is open to prevent Z-order occlusion.
+    if layout.modal_overlay_open && !layout.fullscreen_active {
+        return (None, Vec::new());
+    }
     let w = (content_rect[2] - content_rect[0]).max(1);
     let h = (content_rect[3] - content_rect[1]).max(1);
     if !layout.split_active {
@@ -916,32 +963,12 @@ fn compute_bounds(hwnd: HWND, layout: &WebViewLayout) -> (RECT, f64, i32, i32) {
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let scale = dpi as f64 / 96.0;
-
-    let mut top_dip = 40.0 + 48.0; // tab strip + toolbar
-    if layout.show_favorites_bar && !layout.narrow {
-        top_dip += 29.0;
-    }
-    if layout.has_failure_banner {
-        top_dip += 36.0;
-    }
-    if layout.has_pending_banner {
-        top_dip += 32.0;
-    }
-    let bottom_dip = 26.0; // status bar
-    let right_dip = if layout.favorites_panel_open {
-        224.0
-    } else {
-        0.0
-    };
-
-    let top = (top_dip * scale).round() as i32;
-    let bottom = (client.bottom - (bottom_dip * scale).round() as i32).max(top + 1);
-    let right = (client.right - (right_dip * scale).round() as i32).max(1);
+    let b = compute_bounds_from_client(client.right, client.bottom, scale, layout);
     let rect = RECT {
-        left: 0,
-        top,
-        right,
-        bottom,
+        left: b[0],
+        top: b[1],
+        right: b[2],
+        bottom: b[3],
     };
     (rect, scale, client.right, client.bottom)
 }
@@ -1882,6 +1909,38 @@ unsafe fn configure_security_and_handlers(
                     title: None,
                     can_go_back: Some(can_go_back),
                     can_go_forward: Some(can_go_forward),
+                });
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
+    webview.add_ContainsFullScreenElementChanged(
+        &ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let mut fs_flag = BOOL(0);
+            wv.ContainsFullScreenElement(&mut fs_flag)?;
+            let fullscreen = fs_flag.as_bool();
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                };
+                if tab.closed {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                }
+                state.report.callbacks.push(json!({
+                    "event": "ContainsFullScreenElementChanged",
+                    "tab_id": tab_id,
+                    "fullscreen": fullscreen,
+                }));
+                state.outcomes.push_back(WebViewOutcome::FullScreenChanged {
+                    tab_id,
+                    fullscreen,
                 });
             });
             Ok(())

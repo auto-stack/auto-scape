@@ -982,6 +982,10 @@ pub struct AutoscapeHost {
     palette_open: bool,
     palette_query: String,
     palette_results: Vec<crate::workspace_ux::PaletteEntry>,
+    /// PLAN-047：无痕模式、全屏视频/窗口与多窗口状态。
+    in_private: bool,
+    fullscreen_active: bool,
+    fullscreen_tab_id: Option<usize>,
 }
 
 impl AutoscapeHost {
@@ -1292,8 +1296,12 @@ impl AutoscapeHost {
             palette_open: false,
             palette_query: String::new(),
             palette_results: Vec::new(),
+            in_private: false,
+            fullscreen_active: false,
+            fullscreen_tab_id: None,
         };
-        shell.apply_settings_runtime(&settings);
+        let has_settings_file = shell.settings_store.path().exists();
+        shell.apply_settings_runtime(&settings, has_settings_file);
         shell.new_gallery_tab();
         shell
     }
@@ -1336,6 +1344,106 @@ impl AutoscapeHost {
     pub fn with_custom_titlebar(mut self, enabled: bool) -> Self {
         self.custom_titlebar_override = Some(enabled);
         self
+    }
+
+    // ── PLAN-047: InPrivate Window, Fullscreen & Daily-Driver Tab/Window UX ──
+
+    pub fn with_in_private(mut self, in_private: bool) -> Self {
+        self.in_private = in_private;
+        self
+    }
+
+    pub fn is_in_private(&self) -> bool {
+        self.in_private
+    }
+
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen_active
+    }
+
+    pub fn set_fullscreen(&mut self, active: bool) {
+        self.fullscreen_active = active;
+        self.fullscreen_tab_id = if active {
+            Some(self.active_tab().id)
+        } else {
+            None
+        };
+    }
+
+    pub fn toggle_fullscreen(&mut self) -> bool {
+        let next = !self.fullscreen_active;
+        self.set_fullscreen(next);
+        next
+    }
+
+    pub fn cycle_tab(&mut self, delta: isize) {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let next = (self.active as isize + delta).rem_euclid(len as isize) as usize;
+        self.activate_tab_index(next);
+    }
+
+    pub fn move_active_tab_by(&mut self, delta: isize) -> Result<(), String> {
+        let len = self.tabs.len();
+        if len <= 1 {
+            return Ok(());
+        }
+        let target = (self.active as isize + delta).clamp(0, (len - 1) as isize) as usize;
+        if target == self.active {
+            return Ok(());
+        }
+        self.move_tab(self.active, target)
+    }
+
+    pub fn duplicate_active_tab(&mut self) -> Result<usize, String> {
+        let url = self
+            .active_tab()
+            .committed_address()
+            .unwrap_or(SHELL_ADDRESS_BLANK)
+            .to_string();
+        let idx = self.new_tab();
+        let _ = self.navigate(&url);
+        Ok(idx)
+    }
+
+    pub fn build_new_window_args(in_private: bool, startup_url: Option<&str>) -> Vec<String> {
+        let mut args = vec!["--new-window".to_string()];
+        if in_private {
+            args.push("--inprivate".to_string());
+        }
+        if let Some(url) = startup_url.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push("--startup-url".to_string());
+            args.push(url.to_string());
+        }
+        args
+    }
+
+    pub fn spawn_new_window(
+        &self,
+        in_private: bool,
+        startup_url: Option<&str>,
+    ) -> Result<u32, String> {
+        let exe = std::env::current_exe().map_err(|e| format!("locate executable: {e}"))?;
+        let args = Self::build_new_window_args(in_private, startup_url);
+        let child = std::process::Command::new(exe)
+            .args(&args)
+            .spawn()
+            .map_err(|e| format!("spawn new window: {e}"))?;
+        Ok(child.id())
+    }
+
+    pub fn detach_active_tab_to_new_window(&mut self) -> Result<u32, String> {
+        let url = self
+            .active_tab()
+            .committed_address()
+            .map(str::to_string);
+        let pid = self.spawn_new_window(self.in_private, url.as_deref())?;
+        if self.tabs.len() > 1 {
+            let _ = self.close_tab(self.active);
+        }
+        Ok(pid)
     }
 
     pub fn with_address_focused(mut self, focused: bool) -> Self {
@@ -2035,7 +2143,7 @@ impl AutoscapeHost {
                         &title,
                         "selection_lookup",
                         &format!("{selection}\n{}", res.translated_text),
-                        false,
+                        self.in_private,
                     );
                 }
                 return Ok(res);
@@ -2425,7 +2533,7 @@ impl AutoscapeHost {
             &title,
             &snap.kernel,
             &body,
-            false,
+            self.in_private,
             crate::hybrid_memory::MemorySourceKind::Clip,
         );
         self.clipper_status = format!("已离线剪藏 {}", rec.clip_id);
@@ -2561,7 +2669,7 @@ impl AutoscapeHost {
             &format!("AutoLens: {}", snap.title),
             "autolens",
             &format!("{} {}", snap.summary, note),
-            false,
+            self.in_private,
             crate::hybrid_memory::MemorySourceKind::LensRegion,
         );
         if let Some(cred) = sync_cred {
@@ -2923,6 +3031,13 @@ impl AutoscapeHost {
                 self.new_gallery_tab();
                 Ok(())
             }
+            "cmd:new_window" => self.spawn_new_window(false, None).map(|_| ()),
+            "cmd:new_inprivate_window" => self.spawn_new_window(true, None).map(|_| ()),
+            "cmd:toggle_fullscreen" => {
+                let _ = self.toggle_fullscreen();
+                Ok(())
+            }
+            "cmd:duplicate_tab" => self.duplicate_active_tab().map(|_| ()),
             "cmd:toggle_split" => self.toggle_split_view().map(|_| ()),
             "cmd:swap_split" => {
                 self.swap_split_panes();
@@ -3567,7 +3682,8 @@ impl AutoscapeHost {
     }
 
     pub fn set_search_engine(&mut self, engine: crate::daily_browsing::SearchEngine) {
-        self.search_engine = engine;
+        self.search_engine = engine.clone();
+        self.settings.default_search_engine = engine.key().to_string();
         if let Err(err) = self.search_store.save(&self.search_engine) {
             self.errors.push(format!("search engine save: {err}"));
         }
@@ -4114,6 +4230,10 @@ impl AutoscapeHost {
         }
         if self.devtools_panel_open {
             self.close_devtools_panel();
+            return true;
+        }
+        if self.fullscreen_active {
+            self.set_fullscreen(false);
             return true;
         }
         false
@@ -6360,17 +6480,35 @@ impl AutoscapeHost {
             return;
         }
         let commands = std::mem::take(&mut self.webview_commands);
+        let right_sidebar_dip: f32 = if self.clipper_panel_open {
+            388.0
+        } else if self.vault_panel_open {
+            368.0
+        } else if self.copilot_open {
+            328.0
+        } else if self.favorites_panel_open {
+            224.0
+        } else {
+            0.0
+        };
+        let modal_overlay_open = self.palette_open
+            || self.task_manager_open
+            || self.proxy_panel_open
+            || self.extensions_panel_open
+            || self.devtools_panel_open
+            || self.browsing_panel
+            || self.site_permission_panel;
         let layout = crate::webview_probe::WebViewLayout {
             active_tab_id: active_tab.id,
             active_is_webview,
             permission_tab,
             narrow,
-            show_favorites_bar: self.show_favorites_bar,
-            favorites_panel_open: self.favorites_panel_open,
+            show_favorites_bar: self.show_favorites_bar && !self.fullscreen_active,
+            favorites_panel_open: self.favorites_panel_open && !self.fullscreen_active,
             open_menu: self.open_menu.is_some(),
             find_open: self.find_state.open,
-            has_failure_banner: active_tab.failure.is_some(),
-            has_pending_banner: active_tab.pending.is_some(),
+            has_failure_banner: active_tab.failure.is_some() && !self.fullscreen_active,
+            has_pending_banner: active_tab.pending.is_some() && !self.fullscreen_active,
             tab_strip_drag_left_dip: drag_left_dip,
             split_active,
             split_primary_tab_id,
@@ -6378,6 +6516,9 @@ impl AutoscapeHost {
             split_primary_is_webview,
             split_secondary_is_webview,
             split_ratio: self.split_view.ratio,
+            fullscreen_active: self.fullscreen_active,
+            right_sidebar_dip,
+            modal_overlay_open,
         };
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         for outcome in outcomes {
@@ -7008,6 +7149,15 @@ impl AutoscapeHost {
                         },
                     );
                 }
+                crate::webview_probe::WebViewOutcome::FullScreenChanged {
+                    tab_id,
+                    fullscreen,
+                } => {
+                    if self.active_tab().id == tab_id || (!fullscreen && self.fullscreen_tab_id == Some(tab_id)) {
+                        self.fullscreen_active = fullscreen;
+                        self.fullscreen_tab_id = fullscreen.then_some(tab_id);
+                    }
+                }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
                     self.site_permission_error = format!("站点权限错误：{error}");
                 }
@@ -7266,6 +7416,9 @@ impl AutoscapeHost {
     }
 
     fn mark_user_browsed_and_checkpoint(&mut self) {
+        if self.in_private {
+            return;
+        }
         self.has_user_browsed = true;
         self.recovery_candidate = None;
         self.publish_session_checkpoint(false);
@@ -7312,6 +7465,9 @@ impl AutoscapeHost {
         title: &str,
         address: &str,
     ) {
+        if self.in_private {
+            return;
+        }
         let visited_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -7613,7 +7769,11 @@ impl AutoscapeHost {
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Settings))
     }
 
-    fn apply_settings_runtime(&mut self, next: &crate::settings_store::BrowserSettings) {
+    fn apply_settings_runtime(
+        &mut self,
+        next: &crate::settings_store::BrowserSettings,
+        apply_search_engine: bool,
+    ) {
         self.privacy_shield.enabled = next.privacy_shield_enabled;
         self.privacy_shield.https_only = if next.https_only {
             crate::privacy_shield::HttpsOnlyMode::UpgradeWithFallback
@@ -7634,7 +7794,7 @@ impl AutoscapeHost {
         {
             self.notes_fp_url = next.notes_fp_url.trim().to_string();
         }
-        if !next.default_search_engine.trim().is_empty() {
+        if apply_search_engine && !next.default_search_engine.trim().is_empty() {
             if let Some(engine) =
                 crate::daily_browsing::SearchEngine::from_preset(&next.default_search_engine)
             {
@@ -7663,7 +7823,8 @@ impl AutoscapeHost {
             .save(&next)
             .map_err(|e| format!("save settings: {e}"))?;
         self.settings = next.clone();
-        self.apply_settings_runtime(&next);
+        self.apply_settings_runtime(&next, true);
+        let _ = self.search_store.save(&self.search_engine);
         self.settings_status = "已保存并生效".into();
         Ok(())
     }
