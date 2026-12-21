@@ -316,6 +316,21 @@ pub enum WebViewOutcome {
         tab_id: usize,
         fullscreen: bool,
     },
+    /// PLAN-048: User triggered a custom AutoScape selection context-menu item.
+    ContextSelectionAction {
+        tab_id: usize,
+        action: String,
+        selection_text: String,
+        page_url: String,
+        page_title: String,
+    },
+    /// PLAN-048: Post-navigation login/OTP form probe detected visible fields (values never read).
+    LoginFormDetected {
+        tab_id: usize,
+        origin: String,
+        password_inputs: usize,
+        otp_inputs: usize,
+    },
     ProcessFailed {
         tab_id: usize,
         env_generation: u64,
@@ -2156,7 +2171,7 @@ unsafe fn configure_security_and_handlers(
             let mut nav_id = 0u64;
             let _ = args.NavigationId(&mut nav_id);
 
-            let (url, title, can_go_back, can_go_forward) = if let Some(wv) = sender {
+            let (url, title, can_go_back, can_go_forward) = if let Some(ref wv) = sender {
                 let mut uri_pw = PWSTR::null();
                 let _ = wv.Source(&mut uri_pw);
                 let u = take_pwstr(uri_pw);
@@ -2174,6 +2189,7 @@ unsafe fn configure_security_and_handlers(
                 (String::new(), String::new(), false, false)
             };
 
+            let mut committed_probe_url: Option<String> = None;
             with_probe(|state| {
                 let Some(tab) = state.tabs.get_mut(&tab_id) else {
                     state.report.dropped_late_callbacks += 1;
@@ -2221,6 +2237,9 @@ unsafe fn configure_security_and_handlers(
                     };
                     tab.can_go_back = can_go_back;
                     tab.can_go_forward = can_go_forward;
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        committed_probe_url = Some(url.clone());
+                    }
                     state.report.callbacks.push(json!({
                         "event": "NavigationCompleted",
                         "tab_id": tab_id,
@@ -2281,6 +2300,56 @@ unsafe fn configure_security_and_handlers(
                     }
                 }
             });
+            // PLAN-048: asynchronously probe for visible password/OTP inputs (values never read).
+            if let (Some(probe_url), Some(wv)) = (committed_probe_url, sender) {
+                let probe_script =
+                    HSTRING::from(crate::credential_vault::build_login_form_probe_script());
+                let fallback_origin = probe_url;
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                    move |err, result_json| {
+                        if err.is_err() {
+                            return Ok(());
+                        }
+                        let parsed = serde_json::from_str::<serde_json::Value>(&result_json)
+                            .ok()
+                            .and_then(|v| {
+                                if let Some(s) = v.as_str() {
+                                    serde_json::from_str::<serde_json::Value>(s).ok()
+                                } else {
+                                    Some(v)
+                                }
+                            });
+                        if let Some(v) = parsed {
+                            let pw = v
+                                .get("password_inputs")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as usize;
+                            let otp = v
+                                .get("otp_inputs")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(0) as usize;
+                            if pw > 0 || otp > 0 {
+                                let origin = v
+                                    .get("origin")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or(&fallback_origin)
+                                    .to_string();
+                                with_probe(|state| {
+                                    state.outcomes.push_back(WebViewOutcome::LoginFormDetected {
+                                        tab_id,
+                                        origin,
+                                        password_inputs: pw,
+                                        otp_inputs: otp,
+                                    });
+                                });
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = wv.ExecuteScript(PCWSTR::from_raw(probe_script.as_ptr()), &handler);
+            }
             Ok(())
         })),
         &mut token,
@@ -2349,17 +2418,43 @@ unsafe fn configure_security_and_handlers(
                 let target = args.ContextMenuTarget()?;
                 let mut has_link = BOOL(0);
                 target.HasLinkUri(&mut has_link)?;
-                if !has_link.as_bool() {
-                    return Ok(());
-                }
-                let mut uri_pw = PWSTR::null();
-                target.LinkUri(&mut uri_pw)?;
-                let link_uri = take_pwstr(uri_pw);
-                let scheme = link_uri
-                    .split_once(':')
-                    .map(|(s, _)| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                if !matches!(scheme.as_str(), "http" | "https") {
+                let valid_link_uri = if has_link.as_bool() {
+                    let mut uri_pw = PWSTR::null();
+                    target.LinkUri(&mut uri_pw)?;
+                    let link_uri = take_pwstr(uri_pw);
+                    let scheme = link_uri
+                        .split_once(':')
+                        .map(|(s, _)| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if matches!(scheme.as_str(), "http" | "https") {
+                        Some(link_uri)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut has_selection = BOOL(0);
+                let _ = target.HasSelection(&mut has_selection);
+                let selection_text = if has_selection.as_bool() {
+                    let mut sel_pw = PWSTR::null();
+                    if target.SelectionText(&mut sel_pw).is_ok() {
+                        let s = take_pwstr(sel_pw);
+                        let trimmed = s.trim().to_string();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if valid_link_uri.is_none() && selection_text.is_none() {
                     return Ok(());
                 }
                 let Some(env) = with_probe(|state| state.env.clone()).flatten() else {
@@ -2368,59 +2463,131 @@ unsafe fn configure_security_and_handlers(
                 let Ok(env9) = env.cast::<ICoreWebView2Environment9>() else {
                     return Ok(());
                 };
-                let label = HSTRING::from("在新标签页中打开链接");
-                let Ok(item) = env9.CreateContextMenuItem(
-                    PCWSTR::from_raw(label.as_ptr()),
-                    None::<&IStream>,
-                    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
-                ) else {
-                    return Ok(());
-                };
-                let link_for_click = link_uri.clone();
-                let mut item_token = 0i64;
-                item.add_CustomItemSelected(
-                    &CustomItemSelectedEventHandler::create(Box::new(move |_s, _a| {
-                        let url = link_for_click.clone();
-                        with_probe(|state| {
-                            let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
-                            state.report.callbacks.push(json!({
-                                "event": "ContextMenuOpenNewTab",
-                                "tab_id": tab_id,
-                                "generation": generation,
-                                "uri": url,
-                            }));
-                            state.outcomes.push_back(WebViewOutcome::OpenNewTab {
-                                opener_tab_id: tab_id,
-                                url,
-                            });
-                        });
-                        Ok(())
-                    })),
-                    &mut item_token,
-                )?;
                 let items = args.MenuItems()?;
-                let mut count = 0u32;
-                items.Count(&mut count)?;
-                for idx in (0..count).rev() {
-                    if let Ok(existing) = items.GetValueAtIndex(idx) {
-                        let mut name_pw = PWSTR::null();
-                        if existing.Name(&mut name_pw).is_ok() {
-                            let name = take_pwstr(name_pw);
-                            if name == "openLinkInNewWindow" {
-                                let _ = items.RemoveValueAtIndex(idx);
+                let mut insert_at = 0u32;
+
+                if let Some(link_uri) = valid_link_uri.clone() {
+                    let label = HSTRING::from("在新标签页中打开链接");
+                    if let Ok(item) = env9.CreateContextMenuItem(
+                        PCWSTR::from_raw(label.as_ptr()),
+                        None::<&IStream>,
+                        COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                    ) {
+                        let link_for_click = link_uri.clone();
+                        let mut item_token = 0i64;
+                        item.add_CustomItemSelected(
+                            &CustomItemSelectedEventHandler::create(Box::new(move |_s, _a| {
+                                let url = link_for_click.clone();
+                                with_probe(|state| {
+                                    let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                                    state.report.callbacks.push(json!({
+                                        "event": "ContextMenuOpenNewTab",
+                                        "tab_id": tab_id,
+                                        "generation": generation,
+                                        "uri": url,
+                                    }));
+                                    state.outcomes.push_back(WebViewOutcome::OpenNewTab {
+                                        opener_tab_id: tab_id,
+                                        url,
+                                    });
+                                });
+                                Ok(())
+                            })),
+                            &mut item_token,
+                        )?;
+                        let mut count = 0u32;
+                        items.Count(&mut count)?;
+                        for idx in (0..count).rev() {
+                            if let Ok(existing) = items.GetValueAtIndex(idx) {
+                                let mut name_pw = PWSTR::null();
+                                if existing.Name(&mut name_pw).is_ok() {
+                                    let name = take_pwstr(name_pw);
+                                    if name == "openLinkInNewWindow" {
+                                        let _ = items.RemoveValueAtIndex(idx);
+                                    }
+                                }
+                            }
+                        }
+                        items.InsertValueAtIndex(insert_at, &item)?;
+                        insert_at += 1;
+                    }
+                }
+
+                // PLAN-048: inject AutoScape selection actions (translate / clip+highlight / AutoLens).
+                let mut injected_selection_items = 0u32;
+                if let Some(sel_text) = selection_text.as_ref() {
+                    let (page_url, page_title) = with_probe(|state| {
+                        state
+                            .tabs
+                            .get(&tab_id)
+                            .map(|t| (t.current_url.clone(), t.title.clone()))
+                            .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                    let specs = [
+                        ("划词翻译 (AutoScape)", "translate"),
+                        ("高亮批注并剪藏 (AutoScape)", "clip_highlight"),
+                        ("AutoLens 采集选区 (AutoScape)", "lens_capture"),
+                    ];
+                    for (label_str, action_str) in specs {
+                        let label = HSTRING::from(label_str);
+                        if let Ok(item) = env9.CreateContextMenuItem(
+                            PCWSTR::from_raw(label.as_ptr()),
+                            None::<&IStream>,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                        ) {
+                            let sel_clone = sel_text.clone();
+                            let url_clone = page_url.clone();
+                            let title_clone = page_title.clone();
+                            let action_owned = action_str.to_string();
+                            let mut item_token = 0i64;
+                            let _ = item.add_CustomItemSelected(
+                                &CustomItemSelectedEventHandler::create(Box::new(move |_s, _a| {
+                                    let action = action_owned.clone();
+                                    let sel = sel_clone.clone();
+                                    let p_url = url_clone.clone();
+                                    let p_title = title_clone.clone();
+                                    with_probe(|state| {
+                                        let generation =
+                                            state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                                        state.report.callbacks.push(json!({
+                                            "event": "ContextMenuSelectionAction",
+                                            "tab_id": tab_id,
+                                            "generation": generation,
+                                            "action": action,
+                                            "selection_len": sel.len(),
+                                        }));
+                                        state.outcomes.push_back(
+                                            WebViewOutcome::ContextSelectionAction {
+                                                tab_id,
+                                                action,
+                                                selection_text: sel,
+                                                page_url: p_url,
+                                                page_title: p_title,
+                                            },
+                                        );
+                                    });
+                                    Ok(())
+                                })),
+                                &mut item_token,
+                            );
+                            if items.InsertValueAtIndex(insert_at, &item).is_ok() {
+                                insert_at += 1;
+                                injected_selection_items += 1;
                             }
                         }
                     }
                 }
-                items.InsertValueAtIndex(0, &item)?;
+
                 with_probe(|state| {
                     let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
                     state.report.callbacks.push(json!({
                         "event": "ContextMenuRequested",
                         "tab_id": tab_id,
                         "generation": generation,
-                        "link_uri": link_uri,
-                        "injected_open_new_tab": true,
+                        "link_uri": valid_link_uri,
+                        "injected_open_new_tab": valid_link_uri.is_some(),
+                        "injected_selection_items": injected_selection_items,
                     }));
                 });
                 Ok(())

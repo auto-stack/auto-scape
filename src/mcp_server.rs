@@ -115,6 +115,7 @@ impl McpSession {
                 tool_def("top_sites_manage", "List frecency-ranked homepage Top Sites or pin/unpin/dismiss/restore shortcuts.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","pin","unpin","dismiss","restore_hidden"]},"title":{"type":"string"},"address":{"type":"string"},"limit":{"type":"integer"}}})),
                 tool_def("settings_manage", "Read, update, or reset browser settings (API keys are ALWAYS redacted).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["get","update","reset"]},"patch":{"type":"object"}}})),
                 tool_def("window_manage", "Manage window fullscreen, InPrivate status, tab reorder/duplicate, and new-window launch args.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle_fullscreen","move_tab","duplicate_tab","new_window_args"]},"from":{"type":"integer"},"to":{"type":"integer"},"in_private":{"type":"boolean"},"url":{"type":"string"}}})),
+                tool_def("page_live_action", "Invoke live web-page loops: selection translate/clip+highlight/AutoLens capture, login prompt status/fill/dismiss, and redacted embedding provider status.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["selection_translate","selection_clip_highlight","selection_lens_capture","login_prompt_status","login_prompt_fill","login_prompt_dismiss","embedding_status"]},"selection_text":{"type":"string"},"page_url":{"type":"string"},"page_title":{"type":"string"}}})),
             ]
         })
     }
@@ -1168,6 +1169,12 @@ impl McpSession {
                                 if let Some(k) = patch.get("ai_api_key").and_then(|v| v.as_str()) {
                                     next.ai.api_key = k.to_string();
                                 }
+                                if let Some(u) = patch.get("embedding_url").and_then(|v| v.as_str()) {
+                                    next.ai.embedding_url = u.to_string();
+                                }
+                                if let Some(m) = patch.get("embedding_model").and_then(|v| v.as_str()) {
+                                    next.ai.embedding_model = m.to_string();
+                                }
                                 ctx.host.apply_and_save_settings(next)?;
                             }
                             other => return Err(format!("unknown settings action `{other}`")),
@@ -1210,6 +1217,78 @@ impl McpSession {
                             "active_index": ctx.host.active_index(),
                             "launch_args": extra_args,
                         }))
+                    })
+                    .and_then(|r| r)
+            }
+            "page_live_action" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("login_prompt_status");
+                let sel_text = args.get("selection_text").and_then(|v| v.as_str()).unwrap_or("");
+                let page_url = args.get("page_url").and_then(|v| v.as_str()).unwrap_or("");
+                let page_title = args.get("page_title").and_then(|v| v.as_str()).unwrap_or("");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "selection_translate" => {
+                                let out = ctx.host.handle_context_selection_action(
+                                    "translate",
+                                    sel_text,
+                                    page_url,
+                                    page_title,
+                                )?;
+                                Ok(json!({ "ok": true, "action": action, "result": out }))
+                            }
+                            "selection_clip_highlight" => {
+                                let clip_id = ctx.host.handle_context_selection_action(
+                                    "clip_highlight",
+                                    sel_text,
+                                    page_url,
+                                    page_title,
+                                )?;
+                                Ok(json!({ "ok": true, "action": action, "clip_id": clip_id }))
+                            }
+                            "selection_lens_capture" => {
+                                let summary = ctx.host.handle_context_selection_action(
+                                    "lens_capture",
+                                    sel_text,
+                                    page_url,
+                                    page_title,
+                                )?;
+                                Ok(json!({ "ok": true, "action": action, "summary": summary }))
+                            }
+                            "login_prompt_status" => Ok(json!({
+                                "visible": ctx.host.login_prompt_visible(),
+                                "origin": ctx.host.login_prompt_origin(),
+                                "password_inputs": ctx.host.login_prompt_password_inputs(),
+                                "otp_inputs": ctx.host.login_prompt_otp_inputs(),
+                                "matched_count": ctx.host.login_prompt_matched_count(),
+                                "vault_locked": !ctx.host.vault().is_unlocked(),
+                            })),
+                            "login_prompt_fill" => {
+                                let outcome = ctx.host.login_prompt_fill_or_open_vault()?;
+                                Ok(json!({
+                                    "ok": true,
+                                    "outcome": outcome,
+                                    "visible": ctx.host.login_prompt_visible(),
+                                }))
+                            }
+                            "login_prompt_dismiss" => {
+                                ctx.host.dismiss_login_prompt();
+                                Ok(json!({
+                                    "ok": true,
+                                    "visible": ctx.host.login_prompt_visible(),
+                                }))
+                            }
+                            "embedding_status" => {
+                                let cfg = ctx.host.page_memory().embedding_config();
+                                Ok(json!({
+                                    "configured": cfg.is_some(),
+                                    "endpoint_url": cfg.map(|c| c.endpoint_url.as_str()).unwrap_or(""),
+                                    "model": cfg.map(|c| c.model.as_str()).unwrap_or("local_semantic_128"),
+                                    "last_backend": ctx.host.page_memory().last_embedding_backend(),
+                                }))
+                            }
+                            other => Err(format!("unknown page_live_action `{other}`")),
+                        }
                     })
                     .and_then(|r| r)
             }

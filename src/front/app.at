@@ -202,7 +202,10 @@ widget App {
         MoveTabRight,
         DuplicateActiveTab,
         DetachActiveTab,
-        SyncWindowChrome(bool, bool)
+        SyncWindowChrome(bool, bool),
+        LoginPromptFill,
+        LoginPromptDismiss,
+        SyncLoginPrompt(bool, str, int, bool)
     }
 
     bind {
@@ -370,6 +373,10 @@ widget App {
         var setting_download_dir str = ""
         var in_private bool = false
         var fullscreen bool = false
+        var login_prompt_visible bool = false
+        var login_prompt_origin str = ""
+        var login_prompt_matched int = 0
+        var login_prompt_locked bool = true
     }
 
     view {
@@ -1104,6 +1111,21 @@ widget App {
                 button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                if .login_prompt_visible {
+                    row (style: "items-center gap-1 px-1.5 rounded bg-secondary text-secondary-foreground text-xs") {
+                        text f"登录表单 ${.login_prompt_origin}" { style: "text-xs font-medium" }
+                        if .login_prompt_locked {
+                            button "解锁填充" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        }
+                        if !.login_prompt_locked && .login_prompt_matched > 0 {
+                            button f"一键填充(${.login_prompt_matched})" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        }
+                        if !.login_prompt_locked && .login_prompt_matched == 0 {
+                            button "保存凭据" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        }
+                        button "×" { onclick: .LoginPromptDismiss, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                    }
+                }
                 if .in_private {
                     text "无痕" { style: "px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-xs font-medium" }
                 }
@@ -2305,6 +2327,20 @@ widget App {
         .SyncWindowChrome(in_private bool, fullscreen bool) -> {
             .in_private = in_private
             .fullscreen = fullscreen
+        }
+        .LoginPromptFill -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "login_prompt_fill"
+        }
+        .LoginPromptDismiss -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "login_prompt_dismiss"
+        }
+        .SyncLoginPrompt(visible bool, origin str, matched int, locked bool) -> {
+            .login_prompt_visible = visible
+            .login_prompt_origin = origin
+            .login_prompt_matched = matched
+            .login_prompt_locked = locked
         }
     }
 }

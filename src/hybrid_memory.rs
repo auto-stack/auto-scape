@@ -10,8 +10,6 @@
 use crate::page_memory::tokenize_multilingual;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub const EMBEDDING_DIM: usize = 128;
@@ -152,44 +150,43 @@ impl EmbeddingProviderConfig {
     }
 
     fn try_remote_embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        let rest = self
-            .endpoint_url
-            .strip_prefix("http://")
-            .ok_or_else(|| "remote embedding fallback: only http:// supported offline".to_string())?;
-        let (host_port, path) = match rest.split_once('/') {
-            Some((hp, p)) => (hp, format!("/{p}")),
-            None => (rest, "/v1/embeddings".to_string()),
+        let base = self.endpoint_url.trim().trim_end_matches('/');
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err("remote embedding fallback: only http:// or https:// supported".to_string());
+        }
+        let url = if base.ends_with("/embeddings") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/embeddings")
+        } else {
+            format!("{base}/v1/embeddings")
         };
-        let addr = host_port
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())?
-            .next()
-            .ok_or_else(|| "no socket address".to_string())?;
         let timeout = Duration::from_millis(self.timeout_ms.max(200));
-        let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("embedding client build: {e}"))?;
 
         let payload = serde_json::json!({
             "model": self.model,
             "input": text,
-        })
-        .to_string();
-        let auth_hdr = match &self.api_key {
-            Some(k) if !k.is_empty() => format!("Authorization: Bearer {k}\r\n"),
-            _ => String::new(),
-        };
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host_port}\r\n{auth_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-            payload.len()
-        );
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
-        let (_, body) = resp
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| "malformed response".to_string())?;
-        let val: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        });
+        let mut req = client.post(&url).json(&payload);
+        if let Some(k) = &self.api_key {
+            let trimmed = k.trim();
+            if !trimmed.is_empty() {
+                req = req.bearer_auth(trimmed);
+            }
+        }
+        let resp = req
+            .send()
+            .map_err(|e| format!("embedding request: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("embedding HTTP {}", resp.status()));
+        }
+        let val: serde_json::Value = resp
+            .json()
+            .map_err(|e| format!("embedding json: {e}"))?;
         let arr = val
             .get("data")
             .and_then(|d| d.get(0))

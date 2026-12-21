@@ -194,6 +194,15 @@ struct SyncSnapshot {
     settings_core: SettingsCoreSyncRow,
     settings_ai: SettingsAiSyncRow,
     window_chrome: WindowChromeSyncRow,
+    login_prompt: LoginPromptSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoginPromptSyncRow {
+    visible: bool,
+    origin: String,
+    matched_count: i32,
+    vault_locked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1000,6 +1009,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             in_private: host.is_in_private(),
             fullscreen: host.is_fullscreen(),
         },
+        login_prompt: LoginPromptSyncRow {
+            visible: host.login_prompt_visible(),
+            origin: host.login_prompt_origin().to_string(),
+            matched_count: host.login_prompt_matched_count() as i32,
+            vault_locked: !host.vault().is_unlocked(),
+        },
     }
 }
 
@@ -1695,6 +1710,19 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.login_prompt != snap.login_prompt) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncLoginPrompt",
+                &[
+                    AceStateValue::Bool(snap.login_prompt.visible),
+                    AceStateValue::Str(snap.login_prompt.origin.clone()),
+                    AceStateValue::Int(snap.login_prompt.matched_count),
+                    AceStateValue::Bool(snap.login_prompt.vault_locked),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2378,6 +2406,11 @@ impl AutoShellRuntime {
             "move_tab_right" => host.move_active_tab_by(1),
             "duplicate_active_tab" => host.duplicate_active_tab().map(|_| ()),
             "detach_active_tab" => host.detach_active_tab_to_new_window().map(|_| ()),
+            "login_prompt_fill" => host.login_prompt_fill_or_open_vault().map(|_| ()),
+            "login_prompt_dismiss" => {
+                host.dismiss_login_prompt();
+                Ok(())
+            }
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

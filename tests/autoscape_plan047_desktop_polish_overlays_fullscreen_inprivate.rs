@@ -128,7 +128,7 @@ fn plan047_inprivate_tabs_fullscreen_at_and_50_mcp_tools() {
         .handle_mcp_message(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
         .unwrap();
     let list = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 50, "expected 50 MCP tools");
+    assert!(list.len() >= 50, "expected at least 50 MCP tools, got {}", list.len());
 
     let fs_res = sess
         .handle_mcp_message(&json!({

@@ -986,6 +986,12 @@ pub struct AutoscapeHost {
     in_private: bool,
     fullscreen_active: bool,
     fullscreen_tab_id: Option<usize>,
+    /// PLAN-048：导航后登录表单自动检测与状态栏快捷填充/保存提示状态。
+    login_prompt_visible: bool,
+    login_prompt_origin: String,
+    login_prompt_password_inputs: usize,
+    login_prompt_otp_inputs: usize,
+    login_prompt_matched_count: usize,
 }
 
 impl AutoscapeHost {
@@ -1299,6 +1305,11 @@ impl AutoscapeHost {
             in_private: false,
             fullscreen_active: false,
             fullscreen_tab_id: None,
+            login_prompt_visible: false,
+            login_prompt_origin: String::new(),
+            login_prompt_password_inputs: 0,
+            login_prompt_otp_inputs: 0,
+            login_prompt_matched_count: 0,
         };
         let has_settings_file = shell.settings_store.path().exists();
         shell.apply_settings_runtime(&settings, has_settings_file);
@@ -2121,7 +2132,8 @@ impl AutoscapeHost {
             .unwrap_or("about:blank")
             .to_string();
         let title = format!("划词: {}", self.active_tab().title());
-        let mem = save_to_memory.then_some(&mut self.page_memory);
+        let effective_save = save_to_memory && !self.in_private;
+        let mem = effective_save.then_some(&mut self.page_memory);
         if !self.settings.ai.base_url.trim().is_empty() {
             let remote = crate::bilingual_translate::OpenAiCompatibleTranslator {
                 base_url: self.settings.ai.base_url.clone(),
@@ -2137,7 +2149,7 @@ impl AutoscapeHost {
                 &remote,
                 None,
             ) {
-                if save_to_memory {
+                if effective_save {
                     let _ = self.page_memory.index_document(
                         &url,
                         &title,
@@ -2158,6 +2170,193 @@ impl AutoscapeHost {
             &provider,
             mem,
         )
+    }
+
+    // ── PLAN-048: WebView2 Selection Context Menu & Login Form Prompt Loop ──
+
+    pub fn handle_context_selection_action(
+        &mut self,
+        action: &str,
+        selection_text: &str,
+        page_url: &str,
+        page_title: &str,
+    ) -> Result<String, String> {
+        let text = selection_text.trim();
+        if text.is_empty() {
+            return Err("selection text is empty".into());
+        }
+        let fallback_url = self.active_tab_url_string();
+        let effective_url = if page_url.trim().is_empty() {
+            if fallback_url.trim().is_empty() {
+                "about:blank"
+            } else {
+                fallback_url.as_str()
+            }
+        } else {
+            page_url.trim()
+        };
+        let fallback_title = self.active_tab().title().to_string();
+        let effective_title = if page_title.trim().is_empty() {
+            if fallback_title.trim().is_empty() {
+                effective_url
+            } else {
+                fallback_title.as_str()
+            }
+        } else {
+            page_title.trim()
+        };
+
+        match action {
+            "translate" => {
+                let res = self.translate_selection_and_save(text, !self.in_private)?;
+                let preview: String = res.translated_text.chars().take(120).collect();
+                self.bilingual_status = format!("划词译文: {preview}");
+                self.copilot_response = res.translated_text.clone();
+                Ok(res.translated_text)
+            }
+            "clip_highlight" => {
+                let existing_id = self
+                    .clipper
+                    .list_clips(None)
+                    .into_iter()
+                    .find(|c| c.url == effective_url)
+                    .map(|c| c.clip_id);
+                let clip_id = if let Some(id) = existing_id {
+                    id
+                } else {
+                    let rec = self.clipper.clip_page(
+                        effective_url,
+                        effective_title,
+                        "",
+                        text,
+                        vec!["selection".into()],
+                    )?;
+                    let _ = self.page_memory.index_typed_document(
+                        effective_url,
+                        effective_title,
+                        "selection_clip",
+                        text,
+                        self.in_private,
+                        crate::hybrid_memory::MemorySourceKind::Clip,
+                    );
+                    rec.clip_id
+                };
+                let hl = self.add_highlight_to_clip(&clip_id, text, "右键划词批注", "yellow")?;
+                let _ = self.page_memory.index_typed_document(
+                    effective_url,
+                    effective_title,
+                    "selection_highlight",
+                    &format!("{text}\n{}", hl.note),
+                    self.in_private,
+                    crate::hybrid_memory::MemorySourceKind::Highlight,
+                );
+                self.clipper_status = format!("已高亮并剪藏 {clip_id}");
+                Ok(clip_id)
+            }
+            "lens_capture" => {
+                let snap =
+                    crate::autolens::extract_lens_context(effective_url, effective_title, text);
+                let kw = snap.keywords.join(", ");
+                let body = format!("{}\n{}", snap.summary, kw);
+                let _ = self.page_memory.index_typed_document(
+                    effective_url,
+                    effective_title,
+                    "lens_selection",
+                    &body,
+                    self.in_private,
+                    crate::hybrid_memory::MemorySourceKind::LensRegion,
+                );
+                let summary = format!(
+                    "AutoLens 已采集选区 {} (关键词: {})",
+                    snap.capture_id,
+                    if kw.is_empty() { "无" } else { kw.as_str() }
+                );
+                self.clipper_status = summary.clone();
+                self.copilot_response = summary.clone();
+                Ok(summary)
+            }
+            other => Err(format!("unknown selection action `{other}`")),
+        }
+    }
+
+    pub fn login_prompt_visible(&self) -> bool {
+        self.login_prompt_visible
+    }
+
+    pub fn login_prompt_origin(&self) -> &str {
+        &self.login_prompt_origin
+    }
+
+    pub fn login_prompt_password_inputs(&self) -> usize {
+        self.login_prompt_password_inputs
+    }
+
+    pub fn login_prompt_otp_inputs(&self) -> usize {
+        self.login_prompt_otp_inputs
+    }
+
+    pub fn login_prompt_matched_count(&self) -> usize {
+        self.login_prompt_matched_count
+    }
+
+    fn refresh_login_prompt_matches(&mut self) {
+        self.check_vault_auto_lock();
+        if !self.login_prompt_visible || !self.vault.is_unlocked() {
+            self.login_prompt_matched_count = 0;
+            return;
+        }
+        self.login_prompt_matched_count = self
+            .vault
+            .autofill_for_origin(&self.login_prompt_origin)
+            .map(|v| v.len())
+            .unwrap_or(0);
+    }
+
+    pub fn on_login_form_detected(
+        &mut self,
+        origin: &str,
+        password_inputs: usize,
+        otp_inputs: usize,
+    ) -> bool {
+        if password_inputs == 0 && otp_inputs == 0 {
+            return false;
+        }
+        let Ok(norm) = crate::credential_vault::normalize_exact_origin(origin) else {
+            return false;
+        };
+        self.login_prompt_origin = norm;
+        self.login_prompt_password_inputs = password_inputs;
+        self.login_prompt_otp_inputs = otp_inputs;
+        self.login_prompt_visible = true;
+        self.refresh_login_prompt_matches();
+        true
+    }
+
+    pub fn dismiss_login_prompt(&mut self) {
+        self.login_prompt_visible = false;
+    }
+
+    pub fn login_prompt_fill_or_open_vault(&mut self) -> Result<String, String> {
+        self.check_vault_auto_lock();
+        if self.vault.is_unlocked() && !self.login_prompt_origin.is_empty() {
+            let active_origin =
+                crate::credential_vault::normalize_exact_origin(&self.active_tab_url_string()).ok();
+            if active_origin.as_deref() == Some(self.login_prompt_origin.as_str()) {
+                let first_id = self
+                    .vault
+                    .autofill_for_origin(&self.login_prompt_origin)
+                    .ok()
+                    .and_then(|v| v.first().map(|e| e.id.clone()));
+                if let Some(id) = first_id {
+                    self.vault_autofill_active_tab(&id)?;
+                    self.login_prompt_visible = false;
+                    return Ok("autofilled".into());
+                }
+            }
+        }
+        self.vault_panel_open = true;
+        self.login_prompt_visible = false;
+        Ok("opened_vault_panel".into())
     }
 
     // ── PLAN-039: Built-in Task Manager (`Shift+Esc`) ──
@@ -2308,6 +2507,7 @@ impl AutoscapeHost {
                 self.vault = v;
                 self.vault_totp_preview.clear();
                 self.vault_status = "已解锁".into();
+                self.refresh_login_prompt_matches();
                 Ok(())
             }
             Err(err) => {
@@ -3468,6 +3668,7 @@ impl AutoscapeHost {
                 });
             }
             self.close_site_permissions();
+            self.login_prompt_visible = false;
         }
         self.active = index;
         self.open_menu = None;
@@ -4218,6 +4419,10 @@ impl AutoscapeHost {
         }
         if self.site_permission_panel {
             self.close_site_permissions();
+            return true;
+        }
+        if self.login_prompt_visible {
+            self.dismiss_login_prompt();
             return true;
         }
         if self.proxy_panel_open {
@@ -6642,6 +6847,8 @@ impl AutoscapeHost {
                                 &record_address,
                             );
                         }
+                        let committed_origin =
+                            crate::credential_vault::normalize_exact_origin(&url).ok();
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
                             tab: tab_id,
@@ -6652,6 +6859,12 @@ impl AutoscapeHost {
                         });
                         self.mark_user_browsed_and_checkpoint();
                         if index == self.active {
+                            if self.login_prompt_visible
+                                && committed_origin.as_deref()
+                                    != Some(self.login_prompt_origin.as_str())
+                            {
+                                self.login_prompt_visible = false;
+                            }
                             self.sync_active_webview_zoom();
                         }
                     } else if in_page_matches {
@@ -7156,6 +7369,32 @@ impl AutoscapeHost {
                     if self.active_tab().id == tab_id || (!fullscreen && self.fullscreen_tab_id == Some(tab_id)) {
                         self.fullscreen_active = fullscreen;
                         self.fullscreen_tab_id = fullscreen.then_some(tab_id);
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::ContextSelectionAction {
+                    tab_id: _,
+                    action,
+                    selection_text,
+                    page_url,
+                    page_title,
+                } => {
+                    if let Err(err) = self.handle_context_selection_action(
+                        &action,
+                        &selection_text,
+                        &page_url,
+                        &page_title,
+                    ) {
+                        self.errors.push(format!("selection-action `{action}`: {err}"));
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::LoginFormDetected {
+                    tab_id,
+                    origin,
+                    password_inputs,
+                    otp_inputs,
+                } => {
+                    if self.active_tab().id == tab_id {
+                        self.on_login_form_detected(&origin, password_inputs, otp_inputs);
                     }
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
@@ -7801,6 +8040,24 @@ impl AutoscapeHost {
                 self.search_engine = engine;
             }
         }
+        let emb_url = next.ai.embedding_url.trim();
+        let emb_cfg = if emb_url.is_empty() {
+            None
+        } else {
+            let model = if next.ai.embedding_model.trim().is_empty() {
+                "text-embedding-3-small".to_string()
+            } else {
+                next.ai.embedding_model.trim().to_string()
+            };
+            let api_key = (!next.ai.api_key.trim().is_empty()).then(|| next.ai.api_key.clone());
+            Some(crate::hybrid_memory::EmbeddingProviderConfig {
+                endpoint_url: emb_url.to_string(),
+                model,
+                api_key,
+                timeout_ms: next.ai.timeout_ms,
+            })
+        };
+        self.page_memory.set_embedding_config(emb_cfg);
     }
 
     pub fn settings(&self) -> &crate::settings_store::BrowserSettings {

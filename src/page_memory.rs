@@ -143,6 +143,8 @@ pub struct PageMemoryIndex {
     path: Option<PathBuf>,
     next_doc_id: u64,
     docs: Vec<MemoryDocument>,
+    embedding_config: Option<crate::hybrid_memory::EmbeddingProviderConfig>,
+    last_embedding_backend: &'static str,
 }
 
 impl Default for PageMemoryIndex {
@@ -157,6 +159,34 @@ impl PageMemoryIndex {
             path: None,
             next_doc_id: 1,
             docs: Vec::new(),
+            embedding_config: None,
+            last_embedding_backend: "local_semantic_128",
+        }
+    }
+
+    pub fn set_embedding_config(
+        &mut self,
+        cfg: Option<crate::hybrid_memory::EmbeddingProviderConfig>,
+    ) {
+        self.embedding_config = cfg;
+    }
+
+    pub fn embedding_config(&self) -> Option<&crate::hybrid_memory::EmbeddingProviderConfig> {
+        self.embedding_config.as_ref()
+    }
+
+    pub fn last_embedding_backend(&self) -> &'static str {
+        self.last_embedding_backend
+    }
+
+    fn embed_text_with_backend(&self, text: &str) -> (Vec<f32>, &'static str) {
+        if let Some(cfg) = &self.embedding_config {
+            cfg.embed_with_fallback(text)
+        } else {
+            (
+                crate::hybrid_memory::LocalSemanticEmbedder::embed(text),
+                "local_semantic_128",
+            )
         }
     }
 
@@ -241,7 +271,8 @@ impl PageMemoryIndex {
         let domain = extract_host(url);
         let word_count = tokenize_multilingual(content).len();
         let embed_input = format!("{title} {content}");
-        let embedding = crate::hybrid_memory::LocalSemanticEmbedder::embed(&embed_input);
+        let (embedding, backend) = self.embed_text_with_backend(&embed_input);
+        self.last_embedding_backend = backend;
         let doc_id = if let Some(existing) = self.docs.iter_mut().find(|d| d.url == url) {
             existing.title = title.to_string();
             existing.domain = domain;
@@ -318,15 +349,25 @@ impl PageMemoryIndex {
             bm25_ranked.push((h.doc_id, h.score));
         }
 
-        let q_vec = LocalSemanticEmbedder::embed(q);
+        let (q_vec, _q_backend) = self.embed_text_with_backend(q);
+        let mut local_q_vec: Option<Vec<f32>> = None;
         let mut vec_map: BTreeMap<u64, f64> = BTreeMap::new();
         let mut vec_ranked: Vec<(u64, f64)> = Vec::new();
         for doc in &allowed_docs {
-            let sim = if doc.embedding.is_empty() {
-                let fallback = LocalSemanticEmbedder::embed(&format!("{} {}", doc.title, doc.chunks.join(" ")));
-                cosine_similarity(&q_vec, &fallback)
-            } else {
+            let sim = if !doc.embedding.is_empty() && doc.embedding.len() == q_vec.len() {
                 cosine_similarity(&q_vec, &doc.embedding)
+            } else {
+                let lq = local_q_vec.get_or_insert_with(|| LocalSemanticEmbedder::embed(q));
+                if doc.embedding.len() == crate::hybrid_memory::EMBEDDING_DIM {
+                    cosine_similarity(lq, &doc.embedding)
+                } else {
+                    let fallback = LocalSemanticEmbedder::embed(&format!(
+                        "{} {}",
+                        doc.title,
+                        doc.chunks.join(" ")
+                    ));
+                    cosine_similarity(lq, &fallback)
+                }
             };
             if sim > 0.01 {
                 vec_map.insert(doc.doc_id, sim);
