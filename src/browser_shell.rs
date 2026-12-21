@@ -877,6 +877,8 @@ pub struct AutoscapeHost {
     /// PLAN-014：全局浏览历史（独立 `history.json`；单写入者复用 SessionLock）。
     history_store: crate::history_store::HistoryStore,
     history: crate::history_store::HistoryData,
+    top_sites_store: crate::history_store::TopSitesStore,
+    top_sites_prefs: crate::history_store::TopSitesPrefs,
     history_dirty: bool,
     history_dirty_since: Option<std::time::Instant>,
     history_load_state: String,
@@ -1087,6 +1089,8 @@ impl AutoscapeHost {
             }
         }
         let history_store = crate::history_store::HistoryStore::new(config_root.clone());
+        let top_sites_store = crate::history_store::TopSitesStore::new(config_root.clone());
+        let top_sites_prefs = top_sites_store.load();
         let (history, history_load_state) = match history_store.load() {
             crate::history_store::HistoryLoad::Loaded(data) => {
                 let state = if is_session_writer {
@@ -1189,6 +1193,8 @@ impl AutoscapeHost {
             last_crashed_env_gen: 0,
             history_store,
             history,
+            top_sites_store,
+            top_sites_prefs,
             history_dirty: false,
             history_dirty_since: None,
             history_load_state,
@@ -7259,6 +7265,196 @@ impl AutoscapeHost {
         if self.history_dirty_since.is_none() {
             self.history_dirty_since = Some(std::time::Instant::now());
         }
+    }
+
+    // ── PLAN-045: Top Sites (frecency) & History Grouping / Range Clear ──
+
+    pub fn top_sites(&self, limit: usize) -> Vec<crate::history_store::TopSiteEntry> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.top_sites_at(now_ms, limit)
+    }
+
+    pub fn top_sites_at(
+        &self,
+        now_ms: u64,
+        limit: usize,
+    ) -> Vec<crate::history_store::TopSiteEntry> {
+        self.history
+            .compute_top_sites(&self.top_sites_prefs, now_ms, limit)
+    }
+
+    pub fn pin_top_site(&mut self, title: &str, address: &str) -> Result<(), String> {
+        let clean_addr = address.trim();
+        if clean_addr.is_empty() {
+            return Err("shortcut address must not be empty".into());
+        }
+        let lower = clean_addr.to_ascii_lowercase();
+        self.top_sites_prefs
+            .dismissed_addresses
+            .retain(|d| d.trim().to_ascii_lowercase() != lower);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let clean_title = if title.trim().is_empty() {
+            clean_addr.to_string()
+        } else {
+            title.trim().to_string()
+        };
+        if let Some(existing) = self
+            .top_sites_prefs
+            .pinned
+            .iter_mut()
+            .find(|p| p.address.trim().to_ascii_lowercase() == lower)
+        {
+            existing.title = clean_title;
+            existing.address = clean_addr.to_string();
+        } else {
+            self.top_sites_prefs
+                .pinned
+                .push(crate::history_store::PinnedShortcut {
+                    title: clean_title,
+                    address: clean_addr.to_string(),
+                    pinned_at_ms: now_ms,
+                });
+        }
+        let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        Ok(())
+    }
+
+    pub fn unpin_top_site(&mut self, address: &str) -> bool {
+        let lower = address.trim().to_ascii_lowercase();
+        let before = self.top_sites_prefs.pinned.len();
+        self.top_sites_prefs
+            .pinned
+            .retain(|p| p.address.trim().to_ascii_lowercase() != lower);
+        let changed = self.top_sites_prefs.pinned.len() != before;
+        if changed {
+            let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        }
+        changed
+    }
+
+    pub fn dismiss_top_site(&mut self, address: &str) -> bool {
+        let clean = address.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let lower = clean.to_ascii_lowercase();
+        self.top_sites_prefs
+            .pinned
+            .retain(|p| p.address.trim().to_ascii_lowercase() != lower);
+        if self
+            .top_sites_prefs
+            .dismissed_addresses
+            .iter()
+            .any(|d| d.trim().to_ascii_lowercase() == lower)
+        {
+            return false;
+        }
+        self.top_sites_prefs
+            .dismissed_addresses
+            .push(clean.to_string());
+        let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        true
+    }
+
+    pub fn restore_dismissed_top_sites(&mut self) -> usize {
+        let count = self.top_sites_prefs.dismissed_addresses.len();
+        if count > 0 {
+            self.top_sites_prefs.dismissed_addresses.clear();
+            let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        }
+        count
+    }
+
+    pub fn dismissed_top_sites_count(&self) -> usize {
+        self.top_sites_prefs.dismissed_addresses.len()
+    }
+
+    pub fn history_clear_range(&mut self, range: crate::history_store::HistoryClearRange) -> usize {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.history_clear_range_at(range, now_ms)
+    }
+
+    pub fn history_clear_range_at(
+        &mut self,
+        range: crate::history_store::HistoryClearRange,
+        now_ms: u64,
+    ) -> usize {
+        let removed = self.history.clear_range(range, now_ms);
+        if removed > 0 {
+            self.history_dirty = true;
+            if self.history_dirty_since.is_none() {
+                self.history_dirty_since = Some(std::time::Instant::now());
+            }
+            self.history_clear_confirm = false;
+            let (rows, more) = self.history.page(
+                &self.history_filter,
+                None,
+                crate::history_store::HISTORY_PAGE_SIZE,
+            );
+            self.history_view_records = rows;
+            self.history_view_has_more = more;
+        }
+        removed
+    }
+
+    pub fn history_grouped_buckets(
+        &self,
+        filter: &str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Vec<(String, Vec<crate::history_store::HistoryRecord>)> {
+        let (rows, _) = self.history.page(filter, None, limit.max(1));
+        let mut ordered: Vec<(String, Vec<crate::history_store::HistoryRecord>)> = Vec::new();
+        for rec in rows {
+            let label = crate::history_store::classify_date_bucket(rec.visited_ms, now_ms)
+                .label()
+                .to_string();
+            if let Some((_, bucket_rows)) = ordered.iter_mut().find(|(l, _)| *l == label) {
+                bucket_rows.push(rec);
+            } else {
+                ordered.push((label, vec![rec]));
+            }
+        }
+        ordered
+    }
+
+    pub fn history_push_record_for_test(
+        &mut self,
+        title: &str,
+        address: &str,
+        visited_ms: u64,
+    ) -> u64 {
+        let id = self.history.next_id;
+        self.history.next_id += 1;
+        let route = if address.starts_with("http://") || address.starts_with("https://") {
+            HistoryRoute::WebView
+        } else {
+            HistoryRoute::App
+        };
+        let display = if matches!(route, HistoryRoute::WebView) {
+            "webview"
+        } else {
+            "app"
+        };
+        self.history.push(crate::history_store::HistoryRecord {
+            id,
+            visited_ms,
+            title: title.to_string(),
+            address: address.to_string(),
+            route,
+            display: display.to_string(),
+        });
+        self.history_dirty = true;
+        id
     }
 
     /// 节流合并落盘：`force`（正常关停）立即写；否则 dirty 满 2s 才写，

@@ -189,6 +189,16 @@ struct SyncSnapshot {
     vault_entries: Vec<VaultEntrySyncRow>,
     clipper: ClipperSyncRow,
     clips: Vec<ClipSyncRow>,
+    top_sites: Vec<TopSiteSyncRow>,
+    top_sites_hidden_count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TopSiteSyncRow {
+    title: String,
+    address: String,
+    visits: i32,
+    pinned: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,6 +682,10 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         clear_confirm: host.history_clear_confirm(),
     };
     let history = if show_history {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         host.history_view_records()
             .iter()
             .map(|r| HistorySyncRow {
@@ -679,7 +693,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 title: r.title.clone(),
                 address: r.address.clone(),
                 display: r.display.clone(),
-                visited: crate::history_store::format_visited_ms(r.visited_ms),
+                visited: crate::history_store::format_visited_with_bucket(r.visited_ms, now_ms),
             })
             .collect()
     } else {
@@ -904,6 +918,20 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
+        top_sites: if show_gallery || show_history {
+            host.top_sites(8)
+                .into_iter()
+                .map(|s| TopSiteSyncRow {
+                    title: s.title,
+                    address: s.address,
+                    visits: s.visit_count as i32,
+                    pinned: s.pinned,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        top_sites_hidden_count: host.dismissed_top_sites_count() as i32,
     }
 }
 
@@ -1525,6 +1553,31 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.top_sites_hidden_count != snap.top_sites_hidden_count) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncTopSitesMeta",
+                &[AceStateValue::Int(snap.top_sites_hidden_count)],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.top_sites != snap.top_sites) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearTopSites", &[])?;
+            for s in &snap.top_sites {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushTopSite",
+                    &[
+                        AceStateValue::Str(s.title.clone()),
+                        AceStateValue::Str(s.address.clone()),
+                        AceStateValue::Int(s.visits),
+                        AceStateValue::Bool(s.pinned),
+                    ],
+                )?;
+            }
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2085,6 +2138,33 @@ impl AutoShellRuntime {
                 res
             }
             "sync_clip_notes" => host.sync_clip_to_notes_fp(arg, "scape-local").map(|_| ()),
+            "top_site_pin" => {
+                let (title, addr) = match arg.split_once('\n') {
+                    Some((t, a)) => (t, a),
+                    None => (arg, arg),
+                };
+                host.pin_top_site(title, addr)
+            }
+            "top_site_unpin" => {
+                let _ = host.unpin_top_site(arg);
+                Ok(())
+            }
+            "top_site_dismiss" => {
+                let _ = host.dismiss_top_site(arg);
+                Ok(())
+            }
+            "top_site_restore_hidden" => {
+                let _ = host.restore_dismissed_top_sites();
+                Ok(())
+            }
+            "history_clear_range" => {
+                if let Some(range) = crate::history_store::HistoryClearRange::from_key(arg) {
+                    let _ = host.history_clear_range(range);
+                    Ok(())
+                } else {
+                    Err(format!("unknown history clear range `{arg}`"))
+                }
+            }
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

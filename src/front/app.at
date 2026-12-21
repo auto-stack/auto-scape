@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -169,7 +169,15 @@ widget App {
         SyncClipNotes(str),
         SyncClipper(bool, str, int),
         ClearClips,
-        PushClip(str, str, str, int, bool)
+        PushClip(str, str, str, int, bool),
+        ClearTopSites,
+        PushTopSite(str, str, int, bool),
+        TopSitePin(str, str),
+        TopSiteUnpin(str),
+        TopSiteDismiss(str),
+        TopSiteRestoreHidden,
+        HistoryClearRange(str),
+        SyncTopSitesMeta(int)
     }
 
     bind {
@@ -310,6 +318,8 @@ widget App {
         var highlight_quote_input str = ""
         var highlight_note_input str = ""
         var clips List<ClipItem> = []
+        var top_sites List<TopSiteItem> = []
+        var top_sites_hidden_count int = 0
     }
 
     view {
@@ -741,7 +751,20 @@ widget App {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "浏览历史" { style: "text-lg font-semibold text-foreground" }
-                                button "清空全部" { onclick: .HistoryClearAll, style: "px-2 py-1 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                row (style: "gap-1") {
+                                    button "清 1 小时" { onclick: .HistoryClearRange("hour"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    button "清 24 小时" { onclick: .HistoryClearRange("day"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    button "清 7 天" { onclick: .HistoryClearRange("week"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    button "清空全部" { onclick: .HistoryClearAll, style: "px-2 py-1 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                }
+                            }
+                            if .top_sites.len() > 0 {
+                                row (style: "w-full gap-1 items-center flex-wrap") {
+                                    text "最常访问:" { style: "text-xs text-muted-foreground" }
+                                    for site in .top_sites {
+                                        button f"${site.title} (${site.visits})" { onclick: .OpenAddress(site.address), style: "px-2 py-0.5 rounded-md border bg-card text-xs hover:bg-accent" }
+                                    }
+                                }
                             }
                             if .history_clear_confirm {
                                 row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
@@ -796,6 +819,38 @@ widget App {
                                     row (style: "gap-2") {
                                         button "恢复上次会话" { onclick: .RestoreSession, style: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
                                         button "放弃" { onclick: .DismissSessionRecovery, style: "px-2.5 py-1.5 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    }
+                                }
+                            }
+                            if .top_sites.len() > 0 || .top_sites_hidden_count > 0 {
+                                col (style: "w-full gap-2 p-3 rounded-lg border bg-card") {
+                                    row (style: "w-full items-center justify-between") {
+                                        text "常用网站" { style: "text-sm font-semibold text-foreground" }
+                                        if .top_sites_hidden_count > 0 {
+                                            button f"恢复隐藏 (${.top_sites_hidden_count})" { onclick: .TopSiteRestoreHidden, style: "px-2 py-0.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                        }
+                                    }
+                                    row (style: "gap-2 flex-wrap") {
+                                        for site in .top_sites {
+                                            row (style: "items-center gap-1 px-2 py-1 rounded-md border bg-background") {
+                                                button site.title { onclick: .OpenAddress(site.address), style: "h-6 px-1.5 rounded bg-transparent text-xs font-medium text-foreground hover:bg-accent" }
+                                                text f"${site.visits} 次" { style: "text-xs text-muted-foreground" }
+                                                if site.pinned {
+                                                    button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-5 px-1 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                                } else {
+                                                    button "📌" { onclick: .TopSitePin(site.title, site.address), style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                                                }
+                                                button "✕" { onclick: .TopSiteDismiss(site.address), style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if .bookmarks.len() > 0 {
+                                row (style: "w-full gap-1.5 items-center flex-wrap") {
+                                    text "收藏快捷:" { style: "text-xs text-muted-foreground" }
+                                    for bm in .bookmarks {
+                                        button bm.title { onclick: .FavoriteOpen(bm.index), style: "px-2 py-0.5 rounded-md border bg-card text-xs hover:bg-accent" }
                                     }
                                 }
                             }
@@ -1948,6 +2003,44 @@ widget App {
                 highlights: highlights,
                 synced: synced
             })
+        }
+        .ClearTopSites -> {
+            .top_sites = []
+        }
+        .PushTopSite(title str, address str, visits int, pinned bool) -> {
+            .top_sites.push(TopSiteItem {
+                title: title,
+                address: address,
+                visits: visits,
+                pinned: pinned
+            })
+        }
+        .TopSitePin(title str, address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_pin"
+            .cmd_arg = f"${title}\n${address}"
+        }
+        .TopSiteUnpin(address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_unpin"
+            .cmd_arg = address
+        }
+        .TopSiteDismiss(address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_dismiss"
+            .cmd_arg = address
+        }
+        .TopSiteRestoreHidden -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_restore_hidden"
+        }
+        .HistoryClearRange(range str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "history_clear_range"
+            .cmd_arg = range
+        }
+        .SyncTopSitesMeta(hidden_count int) -> {
+            .top_sites_hidden_count = hidden_count
         }
     }
 }

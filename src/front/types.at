@@ -113,3 +113,11 @@ pub type ClipItem {
     highlights int
     synced bool
 }
+
+// PLAN-045: Chrome-style homepage Top Site shortcut row.
+pub type TopSiteItem {
+    title str
+    address str
+    visits int
+    pinned bool
+}

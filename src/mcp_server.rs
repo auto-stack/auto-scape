@@ -111,6 +111,8 @@ impl McpSession {
                 tool_def("memory_related_docs", "Find semantically related indexed pages/clips/lens captures via cosine similarity.", json!({"type":"object","required":["doc_id"],"properties":{"context_id":{"type":"string"},"doc_id":{"type":"integer"},"limit":{"type":"integer"}}})),
                 tool_def("lens_extract_context", "Extract structured headings, links, fenced code blocks, keywords, and capability report from the active page.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
                 tool_def("lens_capture_region", "Capture an AutoLens region SVG snapshot, index into hybrid memory, and optionally sync to notes.fpack/1 as producer=lens.", json!({"type":"object","required":["region"],"properties":{"context_id":{"type":"string"},"region":{"type":"object"},"note":{"type":"string"},"sync_cred":{"type":"string"},"notes_url":{"type":"string"}}})),
+                tool_def("history_query", "Query browsing history (optionally grouped by date bucket) or clear entries within a time range (hour/day/week/all).", json!({"type":"object","properties":{"context_id":{"type":"string"},"filter":{"type":"string"},"limit":{"type":"integer"},"grouped":{"type":"boolean"},"clear_range":{"type":"string","enum":["hour","day","week","all"]}}})),
+                tool_def("top_sites_manage", "List frecency-ranked homepage Top Sites or pin/unpin/dismiss/restore shortcuts.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","pin","unpin","dismiss","restore_hidden"]},"title":{"type":"string"},"address":{"type":"string"},"limit":{"type":"integer"}}})),
             ]
         })
     }
@@ -1058,6 +1060,68 @@ impl McpSession {
                     })
                     .and_then(|r| r)
                     .map(|snap| serde_json::to_value(snap).unwrap_or(json!({})))
+            }
+            "history_query" => {
+                let clear_key = args.get("clear_range").and_then(|v| v.as_str());
+                let filter = args.get("filter").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let grouped = args.get("grouped").and_then(|v| v.as_bool()).unwrap_or(false);
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        if let Some(k) = clear_key {
+                            let range = crate::history_store::HistoryClearRange::from_key(k)
+                                .ok_or_else(|| format!("unknown clear_range `{k}`"))?;
+                            let removed = ctx.host.history_clear_range(range);
+                            return Ok(json!({"removed": removed, "range": k}));
+                        }
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        if grouped {
+                            let buckets = ctx.host.history_grouped_buckets(filter, limit, now_ms);
+                            Ok(serde_json::to_value(
+                                buckets
+                                    .into_iter()
+                                    .map(|(label, items)| json!({"label": label, "items": items}))
+                                    .collect::<Vec<_>>(),
+                            )
+                            .unwrap_or(json!([])))
+                        } else {
+                            let (rows, has_more) = ctx.host.history_page(filter, None, limit);
+                            Ok(json!({"items": rows, "has_more": has_more}))
+                        }
+                    })
+                    .and_then(|r| r)
+            }
+            "top_sites_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+                let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let address = args.get("address").and_then(|v| v.as_str()).unwrap_or("");
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "list" => {}
+                            "pin" => ctx.host.pin_top_site(title, address)?,
+                            "unpin" => {
+                                let _ = ctx.host.unpin_top_site(address);
+                            }
+                            "dismiss" => {
+                                let _ = ctx.host.dismiss_top_site(address);
+                            }
+                            "restore_hidden" => {
+                                let _ = ctx.host.restore_dismissed_top_sites();
+                            }
+                            other => return Err(format!("unknown top_sites action `{other}`")),
+                        }
+                        let sites = ctx.host.top_sites(limit);
+                        Ok(json!({
+                            "sites": sites,
+                            "hidden_count": ctx.host.dismissed_top_sites_count(),
+                        }))
+                    })
+                    .and_then(|r| r)
             }
             other => Err(format!("unknown MCP tool `{other}`")),
         };
