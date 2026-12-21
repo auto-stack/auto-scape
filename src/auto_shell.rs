@@ -191,6 +191,30 @@ struct SyncSnapshot {
     clips: Vec<ClipSyncRow>,
     top_sites: Vec<TopSiteSyncRow>,
     top_sites_hidden_count: i32,
+    settings_core: SettingsCoreSyncRow,
+    settings_ai: SettingsAiSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingsCoreSyncRow {
+    visible: bool,
+    theme: String,
+    search_engine: String,
+    bilingual_lang: String,
+    https_only: bool,
+    shield_enabled: bool,
+    vault_timeout: i32,
+    status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingsAiSyncRow {
+    ai_url: String,
+    ai_model: String,
+    ai_key_configured: bool,
+    ai_key_hint: String,
+    notes_url: String,
+    download_dir: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,6 +417,11 @@ pub struct AutoShellRuntime {
     pending_vault_totp: String,
     pending_hl_quote: String,
     pending_hl_note: String,
+    pending_setting_ai_url: Option<String>,
+    pending_setting_ai_model: Option<String>,
+    pending_setting_ai_key: Option<String>,
+    pending_setting_notes_url: Option<String>,
+    pending_setting_download_dir: Option<String>,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -603,7 +632,11 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         || committed_is_guest
         || has_ape_tool
         || host.split_view().active;
+    let show_history = AutoscapeHost::tab_is_history(tab);
+    let show_settings = AutoscapeHost::tab_is_settings(tab);
     let show_gallery = !show_outlet
+        && !show_history
+        && !show_settings
         && tab
             .committed
             .as_ref()
@@ -621,6 +654,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             ShellAppKind::Gallery
             | ShellAppKind::Node { .. }
             | ShellAppKind::History
+            | ShellAppKind::Settings
             | ShellAppKind::ApeToolTab { .. },
         ) => "app",
         Some(ShellAppKind::Blank) | None => "blank",
@@ -674,7 +708,6 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         },
     };
 
-    let show_history = AutoscapeHost::tab_is_history(tab);
     let history_state = HistoryStateSyncRow {
         visible: show_history,
         filter: host.history_filter().to_string(),
@@ -932,6 +965,30 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             Vec::new()
         },
         top_sites_hidden_count: host.dismissed_top_sites_count() as i32,
+        settings_core: {
+            let r = host.redacted_settings();
+            SettingsCoreSyncRow {
+                visible: show_settings,
+                theme: r.theme.as_str().to_string(),
+                search_engine: r.default_search_engine,
+                bilingual_lang: r.bilingual_target_lang,
+                https_only: r.https_only,
+                shield_enabled: r.privacy_shield_enabled,
+                vault_timeout: r.vault_auto_lock_secs as i32,
+                status: host.settings_status().to_string(),
+            }
+        },
+        settings_ai: {
+            let r = host.redacted_settings();
+            SettingsAiSyncRow {
+                ai_url: r.ai_base_url,
+                ai_model: r.ai_model,
+                ai_key_configured: r.ai_api_key_configured,
+                ai_key_hint: r.ai_api_key_hint,
+                notes_url: r.notes_fp_url,
+                download_dir: r.download_dir,
+            }
+        },
     }
 }
 
@@ -998,6 +1055,11 @@ impl AutoShellRuntime {
             pending_vault_totp: String::new(),
             pending_hl_quote: String::new(),
             pending_hl_note: String::new(),
+            pending_setting_ai_url: None,
+            pending_setting_ai_model: None,
+            pending_setting_ai_key: None,
+            pending_setting_notes_url: None,
+            pending_setting_download_dir: None,
         })
     }
 
@@ -1576,6 +1638,39 @@ impl AutoShellRuntime {
                     ],
                 )?;
             }
+        }
+
+        if prev.is_none_or(|p| p.settings_core != snap.settings_core) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncSettingsCore",
+                &[
+                    AceStateValue::Bool(snap.settings_core.visible),
+                    AceStateValue::Str(snap.settings_core.theme.clone()),
+                    AceStateValue::Str(snap.settings_core.search_engine.clone()),
+                    AceStateValue::Str(snap.settings_core.bilingual_lang.clone()),
+                    AceStateValue::Bool(snap.settings_core.https_only),
+                    AceStateValue::Bool(snap.settings_core.shield_enabled),
+                    AceStateValue::Int(snap.settings_core.vault_timeout),
+                    AceStateValue::Str(snap.settings_core.status.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.settings_ai != snap.settings_ai) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncSettingsAi",
+                &[
+                    AceStateValue::Str(snap.settings_ai.ai_url.clone()),
+                    AceStateValue::Str(snap.settings_ai.ai_model.clone()),
+                    AceStateValue::Bool(snap.settings_ai.ai_key_configured),
+                    AceStateValue::Str(snap.settings_ai.ai_key_hint.clone()),
+                    AceStateValue::Str(snap.settings_ai.notes_url.clone()),
+                    AceStateValue::Str(snap.settings_ai.download_dir.clone()),
+                    AceStateValue::Str(String::new()),
+                ],
+            )?;
         }
 
         self.last_sync = Some(snap);
@@ -2164,6 +2259,84 @@ impl AutoShellRuntime {
                 } else {
                     Err(format!("unknown history clear range `{arg}`"))
                 }
+            }
+            "open_settings" => {
+                host.open_settings();
+                Ok(())
+            }
+            "set_setting_theme" => {
+                let mut next = host.settings().clone();
+                next.theme = crate::settings_store::ThemeMode::from_key(arg);
+                host.apply_and_save_settings(next)
+            }
+            "set_setting_search_engine" => {
+                let mut next = host.settings().clone();
+                next.default_search_engine = arg.to_string();
+                host.apply_and_save_settings(next)
+            }
+            "set_setting_bilingual_lang" => {
+                let mut next = host.settings().clone();
+                next.bilingual_target_lang = arg.to_string();
+                host.apply_and_save_settings(next)
+            }
+            "toggle_setting_https_only" => {
+                let mut next = host.settings().clone();
+                next.https_only = !next.https_only;
+                host.apply_and_save_settings(next)
+            }
+            "set_setting_vault_timeout" => {
+                let mut next = host.settings().clone();
+                next.vault_auto_lock_secs = index as u64;
+                host.apply_and_save_settings(next)
+            }
+            "edit_setting_ai_url" => {
+                self.pending_setting_ai_url = Some(arg.to_string());
+                Ok(())
+            }
+            "edit_setting_ai_model" => {
+                self.pending_setting_ai_model = Some(arg.to_string());
+                Ok(())
+            }
+            "edit_setting_ai_key" => {
+                self.pending_setting_ai_key = Some(arg.to_string());
+                Ok(())
+            }
+            "edit_setting_notes_url" => {
+                self.pending_setting_notes_url = Some(arg.to_string());
+                Ok(())
+            }
+            "edit_setting_download_dir" => {
+                self.pending_setting_download_dir = Some(arg.to_string());
+                Ok(())
+            }
+            "save_settings" => {
+                let mut next = host.settings().clone();
+                if let Some(u) = self.pending_setting_ai_url.take() {
+                    next.ai.base_url = u;
+                }
+                if let Some(m) = self.pending_setting_ai_model.take() {
+                    next.ai.model = m;
+                }
+                if let Some(k) = self.pending_setting_ai_key.take() {
+                    if !k.trim().is_empty() {
+                        next.ai.api_key = k;
+                    }
+                }
+                if let Some(n) = self.pending_setting_notes_url.take() {
+                    next.notes_fp_url = n;
+                }
+                if let Some(d) = self.pending_setting_download_dir.take() {
+                    next.download_dir = d;
+                }
+                host.apply_and_save_settings(next)
+            }
+            "reset_settings" => {
+                self.pending_setting_ai_url = None;
+                self.pending_setting_ai_model = None;
+                self.pending_setting_ai_key = None;
+                self.pending_setting_notes_url = None;
+                self.pending_setting_download_dir = None;
+                host.reset_settings_to_defaults()
             }
             "open_address" => host.navigate(arg),
             "hover_in" => {

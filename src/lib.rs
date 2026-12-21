@@ -35,6 +35,7 @@ pub mod privacy_shield;
 pub mod proxy_manager;
 pub mod remote_app;
 pub mod session_store;
+pub mod settings_store;
 pub mod site_permissions;
 pub mod task_manager;
 pub mod web_clipper;

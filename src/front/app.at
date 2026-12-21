@@ -177,7 +177,22 @@ widget App {
         TopSiteDismiss(str),
         TopSiteRestoreHidden,
         HistoryClearRange(str),
-        SyncTopSitesMeta(int)
+        SyncTopSitesMeta(int),
+        OpenSettings,
+        SyncSettingsCore(bool, str, str, str, bool, bool, int, str),
+        SyncSettingsAi(str, str, bool, str, str, str, str),
+        SetSettingTheme(str),
+        SetSettingSearchEngine(str),
+        SetSettingBilingualLang(str),
+        ToggleSettingHttpsOnly,
+        SetSettingVaultTimeout(int),
+        EditSettingAiUrl(str),
+        EditSettingAiModel(str),
+        EditSettingAiKey(str),
+        EditSettingNotesUrl(str),
+        EditSettingDownloadDir(str),
+        SaveSettings,
+        ResetSettings
     }
 
     bind {
@@ -186,6 +201,7 @@ widget App {
         "Ctrl+D" -> .FavoriteAdd
         "Ctrl+L" -> .FocusAddress
         "Ctrl+H" -> .OpenHistory
+        "Ctrl+," -> .OpenSettings
         "Ctrl+F" -> .OpenFind
         "Ctrl+R" -> .Refresh
         "Ctrl+P" -> .ExportPageDefault
@@ -320,6 +336,21 @@ widget App {
         var clips List<ClipItem> = []
         var top_sites List<TopSiteItem> = []
         var top_sites_hidden_count int = 0
+        var show_settings bool = false
+        var setting_theme str = "system"
+        var setting_search_engine str = "duckduckgo"
+        var setting_bilingual_lang str = "zh-CN"
+        var setting_https_only bool = true
+        var setting_shield_enabled bool = true
+        var setting_vault_timeout int = 300
+        var setting_status str = "已加载"
+        var setting_ai_url str = ""
+        var setting_ai_model str = "gpt-4o-mini"
+        var setting_ai_key_configured bool = false
+        var setting_ai_key_hint str = ""
+        var setting_ai_key_input str = ""
+        var setting_notes_url str = "http://127.0.0.1:17819"
+        var setting_download_dir str = ""
     }
 
     view {
@@ -802,6 +833,86 @@ widget App {
                                 button "加载更早记录" { onclick: .HistoryLoadMore, style: "px-3 py-1.5 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
                             }
                         }
+                    } else if .show_settings {
+                        col (style: "p-5 gap-3") {
+                            row (style: "w-full items-center justify-between") {
+                                text "浏览器设置" { style: "text-lg font-semibold text-foreground" }
+                                row (style: "gap-2 items-center") {
+                                    text .setting_status { style: "text-xs text-primary" }
+                                    button "保存设置" { onclick: .SaveSettings, style: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    button "恢复默认" { onclick: .ResetSettings, style: "px-2.5 py-1.5 rounded-md border bg-background text-xs hover:bg-accent" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text "外观与启动" { style: "text-sm font-semibold" }
+                                row (style: "gap-1.5 items-center") {
+                                    text f"主题: ${.setting_theme}" { style: "text-xs text-muted-foreground" }
+                                    button "跟随系统" { onclick: .SetSettingTheme("system"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                    button "浅色" { onclick: .SetSettingTheme("light"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                    button "深色" { onclick: .SetSettingTheme("dark"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text "搜索、隐私与安全" { style: "text-sm font-semibold" }
+                                row (style: "gap-1.5 items-center") {
+                                    text f"搜索引擎: ${.setting_search_engine}" { style: "text-xs text-muted-foreground" }
+                                    button "DuckDuckGo" { onclick: .SetSettingSearchEngine("duckduckgo"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                    button "Bing" { onclick: .SetSettingSearchEngine("bing"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                    button "Google" { onclick: .SetSettingSearchEngine("google"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                }
+                                row (style: "gap-2 items-center") {
+                                    button f"HTTPS-Only: ${.setting_https_only}" { onclick: .ToggleSettingHttpsOnly, style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                    text f"凭据自动锁定: ${.setting_vault_timeout}s" { style: "text-xs text-muted-foreground" }
+                                    button "60s" { onclick: .SetSettingVaultTimeout(60), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                    button "300s" { onclick: .SetSettingVaultTimeout(300), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                    button "900s" { onclick: .SetSettingVaultTimeout(900), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text "AI 模型与双语翻译 (OpenAI 兼容)" { style: "text-sm font-semibold" }
+                                input {
+                                    value: .setting_ai_url
+                                    placeholder: "Base URL (如 https://api.openai.com)"
+                                    oninput: .EditSettingAiUrl
+                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                }
+                                row (style: "gap-2") {
+                                    input {
+                                        value: .setting_ai_model
+                                        placeholder: "模型名 (如 gpt-4o-mini)"
+                                        oninput: .EditSettingAiModel
+                                        style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
+                                    }
+                                    input {
+                                        value: .setting_ai_key_input
+                                        placeholder: f"API Key (已配置: ${.setting_ai_key_hint})"
+                                        oninput: .EditSettingAiKey
+                                        style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
+                                    }
+                                }
+                                row (style: "gap-1.5 items-center") {
+                                    text f"目标翻译语言: ${.setting_bilingual_lang}" { style: "text-xs text-muted-foreground" }
+                                    button "简体中文" { onclick: .SetSettingBilingualLang("zh-CN"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                    button "English" { onclick: .SetSettingBilingualLang("en"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                    button "日本語" { onclick: .SetSettingBilingualLang("ja"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                text "AutoNotes 生态与下载目录" { style: "text-sm font-semibold" }
+                                input {
+                                    value: .setting_notes_url
+                                    placeholder: "AutoNotes FeaturePack URL (http://127.0.0.1:17819)"
+                                    oninput: .EditSettingNotesUrl
+                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                }
+                                input {
+                                    value: .setting_download_dir
+                                    placeholder: "自定义下载目录 (留空使用系统默认)"
+                                    oninput: .EditSettingDownloadDir
+                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                }
+                            }
+                        }
                     } else if .show_outlet {
                         outlet
                     } else if .show_gallery {
@@ -974,6 +1085,7 @@ widget App {
                 button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                button "⚙" { onclick: .OpenSettings, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 if .hover_hint == "" {
                     text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
                 }
@@ -2041,6 +2153,96 @@ widget App {
         }
         .SyncTopSitesMeta(hidden_count int) -> {
             .top_sites_hidden_count = hidden_count
+        }
+        .OpenSettings -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_settings"
+        }
+        .SyncSettingsCore(visible bool, theme str, search_engine str, bilingual_lang str, https_only bool, shield_enabled bool, vault_timeout int, status str) -> {
+            .show_settings = visible
+            .setting_theme = theme
+            .setting_search_engine = search_engine
+            .setting_bilingual_lang = bilingual_lang
+            .setting_https_only = https_only
+            .setting_shield_enabled = shield_enabled
+            .setting_vault_timeout = vault_timeout
+            .setting_status = status
+        }
+        .SyncSettingsAi(ai_url str, ai_model str, ai_key_configured bool, ai_key_hint str, notes_url str, download_dir str, _reserved str) -> {
+            .setting_ai_url = ai_url
+            .setting_ai_model = ai_model
+            .setting_ai_key_configured = ai_key_configured
+            .setting_ai_key_hint = ai_key_hint
+            .setting_notes_url = notes_url
+            .setting_download_dir = download_dir
+        }
+        .SetSettingTheme(t str) -> {
+            .setting_theme = t
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_setting_theme"
+            .cmd_arg = t
+        }
+        .SetSettingSearchEngine(e str) -> {
+            .setting_search_engine = e
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_setting_search_engine"
+            .cmd_arg = e
+        }
+        .SetSettingBilingualLang(l str) -> {
+            .setting_bilingual_lang = l
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_setting_bilingual_lang"
+            .cmd_arg = l
+        }
+        .ToggleSettingHttpsOnly -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_setting_https_only"
+        }
+        .SetSettingVaultTimeout(secs int) -> {
+            .setting_vault_timeout = secs
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_setting_vault_timeout"
+            .cmd_index = secs
+        }
+        .EditSettingAiUrl(v str) -> {
+            .setting_ai_url = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_setting_ai_url"
+            .cmd_arg = v
+        }
+        .EditSettingAiModel(v str) -> {
+            .setting_ai_model = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_setting_ai_model"
+            .cmd_arg = v
+        }
+        .EditSettingAiKey(v str) -> {
+            .setting_ai_key_input = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_setting_ai_key"
+            .cmd_arg = v
+        }
+        .EditSettingNotesUrl(v str) -> {
+            .setting_notes_url = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_setting_notes_url"
+            .cmd_arg = v
+        }
+        .EditSettingDownloadDir(v str) -> {
+            .setting_download_dir = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_setting_download_dir"
+            .cmd_arg = v
+        }
+        .SaveSettings -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "save_settings"
+            .setting_ai_key_input = ""
+        }
+        .ResetSettings -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "reset_settings"
+            .setting_ai_key_input = ""
         }
     }
 }

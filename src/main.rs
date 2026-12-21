@@ -81,6 +81,7 @@ fn main() {
     let mut adp_stdio = false;
     let mut mcp_stdio = false;
     let mut mcp_port: Option<u16> = None;
+    let mut startup_url: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (flag, attached) = a
@@ -204,10 +205,22 @@ fn main() {
             // The AutoOS launcher sends both its current and compatibility flags.
             "--autodesk-incubate" => {}
             "--app386" | "--autodesk-broker" | "--autodesk-render" if attached.is_some() => {}
+            "--startup-url" => {
+                startup_url = attached.map(str::to_owned).or_else(|| args.next());
+            }
             "--prep-only" => {
                 auto_ui_runtime::ui::ace_node_desktop::ensure_ui980_provider()
                     .expect("ui980 provider prep");
                 return;
+            }
+            other
+                if startup_url.is_none()
+                    && (other.starts_with("http://")
+                        || other.starts_with("https://")
+                        || other.starts_with("app://")
+                        || other.starts_with("add://")) =>
+            {
+                startup_url = Some(other.to_string());
             }
             other => {
                 eprintln!("auto-scape: unknown arg `{other}`");
@@ -256,6 +269,16 @@ fn main() {
             std::process::exit(2);
         });
     let mut host = AutoscapeHost::with_roots(fixture_root, config_root.clone());
+    if std::env::var("AUTO_UI_THEME").is_err() {
+        let dark_from_settings = match host.settings().theme {
+            auto_scape::settings_store::ThemeMode::Dark => true,
+            auto_scape::settings_store::ThemeMode::Light => false,
+            auto_scape::settings_store::ThemeMode::System => {
+                system_theme::system_prefers_dark().unwrap_or_else(theme::dark_mode)
+            }
+        };
+        theme::set_dark_mode(dark_from_settings);
+    }
     if let Some(pem) = autoweb_root_ca {
         let mut options = auto_ui_runtime::ui::autoweb_nav::AutowebNavOptions::default();
         options.extra_root_pem = Some(pem);
@@ -294,6 +317,11 @@ fn main() {
     host = host.with_headless(headless);
     host.set_viewport(headless_viewport);
     host.set_resource_block(resource_block);
+    if let Some(url) = startup_url.as_deref() {
+        if let Err(err) = host.navigate(url) {
+            eprintln!("auto-scape: startup-url `{url}` refused: {err}");
+        }
+    }
 
     if adp_stdio {
         let mut pool = auto_scape::headless::HeadlessContextPool::from_default_host(host);

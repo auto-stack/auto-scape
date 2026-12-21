@@ -113,6 +113,7 @@ impl McpSession {
                 tool_def("lens_capture_region", "Capture an AutoLens region SVG snapshot, index into hybrid memory, and optionally sync to notes.fpack/1 as producer=lens.", json!({"type":"object","required":["region"],"properties":{"context_id":{"type":"string"},"region":{"type":"object"},"note":{"type":"string"},"sync_cred":{"type":"string"},"notes_url":{"type":"string"}}})),
                 tool_def("history_query", "Query browsing history (optionally grouped by date bucket) or clear entries within a time range (hour/day/week/all).", json!({"type":"object","properties":{"context_id":{"type":"string"},"filter":{"type":"string"},"limit":{"type":"integer"},"grouped":{"type":"boolean"},"clear_range":{"type":"string","enum":["hour","day","week","all"]}}})),
                 tool_def("top_sites_manage", "List frecency-ranked homepage Top Sites or pin/unpin/dismiss/restore shortcuts.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["list","pin","unpin","dismiss","restore_hidden"]},"title":{"type":"string"},"address":{"type":"string"},"limit":{"type":"integer"}}})),
+                tool_def("settings_manage", "Read, update, or reset browser settings (API keys are ALWAYS redacted).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["get","update","reset"]},"patch":{"type":"object"}}})),
             ]
         })
     }
@@ -1120,6 +1121,57 @@ impl McpSession {
                             "sites": sites,
                             "hidden_count": ctx.host.dismissed_top_sites_count(),
                         }))
+                    })
+                    .and_then(|r| r)
+            }
+            "settings_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("get");
+                let patch = args.get("patch").cloned().unwrap_or(json!({}));
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "get" => {}
+                            "reset" => ctx.host.reset_settings_to_defaults()?,
+                            "update" => {
+                                let mut next = ctx.host.settings().clone();
+                                if let Some(t) = patch.get("theme").and_then(|v| v.as_str()) {
+                                    next.theme = crate::settings_store::ThemeMode::from_key(t);
+                                }
+                                if let Some(s) = patch.get("default_search_engine").and_then(|v| v.as_str()) {
+                                    next.default_search_engine = s.to_string();
+                                }
+                                if let Some(l) = patch.get("bilingual_target_lang").and_then(|v| v.as_str()) {
+                                    next.bilingual_target_lang = l.to_string();
+                                }
+                                if let Some(h) = patch.get("https_only").and_then(|v| v.as_bool()) {
+                                    next.https_only = h;
+                                }
+                                if let Some(p) = patch.get("privacy_shield_enabled").and_then(|v| v.as_bool()) {
+                                    next.privacy_shield_enabled = p;
+                                }
+                                if let Some(v) = patch.get("vault_auto_lock_secs").and_then(|v| v.as_u64()) {
+                                    next.vault_auto_lock_secs = v;
+                                }
+                                if let Some(n) = patch.get("notes_fp_url").and_then(|v| v.as_str()) {
+                                    next.notes_fp_url = n.to_string();
+                                }
+                                if let Some(d) = patch.get("download_dir").and_then(|v| v.as_str()) {
+                                    next.download_dir = d.to_string();
+                                }
+                                if let Some(u) = patch.get("ai_base_url").and_then(|v| v.as_str()) {
+                                    next.ai.base_url = u.to_string();
+                                }
+                                if let Some(m) = patch.get("ai_model").and_then(|v| v.as_str()) {
+                                    next.ai.model = m.to_string();
+                                }
+                                if let Some(k) = patch.get("ai_api_key").and_then(|v| v.as_str()) {
+                                    next.ai.api_key = k.to_string();
+                                }
+                                ctx.host.apply_and_save_settings(next)?;
+                            }
+                            other => return Err(format!("unknown settings action `{other}`")),
+                        }
+                        Ok(serde_json::to_value(ctx.host.redacted_settings()).unwrap_or(json!({})))
                     })
                     .and_then(|r| r)
             }

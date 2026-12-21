@@ -344,6 +344,7 @@ pub fn capture_host_snapshot(host: &AutoscapeHost, snapshot_id: u64) -> Semantic
             "webview2"
         }
         Some(ShellAppKind::History) => "history",
+        Some(ShellAppKind::Settings) => "settings",
         Some(ShellAppKind::Blank) | None => "blank",
     };
 

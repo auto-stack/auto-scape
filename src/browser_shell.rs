@@ -59,6 +59,8 @@ pub const SHELL_ADDRESS_BLANK: &str = "about:blank";
 
 /// PLAN-014：浏览历史页地址（Auto 原生内部视图）。
 pub const SHELL_ADDRESS_HISTORY: &str = "app://auto.history/";
+/// PLAN-046：统一设置页地址（`app://auto.settings/`）。
+pub const SHELL_ADDRESS_SETTINGS: &str = "app://auto.settings/";
 /// 冻结的 Todo 演示身份（PLAN-1128；原 Gallery 013，经 1111/1112 本地绑定）。
 pub use auto_ui_runtime::ui::ase_gallery::TODO_IDENTITY as SHELL_IDENTITY_TODO;
 
@@ -103,6 +105,8 @@ pub enum ShellAppKind {
     /// PLAN-014：浏览历史页（`app://auto.history/`，Auto 原生内部视图，
     /// 零 guest / 零 WebView2；不生成访问记录）。
     History,
+    /// PLAN-046：统一设置页（`app://auto.settings/`，Auto 原生内部视图）。
+    Settings,
     /// PLAN-021：APE 原生工具页签（`ape://<plugin_id>/<tab_type>#<ape_tab_id>`）。
     ApeToolTab {
         plugin_id: String,
@@ -231,6 +235,16 @@ pub fn resolve_address_with_webview(
             display: "浏览历史".to_string(),
             canonical: SHELL_ADDRESS_HISTORY.to_string(),
             kind: ShellAppKind::History,
+            web: None,
+            add: None,
+        });
+    }
+    if input.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS) {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS.to_string(),
+            kind: ShellAppKind::Settings,
             web: None,
             add: None,
         });
@@ -877,6 +891,9 @@ pub struct AutoscapeHost {
     /// PLAN-014：全局浏览历史（独立 `history.json`；单写入者复用 SessionLock）。
     history_store: crate::history_store::HistoryStore,
     history: crate::history_store::HistoryData,
+    settings_store: crate::settings_store::SettingsStore,
+    settings: crate::settings_store::BrowserSettings,
+    settings_status: String,
     top_sites_store: crate::history_store::TopSitesStore,
     top_sites_prefs: crate::history_store::TopSitesPrefs,
     history_dirty: bool,
@@ -983,6 +1000,7 @@ impl AutoscapeHost {
                 | ShellAppKind::WebView
                 | ShellAppKind::History
                 | ShellAppKind::Blank
+                | ShellAppKind::Settings
                 | ShellAppKind::ApeToolTab { .. } => None,
             })
             .collect();
@@ -1089,6 +1107,8 @@ impl AutoscapeHost {
             }
         }
         let history_store = crate::history_store::HistoryStore::new(config_root.clone());
+        let settings_store = crate::settings_store::SettingsStore::new(config_root.clone());
+        let settings = settings_store.load();
         let top_sites_store = crate::history_store::TopSitesStore::new(config_root.clone());
         let top_sites_prefs = top_sites_store.load();
         let (history, history_load_state) = match history_store.load() {
@@ -1193,6 +1213,9 @@ impl AutoscapeHost {
             last_crashed_env_gen: 0,
             history_store,
             history,
+            settings_store,
+            settings: settings.clone(),
+            settings_status: "已加载".into(),
             top_sites_store,
             top_sites_prefs,
             history_dirty: false,
@@ -1270,6 +1293,7 @@ impl AutoscapeHost {
             palette_query: String::new(),
             palette_results: Vec::new(),
         };
+        shell.apply_settings_runtime(&settings);
         shell.new_gallery_tab();
         shell
     }
@@ -1687,6 +1711,7 @@ impl AutoscapeHost {
                 }
                 ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
                 ShellAppKind::History => format!("浏览历史 {}", page.target.canonical),
+                ShellAppKind::Settings => format!("浏览器设置 {}", page.target.canonical),
                 ShellAppKind::ApeToolTab { ref plugin_id, .. } => {
                     format!("APE 工具插件 {plugin_id}")
                 }
@@ -1908,6 +1933,34 @@ impl AutoscapeHost {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if !self.settings.ai.base_url.trim().is_empty() {
+            match crate::settings_store::ask_openai_compatible_copilot(
+                &self.settings.ai,
+                &q,
+                &url,
+                &page_text,
+            ) {
+                Ok(reply) => {
+                    self.copilot_status = format!("LLM 在线 ({})", self.settings.ai.model);
+                    self.copilot_response = reply;
+                    self.copilot_prompt.clear();
+                    return;
+                }
+                Err(_) => {
+                    let bundle = crate::copilot_plugin::build_copilot_bundle(
+                        &crate::copilot_plugin::CopilotCommand::AskPage {
+                            url,
+                            page_text,
+                            question: q,
+                        },
+                    );
+                    self.copilot_status = "护盾·离线回退".into();
+                    self.copilot_response = bundle.user_prompt.chars().take(240).collect();
+                    self.copilot_prompt.clear();
+                    return;
+                }
+            }
+        }
         let bundle = crate::copilot_plugin::build_copilot_bundle(
             &crate::copilot_plugin::CopilotCommand::AskPage {
                 url,
@@ -1960,8 +2013,35 @@ impl AutoscapeHost {
             .unwrap_or("about:blank")
             .to_string();
         let title = format!("划词: {}", self.active_tab().title());
-        let provider = crate::bilingual_translate::OfflineGlossaryTranslator;
         let mem = save_to_memory.then_some(&mut self.page_memory);
+        if !self.settings.ai.base_url.trim().is_empty() {
+            let remote = crate::bilingual_translate::OpenAiCompatibleTranslator {
+                base_url: self.settings.ai.base_url.clone(),
+                api_key: self.settings.ai.api_key.clone(),
+                model: self.settings.ai.model.clone(),
+                timeout_ms: self.settings.ai.timeout_ms,
+            };
+            if let Ok(res) = crate::bilingual_translate::lookup_selection_and_optionally_save(
+                &url,
+                &title,
+                selection,
+                self.bilingual_target,
+                &remote,
+                None,
+            ) {
+                if save_to_memory {
+                    let _ = self.page_memory.index_document(
+                        &url,
+                        &title,
+                        "selection_lookup",
+                        &format!("{selection}\n{}", res.translated_text),
+                        false,
+                    );
+                }
+                return Ok(res);
+            }
+        }
+        let provider = crate::bilingual_translate::OfflineGlossaryTranslator;
         crate::bilingual_translate::lookup_selection_and_optionally_save(
             &url,
             &title,
@@ -2886,6 +2966,10 @@ impl AutoscapeHost {
                 let _ = self.open_devtools_entry();
                 Ok(())
             }
+            "cmd:open_settings" => {
+                self.open_settings();
+                Ok(())
+            }
             "cmd:reader_mode" => self.enter_reader_mode(),
             "cmd:export_page" => self.export_active_page_default().map(|_| ()),
             "cmd:open_proxy" => {
@@ -3347,7 +3431,7 @@ impl AutoscapeHost {
         if let Some(committed) = tab.committed {
             let should_record_closed = !matches!(
                 committed.target.kind,
-                ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::ApeToolTab { .. }
+                ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings | ShellAppKind::ApeToolTab { .. }
             );
             if should_record_closed {
                 self.closed_tabs.push(crate::daily_browsing::ClosedTabRecord {
@@ -4689,6 +4773,7 @@ impl AutoscapeHost {
             ShellAppKind::Gallery
             | ShellAppKind::Blank
             | ShellAppKind::History
+            | ShellAppKind::Settings
             | ShellAppKind::ApeToolTab { .. } => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
@@ -4834,7 +4919,7 @@ impl AutoscapeHost {
                 if visit
                     && !matches!(
                         target.kind,
-                        ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::ApeToolTab { .. }
+                        ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings | ShellAppKind::ApeToolTab { .. }
                     )
                 {
                     let display = if matches!(target.kind, ShellAppKind::Gallery) {
@@ -5449,6 +5534,11 @@ impl AutoscapeHost {
             ShellAppKind::History => {
                 let message = "favorite refused: cannot bookmark the history page".to_string();
                 self.log("favorite", SHELL_ADDRESS_HISTORY, message.clone());
+                return Err(message);
+            }
+            ShellAppKind::Settings => {
+                let message = "favorite refused: cannot bookmark the settings page".to_string();
+                self.log("favorite", SHELL_ADDRESS_SETTINGS, message.clone());
                 return Err(message);
             }
             ShellAppKind::ApeToolTab { .. } => {
@@ -7130,6 +7220,7 @@ impl AutoscapeHost {
                 ShellAppKind::Gallery
                 | ShellAppKind::Blank
                 | ShellAppKind::History
+                | ShellAppKind::Settings
                 | ShellAppKind::ApeToolTab { .. }
                 | ShellAppKind::Node { .. } => HistoryRoute::App,
             });
@@ -7516,6 +7607,104 @@ impl AutoscapeHost {
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::History))
     }
 
+    pub fn tab_is_settings(tab: &ShellTab) -> bool {
+        tab.committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Settings))
+    }
+
+    fn apply_settings_runtime(&mut self, next: &crate::settings_store::BrowserSettings) {
+        self.privacy_shield.enabled = next.privacy_shield_enabled;
+        self.privacy_shield.https_only = if next.https_only {
+            crate::privacy_shield::HttpsOnlyMode::UpgradeWithFallback
+        } else {
+            crate::privacy_shield::HttpsOnlyMode::Off
+        };
+        self.vault.set_auto_lock_timeout(next.vault_auto_lock_secs);
+        self.bilingual_target =
+            crate::bilingual_translate::LangCode::parse(&next.bilingual_target_lang);
+        if self.bilingual_active {
+            self.bilingual_status = format!("双语: {}", self.bilingual_target.as_str());
+        }
+        if std::env::var("AUTOSCAPE_NOTES_FP_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+            && !next.notes_fp_url.trim().is_empty()
+        {
+            self.notes_fp_url = next.notes_fp_url.trim().to_string();
+        }
+        if !next.default_search_engine.trim().is_empty() {
+            if let Some(engine) =
+                crate::daily_browsing::SearchEngine::from_preset(&next.default_search_engine)
+            {
+                self.search_engine = engine;
+            }
+        }
+    }
+
+    pub fn settings(&self) -> &crate::settings_store::BrowserSettings {
+        &self.settings
+    }
+
+    pub fn redacted_settings(&self) -> crate::settings_store::RedactedBrowserSettings {
+        self.settings.redacted()
+    }
+
+    pub fn settings_status(&self) -> &str {
+        &self.settings_status
+    }
+
+    pub fn apply_and_save_settings(
+        &mut self,
+        next: crate::settings_store::BrowserSettings,
+    ) -> Result<(), String> {
+        self.settings_store
+            .save(&next)
+            .map_err(|e| format!("save settings: {e}"))?;
+        self.settings = next.clone();
+        self.apply_settings_runtime(&next);
+        self.settings_status = "已保存并生效".into();
+        Ok(())
+    }
+
+    pub fn reset_settings_to_defaults(&mut self) -> Result<(), String> {
+        let def = crate::settings_store::BrowserSettings::default();
+        self.apply_and_save_settings(def)?;
+        self.settings_status = "已恢复默认设置".into();
+        Ok(())
+    }
+
+    pub fn open_settings(&mut self) {
+        if let Some(index) = self.tabs.iter().position(Self::tab_is_settings) {
+            let _ = self.select_tab(index);
+            return;
+        }
+        let mut tab = ShellTab::new_gallery(self.next_tab_id);
+        self.next_tab_id += 1;
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: "auto.settings".to_string(),
+                display: "浏览器设置".to_string(),
+                canonical: SHELL_ADDRESS_SETTINGS.to_string(),
+                kind: ShellAppKind::Settings,
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: None,
+        });
+        tab.history.push(HistoryEntry {
+            address: SHELL_ADDRESS_SETTINGS.to_string(),
+            title: "浏览器设置".to_string(),
+            route: HistoryRoute::App,
+        });
+        tab.cursor = 0;
+        self.tabs.push(tab);
+        self.activate_tab_index(self.tabs.len() - 1);
+        self.mark_user_browsed_and_checkpoint();
+    }
+
     /// 打开历史页：已有历史页签时聚焦该页签，否则新页签打开；
     /// 重复打开保留查询状态（可继续查询）。
     pub fn open_history(&mut self) {
@@ -7747,6 +7936,7 @@ impl AutoscapeHost {
                     ShellAppKind::WebView => serde_json::json!("webview"),
                     ShellAppKind::Blank => serde_json::json!("blank"),
                     ShellAppKind::History => serde_json::json!("history"),
+                    ShellAppKind::Settings => serde_json::json!("settings"),
                     ShellAppKind::ApeToolTab { .. } => serde_json::json!("ape_tool"),
                 },
             })).collect::<Vec<_>>(),
