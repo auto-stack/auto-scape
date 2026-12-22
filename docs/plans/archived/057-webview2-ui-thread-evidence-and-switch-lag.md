@@ -372,6 +372,9 @@ V-08 实机 A/B 关键数值（JSON 原始记录位于 `plan-artifacts/auto-scap
 - 200 次顶层刷新累积 + 静置 40s 后 10s（O-04 口径注记：该脚本实际打开 2 个网页页签 `u1`/`u2`，非上文一句话所述 3 个；采样窗口在末次动作之后且由机制级 V-01 佐证，AC-06 判据与对照结论不变，merge 时在 Report 如实写明为 2 网页页签夹具）：分支 **22.38%**（每秒桶 17.4/21.1/12.1/24.2/27/18.1/30/21.1/30.1/18），基线 **47.04%**（桶 55.1/48.3/51.7/33.5/42.4/54.2/54.9/45.1/45.5/42.6）。分支相对基线下降 `(47.04-22.38)/47.04 = 52.4%`，满足修订后 `>=30%` 对照标准，且低于纯静态地板。
 - 30 次 `selecttab` 实机对照：分支与基线均 `exit_code=0`、`script_completed=true`、`final_active_tab=2`（=预期）、`errors=[]`、`webview_start_count=3`、`webview_commit_count=3`（分支 `webview-probe`/`plan056` 无页面重载验证亦过）。
 
+
+Round 2 独立 reviewer 在 `5a87c2b` 上的亲自复跑（完整命令表与原文见 [Review](../../reviews/057-webview2-ui-thread-evidence-and-switch-lag-review.md) 的 Round 2 节）：`cargo test --offline --lib p057_ -- --nocapture` 4/4（构建 0.87s，harness 0.40s，命令总墙钟 1.421s）；`cargo test --offline --test autoscape_plan057_webview_ui_responsiveness` 2/2（构建 0.94s，harness 0.00s，总墙钟 1.044s）；全量 `lib` 69/69（构建 0.97s，harness 0.48s，总墙钟 1.572s）；`cargo check --offline --bin auto-scape` exit 0 且程序化核对 `auto-scape` 自身 warning 源文件命中 0（命令墙钟 1.109s）；`p004_v01b` 单例串行（含新 `sec` 断言）1/1（harness 40.45s，命令墙钟 41.561s）；外部 `finalkey` 反例脚本独立重跑 1 轮 `rc=0`、before 含 `finalkey={"v":42}`（子进程 39.847s）。本轮 reviewer 实测 6 个新用例逐例耗时：V-01 **0.209s**、V-02 **0.033s**、V-03 **0.400s**、V-04 **<0.001s**、V-05 **<0.001s**、V-06 **0.045s**，全部 ≤10.000s。reviewer 复用核对 work 在本提交重跑的串行套件 `webview-probe` 5/5（209.06s，命令墙钟 210.481s）与 `plan056` 5/5（82.41s，命令墙钟 86.857s）原始日志计数无误。
+
 ### 8.2 修订 AC-06 阈值的对账说明（r6）
 
 r1 起草 AC-06 写“纯静态低活动页 GUI 线程空闲 CPU <15%”。实测发现未修改基线 `83f295d` 在同场景下本身即为 **30.06%**（单核百分比），原因是本计划非目标保留的 20ms `tick_interval_ms` 及 `step()`/`sync_from_host`/`view()` 在 Debug 下固有地板约 28–30%。`<15%` 测的是平台地板而非证据快照修复效果。故在 r6 将该项校准为直接区分根因的“累积历史后稳态 CPU 相对基线降低 >=30%（实机 52.4%）+ V-01 5 万条预置稳态零构建”，未放宽对真实机制的要求（对比原 `<15%` 永不过与只测静态小页漏检根因，新判据对“重新加回每拍快照”高度敏感）。
@@ -410,6 +413,8 @@ r1 起草 AC-06 写“纯静态低活动页 GUI 线程空闲 CPU <15%”。实�
 - `landed`：在主检出执行 `git merge --ff-only plan-057` 成功（`83f295d..57cf7f5` Fast-forward），`git rev-parse main == 57cf7f52fa03bc3fea2732fb8138d45af01f63eb`，且 `5a87c2b` 为 `main` 祖先；未使用非 ff 覆盖或绕过 guard。
 - `canonical_verified`：`main` 上文件 SHA-256 实测核对一致——`src/browser_shell.rs` = `ea67ccd6f414e01faf5bb0c6bf40f9490c5d5ae3023238973f0494a3f5e78cf9`、`src/webview_probe.rs` = `75492dd3feaa6ddbac9e31ba17a5971034bc975a9fd1aaa3986ddb1873b834c6`、`tests/autoscape_webview_probe.rs` = `ef4d09bd0ba3737ba2caa60176608e59ae02953f78b8d48f3d8dde503e243f44`；SD-01 已原样追加到 `docs/specs/auto-shell.md` 原 `- **证据字段**` 条目后（原文未删），落盘后 SHA-256 = `07d20985cf24ab8007257a4f8d2de08ba147856293ca9bb61755ea91016deca1`（与 Report 记录一致）。正式 Review：[Review](../../reviews/057-webview2-ui-thread-evidence-and-switch-lag-review.md)；正式 Report：[Report](../../reports/057-webview2-ui-thread-evidence-and-switch-lag-report.md)（Report 已如实记录 O-04：200 次刷新对照夹具实际为 2 个网页页签）。
 - `archived`：Plan 移至 `docs/plans/archived/057-webview2-ui-thread-evidence-and-switch-lag.md`，置 `status: archived`、`current_step: 8`（8/8 全部任务勾选），frontmatter `plan_revision` 保持 6；`docs/plans/.next-id` 保持/落盘为 `058`（大于所有活跃/归档 Plan 编号最大值 057，且不低于 058）。以下另起 `cleaned` 收尾收据完成 worktree/分支/临时暂存区清理与最终提交。
+
+- `cleaned`（2026-12-22 收尾）：worktree 移除前实测 `git status` 干净、`git log main..plan-057` 为空，并运行 `wt-guard.ps1` 于 worktree 输出 `wt-guard: clean`（exit 0，无 reparse point）；`git worktree remove` 成功、worktree 目录已不存在、`git branch -d plan-057` 成功删除已合并分支（原 HEAD `57cf7f5`），`git worktree list` 只剩主检出。临时产物目录 `D:/autostack/plan-artifacts/auto-scape/plan-057/` 在确认持久结论已折叠进本 Plan（§8.1/§9）及 Report/Review 后过 `wt-guard` clean 删除，保留登记 `D:/autostack/plan-artifacts/.retention/policy.json` 已更新为 `cleaned (scratch removed at merge)`（无遗留 hold）。主检出预存用户项（原有 `Cargo.lock` 修改与 `diag.obj`/`key_router.obj`/`test_cuas.obj`）全程未触碰。
 
 ## 10. 待澄清事项
 
