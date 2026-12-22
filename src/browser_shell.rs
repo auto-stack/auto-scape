@@ -950,6 +950,8 @@ pub struct AutoscapeHost {
     webview_sync_started: bool,
     #[cfg(windows)]
     webview_evidence: Option<serde_json::Value>,
+    #[cfg(windows)]
+    webview_evidence_idle_synced: bool,
     /// PLAN-011：自定义无标题栏模式（独立窗口默认启用；测试可显式覆写）。
     custom_titlebar_override: Option<bool>,
     /// PLAN-012：地址栏焦点态测试覆写。
@@ -1291,6 +1293,8 @@ impl AutoscapeHost {
             webview_sync_started: false,
             #[cfg(windows)]
             webview_evidence: None,
+            #[cfg(windows)]
+            webview_evidence_idle_synced: false,
             custom_titlebar_override: None,
             address_focused_override: None,
             focus_epoch: Arc::new(AtomicU64::new(0)),
@@ -7173,8 +7177,10 @@ impl AutoscapeHost {
         for outcome in outcomes {
             self.handle_webview_outcome(outcome);
         }
-        if had_commands || had_outcomes || !self.script_done() {
+        let script_done_now = self.script_done();
+        if had_commands || had_outcomes || !script_done_now || !self.webview_evidence_idle_synced {
             self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
+            self.webview_evidence_idle_synced = script_done_now;
         }
     }
 
@@ -9866,6 +9872,17 @@ mod plan057_tests {
             .with_webview_probe(opts);
         host.webview_sync_started = true;
 
+        host.step();
+        assert_eq!(
+            crate::webview_probe::test_probe_snapshot_builds(),
+            1,
+            "first sync seeds cross-thread cache once"
+        );
+        let (meta_len, cb_len) = crate::webview_probe::test_probe_log_lengths();
+        assert_eq!(meta_len, 4096, "response_metadata must be trimmed by tick");
+        assert_eq!(cb_len, 4096, "callbacks must be trimmed by tick");
+
+        let builds_after_seed = crate::webview_probe::test_probe_snapshot_builds();
         let t0 = Instant::now();
         for _ in 0..5 {
             host.step();
@@ -9873,14 +9890,11 @@ mod plan057_tests {
         let elapsed = t0.elapsed();
         assert_eq!(
             crate::webview_probe::test_probe_snapshot_builds(),
-            0,
-            "steady-state step() must not build full evidence snapshots"
+            builds_after_seed,
+            "steady-state step() must not build full evidence snapshots after cache seeded"
         );
-        let (meta_len, cb_len) = crate::webview_probe::test_probe_log_lengths();
-        assert_eq!(meta_len, 4096, "response_metadata must be trimmed by tick");
-        assert_eq!(cb_len, 4096, "callbacks must be trimmed by tick");
         eprintln!(
-            "p057_v01 5 steps with 50k seeded logs elapsed: {:.3}ms",
+            "p057_v01 5 steady steps with seeded cache elapsed: {:.3}ms",
             elapsed.as_secs_f64() * 1000.0
         );
 
@@ -9888,8 +9902,8 @@ mod plan057_tests {
         assert!(ev["webview_probe"].is_object());
         assert_eq!(
             crate::webview_probe::test_probe_snapshot_builds(),
-            1,
-            "explicit evidence() builds one fresh snapshot on demand"
+            builds_after_seed + 1,
+            "explicit UI-thread evidence() builds one fresh snapshot on demand"
         );
         assert_eq!(
             ev["webview_probe"]["response_metadata"].as_array().map(|a| a.len()),
@@ -9953,30 +9967,43 @@ mod plan057_xthread_tests {
             .with_webview_probe(opts);
         host.webview_sync_started = true;
 
-        crate::webview_probe::test_insert_script_result("s1");
-        assert!(host.wait_action_satisfied(&ShellAction::WebViewWaitEval("s1".to_string())));
-        assert_eq!(crate::webview_probe::test_probe_snapshot_builds(), 0);
-
-        let tid = host.active_tab().id;
-        host.webview_commands
-            .push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: tid });
+        host.install_script(vec![(1, ShellAction::WebViewWaitEval("late_key".to_string()))]);
         host.step();
+        assert!(!host.script_done(), "script must be waiting on unsatisfied late_key at tick 1");
+
+        crate::webview_probe::test_insert_script_result("late_key");
+        assert!(host.webview_commands.is_empty(), "completion-edge test requires zero queued commands");
+
+        host.step();
+        assert!(host.script_done(), "script must reach completion edge after late_key inserted");
+        let builds_after_edge = crate::webview_probe::test_probe_snapshot_builds();
+        assert!(builds_after_edge >= 2, "completion edge should refresh cache once beyond seed build");
+
+        for _ in 0..3 {
+            host.step();
+        }
+        assert_eq!(
+            crate::webview_probe::test_probe_snapshot_builds(),
+            builds_after_edge,
+            "steady ticks after completion edge must not rebuild evidence snapshots"
+        );
 
         let shared = Arc::new(Mutex::new(host));
-        let (before_cross, cross_builds) = {
+        let before_cross = {
             let shared2 = Arc::clone(&shared);
-            std::thread::spawn(move || {
-                let h = shared2.lock().unwrap();
-                (h.evidence(), crate::webview_probe::test_probe_snapshot_builds())
-            })
-            .join()
-            .unwrap()
+            std::thread::spawn(move || shared2.lock().unwrap().evidence())
+                .join()
+                .unwrap()
         };
         let wp = &before_cross["webview_probe"];
         assert!(wp.is_object(), "cross-thread evidence must fall back to UI cache: {wp}");
-        assert_eq!(wp["script_results"]["s1"]["ok"], true, "s1 in cross-thread cache: {wp}");
+        assert_eq!(wp["script_results"]["late_key"]["ok"], true, "completion-edge key must be in cross-thread cache: {wp}");
         assert_eq!(wp["closed_cleanly"], false);
-        assert_eq!(cross_builds, 0, "cross-thread reader has no thread-local PROBE snapshot");
+        assert_eq!(
+            crate::webview_probe::test_probe_snapshot_builds(),
+            builds_after_edge,
+            "cross-thread evidence read must not build snapshots on UI thread"
+        );
 
         crate::webview_probe::test_insert_script_result("s2");
         {
@@ -10002,6 +10029,7 @@ mod plan057_xthread_tests {
         assert_eq!(after_cross["webview_probe"]["script_results"]["s2"]["ok"], true);
 
         drop(shared);
+        drop(tmp);
         let secs = started.elapsed().as_secs_f64();
         eprintln!("p057_v06_cross_thread_evidence_ondemand_and_close_clean_state elapsed: {secs:.3}s");
         assert!(secs <= 10.0);

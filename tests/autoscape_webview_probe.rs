@@ -382,6 +382,11 @@ fn p004_v01b_http_redirect_cjk_and_https() {
             && e["address"].as_str().is_some_and(|a| a.ends_with("/page1"))),
         "redirect did not commit /page1: {nav_log:?}"
     );
+    assert!(
+        !probe["script_results"]["sec"].is_null(),
+        "before_window_close must contain final completed eval key `sec` (F-01): {}",
+        probe["script_results"]
+    );
     let p1 = &probe["script_results"]["p1"];
     assert!(p1["scrollY"].as_i64().unwrap_or(0) > 0, "scroll failed: {p1}");
     assert_eq!(p1["inputValue"], "中文测试");

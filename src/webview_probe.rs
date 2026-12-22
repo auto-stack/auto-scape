@@ -2277,6 +2277,7 @@ fn on_permission_profile_ready(
         }
         if let Err(err) = result {
             failed_controller = state.com_tabs.remove(&tab_id);
+            state.apply_cache.remove(tab_id);
             if let Some(url) = tab.pending_url.take() {
                 state.outcomes.push_back(WebViewOutcome::Failed {
                     tab_id,
