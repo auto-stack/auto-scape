@@ -402,13 +402,13 @@ widget App {
                 button "compassAutoScape" { onclick: .OpenAddress("app://auto.gallery/"), style: "h-8 w-8 p-0 rounded-md bg-transparent text-primary hover:bg-background" }
                 for tab in .tabs {
                     if tab.active {
-                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-indigo-100 dark:bg-indigo-900") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 max-w-[172px] px-1.5 truncate rounded bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-50 dark:hover:bg-indigo-800" }
-                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-200 dark:hover:bg-indigo-800" }
+                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-primary/15 hover:bg-primary/25") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50" }
+                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-primary/20" }
                         }
                     } else {
-                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-transparent") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 max-w-[172px] px-1.5 truncate rounded bg-transparent text-sm text-muted-foreground hover:bg-background hover:text-foreground" }
+                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-transparent hover:bg-background") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm text-muted-foreground hover:text-foreground" }
                             button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
                         }
                     }
