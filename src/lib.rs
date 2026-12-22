@@ -43,3 +43,4 @@ pub mod web_engine;
 #[cfg(windows)]
 pub mod webview_probe;
 pub mod workspace_ux;
+pub mod zero_omega;

@@ -208,7 +208,11 @@ widget App {
         SyncLoginPrompt(bool, str, int, bool),
         SyncLoadingView(bool, str, str),
         ToggleProxyEnabled,
-        SyncProxyQuick(bool, str)
+        SyncProxyQuick(bool, str),
+        InstallZeroOmega,
+        OmegaSelectProfile(str),
+        OmegaQuickAddHost,
+        SyncZeroOmega(bool, str, int)
     }
 
     bind {
@@ -385,6 +389,9 @@ widget App {
         var loading_view_label str = "⠋ 正在加载页面..."
         var proxy_enabled bool = true
         var proxy_badge str = "代理: 系统"
+        var omega_plugin_active bool = false
+        var omega_active_profile str = "system"
+        var omega_profile_count int = 4
     }
 
     view {
@@ -720,6 +727,24 @@ widget App {
                                 }
                                 if .proxy_status != "" {
                                     text .proxy_status { style: "font-mono text-xs text-muted-foreground" }
+                                }
+                            }
+                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                row (style: "w-full items-center justify-between") {
+                                    text "ZeroOmega 情景模式 (APE 插件)" { style: "text-sm font-semibold text-foreground" }
+                                    if .omega_plugin_active {
+                                        text f"已启用 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-primary" }
+                                    } else {
+                                        text f"未安装 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-muted-foreground" }
+                                    }
+                                }
+                                row (style: "gap-2 flex-wrap") {
+                                    button "启用 ZeroOmega 插件" { onclick: .InstallZeroOmega, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    button "直连" { onclick: .OmegaSelectProfile("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    button "系统" { onclick: .OmegaSelectProfile("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    button "Proxy (HTTPS→SOCKS5)" { onclick: .OmegaSelectProfile("proxy"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                    button "AutoSwitch" { onclick: .OmegaSelectProfile("auto_switch"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                    button "当前域名加入 AutoSwitch" { onclick: .OmegaQuickAddHost, style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
                                 }
                             }
                             col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
@@ -2381,6 +2406,24 @@ widget App {
         .SyncProxyQuick(enabled bool, badge str) -> {
             .proxy_enabled = enabled
             .proxy_badge = badge
+        }
+        .InstallZeroOmega -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "install_zero_omega"
+        }
+        .OmegaSelectProfile(name str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "omega_select_profile"
+            .cmd_arg = name
+        }
+        .OmegaQuickAddHost -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "omega_quick_add_host"
+        }
+        .SyncZeroOmega(active bool, profile str, count int) -> {
+            .omega_plugin_active = active
+            .omega_active_profile = profile
+            .omega_profile_count = count
         }
     }
 }

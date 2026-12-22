@@ -937,6 +937,7 @@ pub struct AutoscapeHost {
     ape_host: crate::ape_host::AutoscapeApeHost,
     /// PLAN-022：受控 `browser.proxy` 宿主原语与本地 PAC 服务。
     proxy_manager: crate::proxy_manager::ProxyManager,
+    zero_omega: crate::zero_omega::OmegaStore,
     /// PLAN-023：受控 ADP（Auto DevTools Protocol）审计与最近一次响应。
     adp_audit: Vec<crate::adp::AdpAuditEntry>,
     adp_next_seq: u64,
@@ -1059,6 +1060,7 @@ impl AutoscapeHost {
         let search_engine = search_store.load();
         let zoom = crate::daily_browsing::ZoomManager::load(config_root.clone());
         let mut proxy_manager = crate::proxy_manager::ProxyManager::open(config_root.clone());
+        let zero_omega = crate::zero_omega::OmegaStore::open(config_root.clone());
         if let Some(err) = proxy_manager.load_error.take() {
             errors.push(format!("proxy_manager: {err}"));
         }
@@ -1267,6 +1269,7 @@ impl AutoscapeHost {
             history_clear_confirm: false,
             ape_host,
             proxy_manager,
+            zero_omega,
             adp_audit: Vec::new(),
             adp_next_seq: 0,
             adp_last_response: serde_json::Value::Null,
@@ -3371,6 +3374,8 @@ impl AutoscapeHost {
     fn sync_proxy_to_host_and_webview(&mut self) {
         self.ape_host
             .set_host_context("__browser_proxy", self.proxy_manager.status_json());
+        self.ape_host
+            .set_host_context("__zero_omega", self.zero_omega.summary_json());
         #[cfg(windows)]
         if self.webview_probe_enabled() {
             self.webview_commands
@@ -3378,6 +3383,103 @@ impl AutoscapeHost {
                     proxy_args: self.proxy_manager.webview2_proxy_args(),
                 });
         }
+    }
+
+    // ── PLAN-051: Official ZeroOmega APE Plugin Integration ──
+
+    pub fn zero_omega(&self) -> &crate::zero_omega::OmegaStore {
+        &self.zero_omega
+    }
+
+    pub fn zero_omega_mut(&mut self) -> &mut crate::zero_omega::OmegaStore {
+        &mut self.zero_omega
+    }
+
+    pub fn zero_omega_plugin_installed(&self) -> bool {
+        self.ape_host.has_capability(
+            crate::zero_omega::ZERO_OMEGA_PLUGIN_ID,
+            crate::ape_host::CAP_BROWSER_PROXY,
+        )
+    }
+
+    /// Compiles, packs, installs, and authorizes the built-in ZeroOmega APE plugin
+    /// (`plugins/zero-omega/`, `ape.plugin/v2`, permission `browser.proxy`).
+    pub fn install_builtin_zero_omega_plugin(&mut self) -> Result<String, String> {
+        let plugin_id = crate::zero_omega::ZERO_OMEGA_PLUGIN_ID;
+        if self.zero_omega_plugin_installed() {
+            self.ape_host
+                .set_host_context("__zero_omega", self.zero_omega.summary_json());
+            return Ok(plugin_id.to_string());
+        }
+        let cfg_root = self
+            .settings_store
+            .path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stage_dir = cfg_root.join("ape").join("zero-omega-build");
+        let payload_dir = stage_dir.join("payload");
+        let bundles_dir = cfg_root.join("ape").join("bundles");
+        std::fs::create_dir_all(&payload_dir)
+            .map_err(|e| format!("create zero-omega payload dir: {e}"))?;
+        std::fs::create_dir_all(&bundles_dir)
+            .map_err(|e| format!("create zero-omega bundles dir: {e}"))?;
+
+        let pac_src = include_str!("../plugins/zero-omega/pac.at");
+        let code_src = include_str!("../plugins/zero-omega/src/zero_omega.at");
+        let abc = auto_ape::av::compile_text_str_abc(code_src.as_bytes())
+            .map_err(|e| format!("compile zero_omega.at: {e}"))?;
+        let pac_path = stage_dir.join("pac.at");
+        std::fs::write(&pac_path, pac_src).map_err(|e| format!("write zero-omega pac.at: {e}"))?;
+        std::fs::write(payload_dir.join("zero_omega.abc"), &abc)
+            .map_err(|e| format!("write zero_omega.abc: {e}"))?;
+
+        let pkg_path = bundles_dir.join(format!("{plugin_id}.apepkg"));
+        auto_ape::store::pack_apepkg(&pac_path, &payload_dir, &pkg_path)
+            .map_err(|e| format!("pack zero-omega.apepkg: {e}"))?;
+
+        if self.ape_host.authorize(plugin_id).is_err() {
+            self.ape_host
+                .install_package(&pkg_path)
+                .map_err(|e| format!("install zero-omega.apepkg: {e}"))?;
+        }
+        self.ape_host
+            .set_host_context("__zero_omega", self.zero_omega.summary_json());
+        Ok(plugin_id.to_string())
+    }
+
+    pub fn zero_omega_activate_profile(&mut self, profile_name: &str) -> Result<u64, String> {
+        let cfg = self.zero_omega.compile_profile_to_proxy_config(profile_name)?;
+        let rev = if self.zero_omega_plugin_installed() {
+            self.proxy_manager
+                .apply_from_plugin(crate::zero_omega::ZERO_OMEGA_PLUGIN_ID, cfg)?
+        } else {
+            self.proxy_manager.apply_builtin(cfg)?
+        };
+        self.zero_omega.set_active_profile(profile_name)?;
+        self.sync_proxy_to_host_and_webview();
+        self.proxy_panel_error.clear();
+        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+        Ok(rev)
+    }
+
+    pub fn zero_omega_quick_add_active_host(
+        &mut self,
+        target_profile: &str,
+    ) -> Result<String, String> {
+        let url = self.active_tab_url_string();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("当前页签不是 HTTP/HTTPS 网页".into());
+        }
+        let host = crate::zero_omega::extract_url_host(&url);
+        if host.is_empty() {
+            return Err("无法解析当前页签域名".into());
+        }
+        let pat = self
+            .zero_omega
+            .quick_add_host_rule("auto_switch", &host, target_profile)?;
+        let _ = self.zero_omega_activate_profile("auto_switch")?;
+        Ok(pat)
     }
 
     /// PLAN-022：应用内建代理策略（Direct / System / Fixed / AutoSwitch）。
@@ -3441,6 +3543,67 @@ impl AutoscapeHost {
                         plugin_id,
                         format!("invalid ProxyConfig payload: {err}"),
                     );
+                }
+            }
+        } else if kind == "browser.proxy.omega" {
+            if !self
+                .ape_host
+                .has_capability(plugin_id, crate::ape_host::CAP_BROWSER_PROXY)
+            {
+                self.proxy_manager
+                    .record_refusal(plugin_id, "missing capability browser.proxy");
+                return;
+            }
+            let action = host_action
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match action {
+                "activate" => {
+                    let profile = host_action
+                        .get("profile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("system");
+                    match self.zero_omega.compile_profile_to_proxy_config(profile) {
+                        Ok(cfg) => {
+                            if self.proxy_manager.apply_from_plugin(plugin_id, cfg).is_ok() {
+                                let _ = self.zero_omega.set_active_profile(profile);
+                                self.sync_proxy_to_host_and_webview();
+                            }
+                        }
+                        Err(err) => {
+                            self.proxy_manager
+                                .record_refusal(plugin_id, format!("omega activate failed: {err}"));
+                        }
+                    }
+                }
+                "quick_add_current_host" => {
+                    let target = host_action
+                        .get("target")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("proxy");
+                    let url = self.active_tab_url_string();
+                    let host = crate::zero_omega::extract_url_host(&url);
+                    if !host.is_empty()
+                        && (url.starts_with("http://") || url.starts_with("https://"))
+                        && self
+                            .zero_omega
+                            .quick_add_host_rule("auto_switch", &host, target)
+                            .is_ok()
+                    {
+                        if let Ok(cfg) =
+                            self.zero_omega.compile_profile_to_proxy_config("auto_switch")
+                        {
+                            if self.proxy_manager.apply_from_plugin(plugin_id, cfg).is_ok() {
+                                let _ = self.zero_omega.set_active_profile("auto_switch");
+                                self.sync_proxy_to_host_and_webview();
+                            }
+                        }
+                    }
+                }
+                other => {
+                    self.proxy_manager
+                        .record_refusal(plugin_id, format!("unknown omega action `{other}`"));
                 }
             }
         } else if kind == "adp.request" {

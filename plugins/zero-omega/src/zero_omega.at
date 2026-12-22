@@ -1,0 +1,18 @@
+fn main(input str) str {
+    if input.contains("\"action\":\"activate_direct\"") {
+        return "{\"title\":\"ZeroOmega: Direct\",\"view\":{\"kind\":\"text\",\"value\":\"Active profile: direct\"},\"host_action\":{\"type\":\"browser.proxy.omega\",\"action\":\"activate\",\"profile\":\"direct\"}}"
+    }
+    if input.contains("\"action\":\"activate_system\"") {
+        return "{\"title\":\"ZeroOmega: System\",\"view\":{\"kind\":\"text\",\"value\":\"Active profile: system\"},\"host_action\":{\"type\":\"browser.proxy.omega\",\"action\":\"activate\",\"profile\":\"system\"}}"
+    }
+    if input.contains("\"action\":\"activate_proxy\"") {
+        return "{\"title\":\"ZeroOmega: Proxy\",\"view\":{\"kind\":\"text\",\"value\":\"Active profile: proxy (HTTPS->SOCKS5)\"},\"host_action\":{\"type\":\"browser.proxy.omega\",\"action\":\"activate\",\"profile\":\"proxy\"}}"
+    }
+    if input.contains("\"action\":\"activate_auto_switch\"") {
+        return "{\"title\":\"ZeroOmega: AutoSwitch\",\"view\":{\"kind\":\"text\",\"value\":\"Active profile: auto_switch\"},\"host_action\":{\"type\":\"browser.proxy.omega\",\"action\":\"activate\",\"profile\":\"auto_switch\"}}"
+    }
+    if input.contains("\"action\":\"quick_add_host\"") {
+        return "{\"title\":\"ZeroOmega: Rule Added\",\"view\":{\"kind\":\"text\",\"value\":\"Added current host to auto_switch\"},\"host_action\":{\"type\":\"browser.proxy.omega\",\"action\":\"quick_add_current_host\",\"target\":\"proxy\"}}"
+    }
+    return "{\"title\":\"ZeroOmega (APE)\",\"view\":{\"kind\":\"text\",\"value\":\"ZeroOmega APE plugin ready\"}}"
+}

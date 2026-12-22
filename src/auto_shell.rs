@@ -197,6 +197,14 @@ struct SyncSnapshot {
     login_prompt: LoginPromptSyncRow,
     loading_view: LoadingViewSyncRow,
     proxy_quick: ProxyQuickSyncRow,
+    zero_omega: ZeroOmegaSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZeroOmegaSyncRow {
+    plugin_active: bool,
+    active_profile: String,
+    profile_count: i32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1100,6 +1108,11 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             enabled: host.proxy_enabled(),
             badge: host.proxy_badge(),
         },
+        zero_omega: ZeroOmegaSyncRow {
+            plugin_active: host.zero_omega_plugin_installed(),
+            active_profile: host.zero_omega().active_profile().to_string(),
+            profile_count: host.zero_omega().profile_count() as i32,
+        },
     }
 }
 
@@ -1831,6 +1844,18 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.zero_omega != snap.zero_omega) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncZeroOmega",
+                &[
+                    AceStateValue::Bool(snap.zero_omega.plugin_active),
+                    AceStateValue::Str(snap.zero_omega.active_profile.clone()),
+                    AceStateValue::Int(snap.zero_omega.profile_count),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2520,6 +2545,9 @@ impl AutoShellRuntime {
                 Ok(())
             }
             "toggle_proxy_enabled" => host.toggle_proxy_enabled().map(|_| ()),
+            "install_zero_omega" => host.install_builtin_zero_omega_plugin().map(|_| ()),
+            "omega_select_profile" => host.zero_omega_activate_profile(arg).map(|_| ()),
+            "omega_quick_add_host" => host.zero_omega_quick_add_active_host("proxy").map(|_| ()),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

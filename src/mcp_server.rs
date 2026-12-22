@@ -117,6 +117,7 @@ impl McpSession {
                 tool_def("window_manage", "Manage window fullscreen, InPrivate status, tab reorder/duplicate, and new-window launch args.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle_fullscreen","move_tab","duplicate_tab","new_window_args"]},"from":{"type":"integer"},"to":{"type":"integer"},"in_private":{"type":"boolean"},"url":{"type":"string"}}})),
                 tool_def("page_live_action", "Invoke live web-page loops: selection translate/clip+highlight/AutoLens capture, login prompt status/fill/dismiss, and redacted embedding provider status.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["selection_translate","selection_clip_highlight","selection_lens_capture","login_prompt_status","login_prompt_fill","login_prompt_dismiss","embedding_status"]},"selection_text":{"type":"string"},"page_url":{"type":"string"},"page_title":{"type":"string"}}})),
                 tool_def("proxy_manage", "Inspect, toggle, or configure built-in proxy policies including https->socks5 protocol mapping.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle","set_enabled","set_direct","set_system","set_https_socks5","set_fixed"]},"enabled":{"type":"boolean"},"host_port":{"type":"string"},"scheme":{"type":"string","enum":["http","socks5"]}}})),
+                tool_def("zero_omega_manage", "Manage the ZeroOmega APE proxy plugin: profiles, switch rules, AutoProxy rule lists, URL match testing, and .bak import/export.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","install_plugin","revoke_plugin","activate_profile","upsert_fixed_profile","upsert_switch_rule","upsert_rule_list","quick_add_host","test_url","import_bak","export_bak"]},"profile":{"type":"string"},"host":{"type":"string"},"port":{"type":"integer"},"scheme":{"type":"string"},"https_only":{"type":"boolean"},"condition_type":{"type":"string"},"pattern":{"type":"string"},"target_profile":{"type":"string"},"rule_list":{"type":"string"},"url":{"type":"string"},"bak_json":{"type":"string"}}})),
             ]
         })
     }
@@ -1326,6 +1327,129 @@ impl McpSession {
                             other => return Err(format!("unknown proxy_manage action `{other}`")),
                         }
                         Ok(ctx.host.proxy_manager().status_json())
+                    })
+                    .and_then(|r| r)
+            }
+            "zero_omega_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "status" => Ok(json!({
+                                "plugin_installed": ctx.host.zero_omega_plugin_installed(),
+                                "omega": ctx.host.zero_omega().summary_json(),
+                                "proxy": ctx.host.proxy_manager().status_json(),
+                            })),
+                            "install_plugin" => {
+                                let pid = ctx.host.install_builtin_zero_omega_plugin()?;
+                                Ok(json!({ "ok": true, "plugin_id": pid }))
+                            }
+                            "revoke_plugin" => {
+                                ctx.host.revoke_ape_plugin(crate::zero_omega::ZERO_OMEGA_PLUGIN_ID)?;
+                                Ok(json!({
+                                    "ok": true,
+                                    "plugin_installed": ctx.host.zero_omega_plugin_installed(),
+                                    "proxy": ctx.host.proxy_manager().status_json(),
+                                }))
+                            }
+                            "activate_profile" => {
+                                let profile = args.get("profile").and_then(|v| v.as_str()).unwrap_or("system");
+                                let rev = ctx.host.zero_omega_activate_profile(profile)?;
+                                Ok(json!({
+                                    "ok": true,
+                                    "revision": rev,
+                                    "active_profile": ctx.host.zero_omega().active_profile(),
+                                    "proxy": ctx.host.proxy_manager().status_json(),
+                                }))
+                            }
+                            "upsert_fixed_profile" => {
+                                let name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("proxy").to_string();
+                                let host = args.get("host").and_then(|v| v.as_str()).unwrap_or("127.0.0.1").to_string();
+                                let port = args.get("port").and_then(|v| v.as_u64()).unwrap_or(1080) as u16;
+                                let scheme = match args.get("scheme").and_then(|v| v.as_str()).unwrap_or("socks5") {
+                                    "http" => crate::proxy_manager::ProxyScheme::Http,
+                                    "https" => crate::proxy_manager::ProxyScheme::Https,
+                                    "socks4" => crate::proxy_manager::ProxyScheme::Socks4,
+                                    _ => crate::proxy_manager::ProxyScheme::Socks5,
+                                };
+                                let https_only = args.get("https_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let srv = crate::zero_omega::OmegaProxyServer { scheme, host, port };
+                                let prof = crate::zero_omega::OmegaProfile::FixedProfile {
+                                    name: name.clone(),
+                                    color: "#3b82f6".into(),
+                                    fallback_proxy: (!https_only).then(|| srv.clone()),
+                                    proxy_for_http: None,
+                                    proxy_for_https: https_only.then_some(srv),
+                                    proxy_for_ftp: None,
+                                    bypass_list: vec!["localhost".into(), "127.0.0.1".into(), "<local>".into()],
+                                };
+                                ctx.host.zero_omega_mut().upsert_profile(prof)?;
+                                Ok(json!({ "ok": true, "profile": name }))
+                            }
+                            "upsert_switch_rule" => {
+                                let sw_name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("auto_switch");
+                                let cond_type = args.get("condition_type").and_then(|v| v.as_str()).unwrap_or("HostWildcardCondition");
+                                let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let target = args.get("target_profile").and_then(|v| v.as_str()).unwrap_or("proxy").to_string();
+                                let cond = match cond_type {
+                                    "HostRegexCondition" => crate::zero_omega::OmegaCondition::HostRegexCondition { pattern },
+                                    "UrlWildcardCondition" => crate::zero_omega::OmegaCondition::UrlWildcardCondition { pattern },
+                                    "UrlRegexCondition" => crate::zero_omega::OmegaCondition::UrlRegexCondition { pattern },
+                                    "BypassCondition" => crate::zero_omega::OmegaCondition::BypassCondition { pattern },
+                                    "FalseCondition" => crate::zero_omega::OmegaCondition::FalseCondition,
+                                    _ => crate::zero_omega::OmegaCondition::HostWildcardCondition { pattern },
+                                };
+                                let mut prof = ctx.host.zero_omega().get_profile(sw_name).cloned().unwrap_or_else(|| {
+                                    crate::zero_omega::OmegaProfile::SwitchProfile {
+                                        name: sw_name.to_string(),
+                                        color: "#8b5cf6".into(),
+                                        default_profile_name: "direct".into(),
+                                        rules: Vec::new(),
+                                    }
+                                });
+                                if let crate::zero_omega::OmegaProfile::SwitchProfile { ref mut rules, .. } = prof {
+                                    rules.insert(0, crate::zero_omega::OmegaSwitchRule { condition: cond, profile_name: target });
+                                }
+                                ctx.host.zero_omega_mut().upsert_profile(prof)?;
+                                Ok(json!({ "ok": true, "profile": sw_name }))
+                            }
+                            "upsert_rule_list" => {
+                                let name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("gfwlist").to_string();
+                                let rule_list = args.get("rule_list").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                let target = args.get("target_profile").and_then(|v| v.as_str()).unwrap_or("proxy").to_string();
+                                ctx.host.zero_omega_mut().upsert_profile(crate::zero_omega::OmegaProfile::RuleListProfile {
+                                    name: name.clone(),
+                                    color: "#f59e0b".into(),
+                                    format: "AutoProxy".into(),
+                                    source_url: String::new(),
+                                    rule_list,
+                                    match_profile_name: target,
+                                    default_profile_name: "direct".into(),
+                                })?;
+                                Ok(json!({ "ok": true, "profile": name }))
+                            }
+                            "quick_add_host" => {
+                                let target = args.get("target_profile").and_then(|v| v.as_str()).unwrap_or("proxy");
+                                let added = ctx.host.zero_omega_quick_add_active_host(target)?;
+                                Ok(json!({ "ok": true, "pattern": added }))
+                            }
+                            "test_url" => {
+                                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("https://example.com/");
+                                let prof = args.get("profile").and_then(|v| v.as_str()).unwrap_or_else(|| ctx.host.zero_omega().active_profile());
+                                let m = ctx.host.zero_omega().resolve_url(prof, url)?;
+                                Ok(serde_json::to_value(m).unwrap_or(json!({})))
+                            }
+                            "export_bak" => {
+                                let bak = ctx.host.zero_omega().export_zero_omega_bak()?;
+                                Ok(json!({ "ok": true, "bak_json": bak }))
+                            }
+                            "import_bak" => {
+                                let raw = args.get("bak_json").and_then(|v| v.as_str()).unwrap_or("");
+                                let count = ctx.host.zero_omega_mut().import_zero_omega_bak(raw)?;
+                                Ok(json!({ "ok": true, "imported": count }))
+                            }
+                            other => Err(format!("unknown zero_omega_manage action `{other}`")),
+                        }
                     })
                     .and_then(|r| r)
             }

@@ -1,5 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
+> 2026-12-22 · r35 · **Design 36（PLAN-049~051）全部完成并合入 `main`**：日用体验打磨（无黑框 GUI 子系统、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https=socks5://host:port` + 总开关 + `proxy_manage`），以及基于 `ape.plugin/v2` + `browser.proxy` 的官方 **ZeroOmega APE 插件**（`plugins/zero-omega/`，7 类情景模式、6 类匹配条件、AutoProxy/Base64 RuleList、URL 匹配测试器、标准 `.bak` 导入导出、`zero_omega_manage` MCP 工具，总计 53 工具，0 warnings；顺手修复 `has_capability` 未校验 `is_authorized` 的撤权漏洞）。
 > 2026-12-22 · r34 · **PLAN-049 & PLAN-050 已完成并合入 `main`**：完成 GUI 子系统无黑框、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态（PLAN-049），以及完整内建代理（`ProtocolMap` `https=socks5://host:port`、总开关记忆与状态栏快捷切换、`reqwest` 代理 URL 导出、`proxy_manage` MCP 工具，总计 52 工具，0 warnings）。
 > 2026-12-22 · r33 · **Design 36（PLAN-049~051）立项**：日用体验打磨（无黑框 GUI 子系统、多分辨率应用图标与标题栏 Logo、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https`→`socks5` 与总开关）及 APE 版 ZeroOmega 插件复刻。见 [Design 36](../autoscape/36-daily-ux-polish-and-zeroomega-proxy.md) 与 §4.8。
 > 2026-12-22 · r32 · **PLAN-048 已完成并合入 `main`**：网页活体闭环——WebView2 划词右键菜单（划词翻译/高亮批注并剪藏/AutoLens 采集选区）、导航完成自动探测登录表单并在状态栏弹出快捷填充/保存提示（零明文、零 Z-order 遮挡）、`settings.ai.embedding_url` 接入 `PageMemoryIndex` 混合向量记忆（支持 HTTP/HTTPS OpenAI 兼容 `/v1/embeddings` 与维度失配/离线平滑回退），新增 `page_live_action` MCP 工具（总计 51 工具，0 warnings）。
@@ -184,7 +185,7 @@ flowchart TD
 |---|---|---|
 | **PLAN-049 · GUI 子系统、图标、页签与加载体验** | `#![windows_subsystem = "windows"]` + CLI `AttachConsole`、多分辨率 `.ico`（PE + `WM_SETICON` + 标题栏 Logo）、页签视觉宽度截断（`...` + `\u{EE03}` hint）且固定 `×`、收藏栏默认仅新标签页/首页显示、实时 pending URL 与动态“加载中”主视图。 | 已归档 |
 | **PLAN-050 · 完整内建代理与 HTTPS→SOCKS5 开关** | `ProxyConfig::ProtocolMap`（支持 `https=socks5://host:port`）、总开关记忆上次策略、WebView2 与 `reqwest` 同策略联动、工具栏代理徽章与快捷开关。 | 已归档 |
-| **PLAN-051 · ZeroOmega APE 插件完全复刻** | 官方插件 `plugins/zero-omega/`（`ape.plugin/v2` + `browser.proxy`）：Direct/System/Fixed/PAC/Switch/RuleList/Virtual 全情景模式、AutoProxy 列表解析、URL 匹配测试器、一键添加条件、标准 ZeroOmega `.bak` JSON 导入导出与撤权回退。 | 待实施 |
+| **PLAN-051 · ZeroOmega APE 插件完全复刻** | 官方插件 `plugins/zero-omega/`（`ape.plugin/v2` + `browser.proxy`）：Direct/System/Fixed/PAC/Switch/RuleList/Virtual 全情景模式、AutoProxy 列表解析、URL 匹配测试器、一键添加条件、标准 ZeroOmega `.bak` JSON 导入导出与撤权回退。 | 已归档 |
 
 ## 5. 接口准入与研究截止点
 

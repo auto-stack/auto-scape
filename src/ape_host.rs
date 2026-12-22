@@ -237,6 +237,9 @@ impl AutoscapeApeHost {
         let Ok(cat) = self.sdk.catalog() else {
             return false;
         };
+        if cat.is_authorized(plugin_id) != Some(true) {
+            return false;
+        }
         let Some(granted) = cat.granted_permissions(plugin_id) else {
             return false;
         };

@@ -22,6 +22,7 @@ pub const MAX_BYPASS_ENTRIES: usize = 64;
 pub const MAX_BYPASS_ENTRY_BYTES: usize = 128;
 pub const MAX_PAC_RULES: usize = 256;
 pub const MAX_PATTERN_BYTES: usize = 253;
+pub const MAX_PAC_SCRIPT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +106,12 @@ pub enum ProxyConfig {
     AutoSwitch {
         rules: Vec<ProxyRule>,
         fallback: ProxyTarget,
+    },
+    /// PLAN-051: full custom PAC script (used by ZeroOmega Switch/RuleList/Pac profiles).
+    PacScript {
+        script: String,
+        #[serde(default)]
+        label: String,
     },
 }
 
@@ -248,6 +255,21 @@ pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
             for rule in rules {
                 validate_rule_pattern(&rule.pattern)?;
                 validate_target(&rule.target)?;
+            }
+            Ok(())
+        }
+        ProxyConfig::PacScript { script, .. } => {
+            if script.trim().is_empty() {
+                return Err("PAC script must not be empty".into());
+            }
+            if script.len() > MAX_PAC_SCRIPT_BYTES {
+                return Err(format!("PAC script exceeds {MAX_PAC_SCRIPT_BYTES} bytes"));
+            }
+            if script.contains('\0') {
+                return Err("PAC script must not contain NUL bytes".into());
+            }
+            if !script.contains("FindProxyForURL") {
+                return Err("PAC script must define FindProxyForURL".into());
             }
             Ok(())
         }
@@ -497,6 +519,13 @@ impl ProxyManager {
                 "代理: 关".into()
             }
             ProxyConfig::AutoSwitch { .. } => "代理: 自动分流".into(),
+            ProxyConfig::PacScript { label, .. } => {
+                if label.trim().is_empty() {
+                    "代理: PAC".into()
+                } else {
+                    format!("代理: {label}")
+                }
+            }
         }
     }
 
@@ -522,7 +551,10 @@ impl ProxyManager {
                 .or(fallback.as_ref())
                 .or(http.as_ref())
                 .map(|ep| format!("{}://{}:{}", ep.scheme.cli_scheme(), ep.host, ep.port)),
-            ProxyConfig::Direct | ProxyConfig::System | ProxyConfig::AutoSwitch { .. } => None,
+            ProxyConfig::Direct
+            | ProxyConfig::System
+            | ProxyConfig::AutoSwitch { .. }
+            | ProxyConfig::PacScript { .. } => None,
         }
     }
 
@@ -547,7 +579,10 @@ impl ProxyManager {
     }
 
     pub fn pac_url(&self) -> Option<String> {
-        if matches!(self.active_policy, ProxyConfig::AutoSwitch { .. }) {
+        if matches!(
+            self.active_policy,
+            ProxyConfig::AutoSwitch { .. } | ProxyConfig::PacScript { .. }
+        ) {
             self.pac_server.as_ref().map(|s| s.url(self.revision))
         } else {
             None
@@ -555,8 +590,12 @@ impl ProxyManager {
     }
 
     fn sync_pac_server(&mut self) -> Result<(), String> {
-        if let ProxyConfig::AutoSwitch { rules, fallback } = &self.active_policy {
-            let script = compile_pac_script(rules, fallback)?;
+        let maybe_script = match &self.active_policy {
+            ProxyConfig::AutoSwitch { rules, fallback } => Some(compile_pac_script(rules, fallback)?),
+            ProxyConfig::PacScript { script, .. } => Some(script.clone()),
+            _ => None,
+        };
+        if let Some(script) = maybe_script {
             if let Some(srv) = &self.pac_server {
                 srv.update_script(script);
             } else {
@@ -729,7 +768,7 @@ impl ProxyManager {
                 }
                 args
             }
-            ProxyConfig::AutoSwitch { .. } => {
+            ProxyConfig::AutoSwitch { .. } | ProxyConfig::PacScript { .. } => {
                 if let Some(url) = self.pac_url() {
                     vec![format!("--proxy-pac-url={url}")]
                 } else {
@@ -746,6 +785,7 @@ impl ProxyManager {
             ProxyConfig::Fixed { .. } => "fixed",
             ProxyConfig::ProtocolMap { .. } => "protocol_map",
             ProxyConfig::AutoSwitch { .. } => "auto_switch",
+            ProxyConfig::PacScript { .. } => "pac_script",
         };
         serde_json::json!({
             "revision": self.revision,

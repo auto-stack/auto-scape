@@ -1,0 +1,10 @@
+{
+  schema: "ape.plugin/v2"
+  id: "autoscape.zero-omega"
+  version: "1.0.0"
+  host: "autoscape"
+  permissions: ["ui.render", "code.abc", "storage.plugin", "browser.proxy"]
+  contributes: [
+    { id: "zero-omega-tab", point: "ui.editor_tab/v1", payload: "abc", file: "zero_omega.abc" }
+  ]
+}
