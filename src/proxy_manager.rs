@@ -23,6 +23,21 @@ pub const MAX_BYPASS_ENTRY_BYTES: usize = 128;
 pub const MAX_PAC_RULES: usize = 256;
 pub const MAX_PATTERN_BYTES: usize = 253;
 pub const MAX_PAC_SCRIPT_BYTES: usize = 512 * 1024;
+/// PLAN-054: Verified working default proxy combination (global SOCKS5 `127.0.0.1:10808`).
+pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
+pub const DEFAULT_PROXY_PORT: u16 = 10808;
+pub const DEFAULT_PROXY_HOST_PORT: &str = "127.0.0.1:10808";
+
+pub fn default_proxy_config() -> ProxyConfig {
+    ProxyConfig::Fixed {
+        endpoint: ProxyEndpoint {
+            scheme: ProxyScheme::Socks5,
+            host: DEFAULT_PROXY_HOST.into(),
+            port: DEFAULT_PROXY_PORT,
+        },
+        bypass_list: vec!["localhost".into(), "127.0.0.1".into()],
+    }
+}
 const LOCAL_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Best-effort protocol probe for loopback proxy ports.
@@ -445,24 +460,49 @@ impl ProxyManager {
                         )
                     }
                     Ok(_) => {
-                        load_error = Some("invalid persisted proxy.json; falling back to System".into());
-                        (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                        load_error = Some(
+                            "invalid persisted proxy.json; falling back to default SOCKS5 127.0.0.1:10808"
+                                .into(),
+                        );
+                        (
+                            true,
+                            default_proxy_config(),
+                            default_proxy_config(),
+                            ProxyPolicyOwner::Builtin,
+                            1,
+                        )
                     }
                     Err(e) => {
-                        load_error = Some(format!("corrupt proxy.json ({e}); falling back to System"));
-                        (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                        load_error = Some(format!(
+                            "corrupt proxy.json ({e}); falling back to default SOCKS5 127.0.0.1:10808"
+                        ));
+                        (
+                            true,
+                            default_proxy_config(),
+                            default_proxy_config(),
+                            ProxyPolicyOwner::Builtin,
+                            1,
+                        )
                     }
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
                     true,
-                    ProxyConfig::System,
-                    ProxyConfig::System,
+                    default_proxy_config(),
+                    default_proxy_config(),
                     ProxyPolicyOwner::Builtin,
                     1,
                 ),
                 Err(e) => {
-                    load_error = Some(format!("read proxy.json failed ({e}); using System"));
-                    (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                    load_error = Some(format!(
+                        "read proxy.json failed ({e}); falling back to default SOCKS5 127.0.0.1:10808"
+                    ));
+                    (
+                        true,
+                        default_proxy_config(),
+                        default_proxy_config(),
+                        ProxyPolicyOwner::Builtin,
+                        1,
+                    )
                 }
             };
 

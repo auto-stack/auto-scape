@@ -179,6 +179,8 @@ widget App {
         HistoryClearRange(str),
         SyncTopSitesMeta(int),
         OpenSettings,
+        SelectSettingsSection(str),
+        SyncSettingsSection(str),
         SyncSettingsCore(bool, str, str, str, bool, bool, int, str),
         SyncSettingsAi(str, str, bool, str, str, str, str),
         SetSettingTheme(str),
@@ -312,7 +314,7 @@ widget App {
         var find_summary str = ""
         var omnibox_suggestions List<OmniboxSuggestionItem> = []
         var proxy_open bool = false
-        var proxy_input str = "127.0.0.1:7890"
+        var proxy_input str = "127.0.0.1:10808"
         var proxy_input_dirty bool = false
         var proxy_status str = ""
         var proxy_error str = ""
@@ -379,6 +381,7 @@ widget App {
         var setting_ai_key_input str = ""
         var setting_notes_url str = "http://127.0.0.1:17819"
         var setting_download_dir str = ""
+        var settings_section str = "general"
         var in_private bool = false
         var fullscreen bool = false
         var login_prompt_visible bool = false
@@ -389,7 +392,7 @@ widget App {
         var loading_view_url str = ""
         var loading_view_label str = "⠋ 正在加载页面..."
         var proxy_enabled bool = true
-        var proxy_badge str = "代理: 系统"
+        var proxy_badge str = "代理: SOCKS5"
         var omega_plugin_active bool = false
         var omega_active_profile str = "system"
         var omega_profile_count int = 4
@@ -666,185 +669,6 @@ widget App {
                                 text .devtools_snapshot { style: "font-mono text-xs text-foreground" }
                             }
                         }
-                    } else if .extensions_open {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text f"扩展与工具 (${.extensions_tier})" { style: "text-lg font-semibold text-foreground" }
-                                button "关闭" { onclick: .CloseExtensionsPanel, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                            }
-                            if .extensions_error != "" {
-                                text .extensions_error { style: "text-sm text-destructive" }
-                            }
-                            if .ape_plugins.len() == 0 {
-                                text "当前未安装 APE 插件" { style: "text-sm text-muted-foreground" }
-                            }
-                            for plug in .ape_plugins {
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-0.5") {
-                                        text plug.id { style: "text-sm font-medium text-foreground" }
-                                        text f"v${plug.version}" { style: "text-xs text-muted-foreground" }
-                                    }
-                                    if plug.has_tab {
-                                        button "打开工具页签" { onclick: .OpenExtensionTab(plug.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    }
-                                    if plug.authorized {
-                                        button "撤权" { onclick: .ToggleExtensionAuth(plug.id, false), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
-                                    } else {
-                                        button "授权" { onclick: .ToggleExtensionAuth(plug.id, true), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
-                                    }
-                                }
-                            }
-                        }
-                    } else if .proxy_open {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text "网络代理与默认搜索引擎" { style: "text-lg font-semibold text-foreground" }
-                                button "关闭" { onclick: .CloseProxyPanel, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                            }
-                            if .proxy_error != "" {
-                                text .proxy_error { style: "text-sm text-destructive" }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text "代理策略" { style: "text-sm font-semibold text-foreground" }
-                                row (style: "gap-2") {
-                                    button "直连" { onclick: .ApplyProxyMode("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    button "跟随系统" { onclick: .ApplyProxyMode("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    if .proxy_enabled {
-                                        button "关闭代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-destructive/10 border text-xs text-destructive hover:bg-destructive/20" }
-                                    } else {
-                                        button "开启代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    }
-                                }
-                                row (style: "gap-2 items-center") {
-                                    input {
-                                        value: .proxy_input
-                                        placeholder: "127.0.0.1:1080"
-                                        oninput: .EditProxyInput
-                                        style: "w-56 h-8 px-2 rounded-md border bg-background text-sm text-foreground"
-                                    }
-                                    button "应用 HTTP 代理" { onclick: .ApplyProxyMode("http"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    button "应用 SOCKS5 代理" { onclick: .ApplyProxyMode("socks5"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    button "HTTPS 走 SOCKS5" { onclick: .ApplyProxyMode("https_socks5"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
-                                }
-                                if .proxy_status != "" {
-                                    text .proxy_status { style: "font-mono text-xs text-muted-foreground" }
-                                }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                row (style: "w-full items-center justify-between") {
-                                    text "ZeroOmega 情景模式 (APE 插件)" { style: "text-sm font-semibold text-foreground" }
-                                    if .omega_plugin_active {
-                                        text f"已启用 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-primary" }
-                                    } else {
-                                        text f"未安装 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-muted-foreground" }
-                                    }
-                                }
-                                row (style: "gap-2 flex-wrap") {
-                                    button "启用 ZeroOmega 插件" { onclick: .InstallZeroOmega, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    button "直连" { onclick: .OmegaSelectProfile("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    button "系统" { onclick: .OmegaSelectProfile("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    button "Proxy (HTTPS→SOCKS5)" { onclick: .OmegaSelectProfile("proxy"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
-                                    button "AutoSwitch" { onclick: .OmegaSelectProfile("auto_switch"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
-                                    button "当前域名加入 AutoSwitch" { onclick: .OmegaQuickAddHost, style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text f"默认搜索引擎（当前：${.search_engine_key}）" { style: "text-sm font-semibold text-foreground" }
-                                row (style: "gap-2") {
-                                    button "DuckDuckGo" { onclick: .SetSearchEngine("duckduckgo"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    button "Bing" { onclick: .SetSearchEngine("bing"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                    button "Google" { onclick: .SetSearchEngine("google"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
-                                }
-                            }
-                        }
-                    } else if .browsing_open {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text "浏览数据与隐私" { style: "text-lg font-semibold text-foreground" }
-                                button "关闭" { onclick: .CloseBrowsingData, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                            }
-                            if .browsing_error != "" {
-                                text .browsing_error { style: "text-sm text-destructive" }
-                            }
-                            if .browsing_site != "" {
-                                text f"当前站点 ${.browsing_site}" { style: "text-sm text-muted-foreground" }
-                            }
-                            if .browsing_pending == "" && .browsing_site != "" {
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-1") {
-                                        text "Cookies" { style: "text-sm font-medium text-foreground" }
-                                        text "仅本站（按主机与路径，不按端口区分）；共享域 Cookie 会保留" { style: "text-xs text-muted-foreground" }
-                                    }
-                                    button "清除" { onclick: .RequestBrowsingClear("cookies"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                                }
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-1") {
-                                        text "站点存储" { style: "text-sm font-medium text-foreground" }
-                                        text "仅本站来源（含端口）的本地存储与 IndexedDB" { style: "text-xs text-muted-foreground" }
-                                    }
-                                    button "清除" { onclick: .RequestBrowsingClear("storage"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                                }
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-1") {
-                                        text "网页缓存" { style: "text-sm font-medium text-foreground" }
-                                        text "本用户配置的整个网页缓存，不是单个站点" { style: "text-xs text-muted-foreground" }
-                                    }
-                                    button "清除" { onclick: .RequestBrowsingClear("cache"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                                }
-                            }
-                            if .browsing_pending == "" && .browsing_site == "" {
-                                text "没有可清除的站点数据。" { style: "text-sm text-muted-foreground" }
-                            }
-                            if .browsing_pending != "" {
-                                col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                    text "确认清除" { style: "text-sm font-semibold text-foreground" }
-                                    if .browsing_pending == "cookies" {
-                                        text "将清除本站的 Cookies，可能使本站退出登录；共享域 Cookie 会保留。" { style: "text-sm" }
-                                    }
-                                    if .browsing_pending == "storage" {
-                                        text f"将清除 ${.browsing_site} 的本地存储与 IndexedDB，其他端口或站点不受影响。" { style: "text-sm" }
-                                    }
-                                    if .browsing_pending == "cache" {
-                                        text "将清除整个网页缓存。此操作与站点数据、历史、收藏和站点权限相互独立。" { style: "text-sm" }
-                                    }
-                                    row (style: "gap-1") {
-                                        button "确认清除" { onclick: .ConfirmBrowsingClear(.browsing_pending_id), style: "px-2 py-1 rounded bg-primary text-primary-foreground text-sm" }
-                                        button "取消" { onclick: .CancelBrowsingClear, style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
-                                    }
-                                }
-                            }
-                            for result in .browsing_results {
-                                row (style: "w-full p-3 gap-2 items-center rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-1") {
-                                        text f"${result.kind} · ${result.outcome}" { style: "text-sm font-medium text-foreground" }
-                                        if result.reason != "" {
-                                            text result.reason { style: "text-xs text-muted-foreground" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else if .site_permissions_open {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text "站点权限" { style: "text-lg font-semibold text-foreground" }
-                                button "关闭" { onclick: .CloseSitePermissions, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                            }
-                            if .site_permission_error != "" {
-                                text .site_permission_error { style: "text-sm text-destructive" }
-                            } else if .site_permission_items.len() == 0 {
-                                text "暂无已保存的决定" { style: "text-sm text-muted-foreground" }
-                            }
-                            for rule in .site_permission_items {
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
-                                    col (style: "flex-1 gap-1") {
-                                        text rule.origin { style: "text-sm font-medium text-foreground" }
-                                        text f"${rule.label} · ${rule.decision}" { style: "text-sm text-muted-foreground" }
-                                    }
-                                    button "撤销" { onclick: .RevokeSitePermission(rule.origin, rule.kind), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                                }
-                            }
-                        }
                     } else if .show_history {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
@@ -904,79 +728,279 @@ widget App {
                         col (style: "p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "浏览器设置" { style: "text-lg font-semibold text-foreground" }
-                                row (style: "gap-2 items-center") {
-                                    text .setting_status { style: "text-xs text-primary" }
-                                    button "保存设置" { onclick: .SaveSettings, style: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs" }
-                                    button "恢复默认" { onclick: .ResetSettings, style: "px-2.5 py-1.5 rounded-md border bg-background text-xs hover:bg-accent" }
-                                }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text "外观与启动" { style: "text-sm font-semibold" }
-                                row (style: "gap-1.5 items-center") {
-                                    text f"主题: ${.setting_theme}" { style: "text-xs text-muted-foreground" }
-                                    button "跟随系统" { onclick: .SetSettingTheme("system"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                    button "浅色" { onclick: .SetSettingTheme("light"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                    button "深色" { onclick: .SetSettingTheme("dark"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text "搜索、隐私与安全" { style: "text-sm font-semibold" }
-                                row (style: "gap-1.5 items-center") {
-                                    text f"搜索引擎: ${.setting_search_engine}" { style: "text-xs text-muted-foreground" }
-                                    button "DuckDuckGo" { onclick: .SetSettingSearchEngine("duckduckgo"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                    button "Bing" { onclick: .SetSettingSearchEngine("bing"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                    button "Google" { onclick: .SetSettingSearchEngine("google"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                }
-                                row (style: "gap-2 items-center") {
-                                    button f"HTTPS-Only: ${.setting_https_only}" { onclick: .ToggleSettingHttpsOnly, style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
-                                    text f"凭据自动锁定: ${.setting_vault_timeout}s" { style: "text-xs text-muted-foreground" }
-                                    button "60s" { onclick: .SetSettingVaultTimeout(60), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
-                                    button "300s" { onclick: .SetSettingVaultTimeout(300), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
-                                    button "900s" { onclick: .SetSettingVaultTimeout(900), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
-                                }
-                            }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text "AI 模型与双语翻译 (OpenAI 兼容)" { style: "text-sm font-semibold" }
-                                input {
-                                    value: .setting_ai_url
-                                    placeholder: "Base URL (如 https://api.openai.com)"
-                                    oninput: .EditSettingAiUrl
-                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
-                                }
-                                row (style: "gap-2") {
-                                    input {
-                                        value: .setting_ai_model
-                                        placeholder: "模型名 (如 gpt-4o-mini)"
-                                        oninput: .EditSettingAiModel
-                                        style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
-                                    }
-                                    input {
-                                        value: .setting_ai_key_input
-                                        placeholder: f"API Key (已配置: ${.setting_ai_key_hint})"
-                                        oninput: .EditSettingAiKey
-                                        style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
+                                if .settings_section == "general" {
+                                    row (style: "gap-2 items-center") {
+                                        text .setting_status { style: "text-xs text-primary" }
+                                        button "保存设置" { onclick: .SaveSettings, style: "px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs" }
+                                        button "恢复默认" { onclick: .ResetSettings, style: "px-2.5 py-1.5 rounded-md border bg-background text-xs hover:bg-accent" }
                                     }
                                 }
-                                row (style: "gap-1.5 items-center") {
-                                    text f"目标翻译语言: ${.setting_bilingual_lang}" { style: "text-xs text-muted-foreground" }
-                                    button "简体中文" { onclick: .SetSettingBilingualLang("zh-CN"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
-                                    button "English" { onclick: .SetSettingBilingualLang("en"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
-                                    button "日本語" { onclick: .SetSettingBilingualLang("ja"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                            }
+                            row (style: "w-full gap-1.5 flex-wrap border-b pb-2") {
+                                if .settings_section == "general" {
+                                    button "常规与 AI" { onclick: .SelectSettingsSection("general"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "常规与 AI" { onclick: .SelectSettingsSection("general"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                                if .settings_section == "proxy" {
+                                    button "网络与代理" { onclick: .SelectSettingsSection("proxy"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "网络与代理" { onclick: .SelectSettingsSection("proxy"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                                if .settings_section == "extensions" {
+                                    button "扩展与工具" { onclick: .SelectSettingsSection("extensions"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "扩展与工具" { onclick: .SelectSettingsSection("extensions"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                                if .settings_section == "privacy" {
+                                    button "隐私与数据" { onclick: .SelectSettingsSection("privacy"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "隐私与数据" { onclick: .SelectSettingsSection("privacy"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
+                                if .settings_section == "permissions" {
+                                    button "站点权限" { onclick: .SelectSettingsSection("permissions"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "站点权限" { onclick: .SelectSettingsSection("permissions"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
                                 }
                             }
-                            col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
-                                text "AutoNotes 生态与下载目录" { style: "text-sm font-semibold" }
-                                input {
-                                    value: .setting_notes_url
-                                    placeholder: "AutoNotes FeaturePack URL (http://127.0.0.1:17819)"
-                                    oninput: .EditSettingNotesUrl
-                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                            if .settings_section == "proxy" {
+                                col (style: "w-full gap-3") {
+                                    if .proxy_error != "" {
+                                        text .proxy_error { style: "text-sm text-destructive" }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text "网络代理与默认搜索引擎" { style: "text-sm font-semibold text-foreground" }
+                                        row (style: "gap-2 flex-wrap") {
+                                            button "默认代理 (SOCKS5 127.0.0.1:10808)" { onclick: .ApplyProxyMode("default"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                            button "直连" { onclick: .ApplyProxyMode("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            button "跟随系统" { onclick: .ApplyProxyMode("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            if .proxy_enabled {
+                                                button "关闭代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-destructive/10 border text-xs text-destructive hover:bg-destructive/20" }
+                                            } else {
+                                                button "开启代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                            }
+                                        }
+                                        row (style: "gap-2 items-center flex-wrap") {
+                                            input {
+                                                value: .proxy_input
+                                                placeholder: "127.0.0.1:10808"
+                                                oninput: .EditProxyInput
+                                                style: "w-56 h-8 px-2 rounded-md border bg-background text-sm text-foreground"
+                                            }
+                                            button "应用 SOCKS5 代理" { onclick: .ApplyProxyMode("socks5"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                            button "应用 HTTP 代理" { onclick: .ApplyProxyMode("http"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                            button "HTTPS 走 SOCKS5" { onclick: .ApplyProxyMode("https_socks5"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                        }
+                                        if .proxy_status != "" {
+                                            text .proxy_status { style: "font-mono text-xs text-muted-foreground" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        row (style: "w-full items-center justify-between") {
+                                            text "ZeroOmega 情景模式 (APE 插件)" { style: "text-sm font-semibold text-foreground" }
+                                            if .omega_plugin_active {
+                                                text f"已启用 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-primary" }
+                                            } else {
+                                                text f"未安装 · ${.omega_active_profile} (${.omega_profile_count})" { style: "text-xs text-muted-foreground" }
+                                            }
+                                        }
+                                        row (style: "gap-2 flex-wrap") {
+                                            button "启用 ZeroOmega 插件" { onclick: .InstallZeroOmega, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                            button "直连" { onclick: .OmegaSelectProfile("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            button "系统" { onclick: .OmegaSelectProfile("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            button "Proxy (SOCKS5)" { onclick: .OmegaSelectProfile("proxy"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                            button "AutoSwitch" { onclick: .OmegaSelectProfile("auto_switch"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                            button "当前域名加入 AutoSwitch" { onclick: .OmegaQuickAddHost, style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text f"默认搜索引擎（当前：${.search_engine_key}）" { style: "text-sm font-semibold text-foreground" }
+                                        row (style: "gap-2") {
+                                            button "DuckDuckGo" { onclick: .SetSearchEngine("duckduckgo"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            button "Bing" { onclick: .SetSearchEngine("bing"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                            button "Google" { onclick: .SetSearchEngine("google"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                        }
+                                    }
                                 }
-                                input {
-                                    value: .setting_download_dir
-                                    placeholder: "自定义下载目录 (留空使用系统默认)"
-                                    oninput: .EditSettingDownloadDir
-                                    style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                            } else if .settings_section == "extensions" {
+                                col (style: "w-full gap-3") {
+                                    text f"扩展与工具 (${.extensions_tier})" { style: "text-sm font-semibold text-foreground" }
+                                    if .extensions_error != "" {
+                                        text .extensions_error { style: "text-sm text-destructive" }
+                                    }
+                                    if .ape_plugins.len() == 0 {
+                                        text "当前未安装 APE 插件" { style: "text-sm text-muted-foreground" }
+                                    }
+                                    for plug in .ape_plugins {
+                                        row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-0.5") {
+                                                text plug.id { style: "text-sm font-medium text-foreground" }
+                                                text f"v${plug.version}" { style: "text-xs text-muted-foreground" }
+                                            }
+                                            if plug.has_tab {
+                                                button "打开工具页签" { onclick: .OpenExtensionTab(plug.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                            }
+                                            if plug.authorized {
+                                                button "撤权" { onclick: .ToggleExtensionAuth(plug.id, false), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                                            } else {
+                                                button "授权" { onclick: .ToggleExtensionAuth(plug.id, true), style: "px-2 py-1 rounded-md bg-transparent text-xs hover:bg-accent" }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if .settings_section == "privacy" {
+                                col (style: "w-full gap-3") {
+                                    text "浏览数据与隐私" { style: "text-sm font-semibold text-foreground" }
+                                    if .browsing_error != "" {
+                                        text .browsing_error { style: "text-sm text-destructive" }
+                                    }
+                                    if .browsing_site != "" {
+                                        text f"当前站点 ${.browsing_site}" { style: "text-sm text-muted-foreground" }
+                                    }
+                                    if .browsing_pending == "" && .browsing_site != "" {
+                                        row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-1") {
+                                                text "Cookies" { style: "text-sm font-medium text-foreground" }
+                                                text "仅本站（按主机与路径，不按端口区分）；共享域 Cookie 会保留" { style: "text-xs text-muted-foreground" }
+                                            }
+                                            button "清除" { onclick: .RequestBrowsingClear("cookies"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                        }
+                                        row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-1") {
+                                                text "站点存储" { style: "text-sm font-medium text-foreground" }
+                                                text "仅本站来源（含端口）的本地存储与 IndexedDB" { style: "text-xs text-muted-foreground" }
+                                            }
+                                            button "清除" { onclick: .RequestBrowsingClear("storage"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                        }
+                                        row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-1") {
+                                                text "网页缓存" { style: "text-sm font-medium text-foreground" }
+                                                text "本用户配置的整个网页缓存，不是单个站点" { style: "text-xs text-muted-foreground" }
+                                            }
+                                            button "清除" { onclick: .RequestBrowsingClear("cache"), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                        }
+                                    }
+                                    if .browsing_pending == "" && .browsing_site == "" {
+                                        text "没有可清除的站点数据。" { style: "text-sm text-muted-foreground" }
+                                    }
+                                    if .browsing_pending != "" {
+                                        col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                            text "确认清除" { style: "text-sm font-semibold text-foreground" }
+                                            if .browsing_pending == "cookies" {
+                                                text "将清除本站的 Cookies，可能使本站退出登录；共享域 Cookie 会保留。" { style: "text-sm" }
+                                            }
+                                            if .browsing_pending == "storage" {
+                                                text f"将清除 ${.browsing_site} 的本地存储与 IndexedDB，其他端口或站点不受影响。" { style: "text-sm" }
+                                            }
+                                            if .browsing_pending == "cache" {
+                                                text "将清除整个网页缓存。此操作与站点数据、历史、收藏和站点权限相互独立。" { style: "text-sm" }
+                                            }
+                                            row (style: "gap-1") {
+                                                button "确认清除" { onclick: .ConfirmBrowsingClear(.browsing_pending_id), style: "px-2 py-1 rounded bg-primary text-primary-foreground text-sm" }
+                                                button "取消" { onclick: .CancelBrowsingClear, style: "px-2 py-1 rounded bg-transparent text-sm hover:bg-accent" }
+                                            }
+                                        }
+                                    }
+                                    for result in .browsing_results {
+                                        row (style: "w-full p-3 gap-2 items-center rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-1") {
+                                                text f"${result.kind} · ${result.outcome}" { style: "text-sm font-medium text-foreground" }
+                                                if result.reason != "" {
+                                                    text result.reason { style: "text-xs text-muted-foreground" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if .settings_section == "permissions" {
+                                col (style: "w-full gap-3") {
+                                    text "站点权限" { style: "text-sm font-semibold text-foreground" }
+                                    if .site_permission_error != "" {
+                                        text .site_permission_error { style: "text-sm text-destructive" }
+                                    } else if .site_permission_items.len() == 0 {
+                                        text "暂无已保存的决定" { style: "text-sm text-muted-foreground" }
+                                    }
+                                    for rule in .site_permission_items {
+                                        row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card") {
+                                            col (style: "flex-1 gap-1") {
+                                                text rule.origin { style: "text-sm font-medium text-foreground" }
+                                                text f"${rule.label} · ${rule.decision}" { style: "text-sm text-muted-foreground" }
+                                            }
+                                            button "撤销" { onclick: .RevokeSitePermission(rule.origin, rule.kind), style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                        }
+                                    }
+                                }
+                            } else {
+                                col (style: "w-full gap-3") {
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text "外观与启动" { style: "text-sm font-semibold" }
+                                        row (style: "gap-1.5 items-center") {
+                                            text f"主题: ${.setting_theme}" { style: "text-xs text-muted-foreground" }
+                                            button "跟随系统" { onclick: .SetSettingTheme("system"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                            button "浅色" { onclick: .SetSettingTheme("light"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                            button "深色" { onclick: .SetSettingTheme("dark"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text "搜索、隐私与安全" { style: "text-sm font-semibold" }
+                                        row (style: "gap-1.5 items-center") {
+                                            text f"搜索引擎: ${.setting_search_engine}" { style: "text-xs text-muted-foreground" }
+                                            button "DuckDuckGo" { onclick: .SetSettingSearchEngine("duckduckgo"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                            button "Bing" { onclick: .SetSettingSearchEngine("bing"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                            button "Google" { onclick: .SetSettingSearchEngine("google"), style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                        }
+                                        row (style: "gap-2 items-center") {
+                                            button f"HTTPS-Only: ${.setting_https_only}" { onclick: .ToggleSettingHttpsOnly, style: "px-2 py-1 rounded border text-xs hover:bg-accent" }
+                                            text f"凭据自动锁定: ${.setting_vault_timeout}s" { style: "text-xs text-muted-foreground" }
+                                            button "60s" { onclick: .SetSettingVaultTimeout(60), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                            button "300s" { onclick: .SetSettingVaultTimeout(300), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                            button "900s" { onclick: .SetSettingVaultTimeout(900), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text "AI 模型与双语翻译 (OpenAI 兼容)" { style: "text-sm font-semibold" }
+                                        input {
+                                            value: .setting_ai_url
+                                            placeholder: "Base URL (如 https://api.openai.com)"
+                                            oninput: .EditSettingAiUrl
+                                            style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                        }
+                                        row (style: "gap-2") {
+                                            input {
+                                                value: .setting_ai_model
+                                                placeholder: "模型名 (如 gpt-4o-mini)"
+                                                oninput: .EditSettingAiModel
+                                                style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
+                                            }
+                                            input {
+                                                value: .setting_ai_key_input
+                                                placeholder: f"API Key (已配置: ${.setting_ai_key_hint})"
+                                                oninput: .EditSettingAiKey
+                                                style: "flex-1 h-8 px-2 rounded border bg-background text-xs"
+                                            }
+                                        }
+                                        row (style: "gap-1.5 items-center") {
+                                            text f"目标翻译语言: ${.setting_bilingual_lang}" { style: "text-xs text-muted-foreground" }
+                                            button "简体中文" { onclick: .SetSettingBilingualLang("zh-CN"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                            button "English" { onclick: .SetSettingBilingualLang("en"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                            button "日本語" { onclick: .SetSettingBilingualLang("ja"), style: "px-2 py-0.5 rounded border text-xs hover:bg-accent" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
+                                        text "AutoNotes 生态与下载目录" { style: "text-sm font-semibold" }
+                                        input {
+                                            value: .setting_notes_url
+                                            placeholder: "AutoNotes FeaturePack URL (http://127.0.0.1:17819)"
+                                            oninput: .EditSettingNotesUrl
+                                            style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                        }
+                                        input {
+                                            value: .setting_download_dir
+                                            placeholder: "自定义下载目录 (留空使用系统默认)"
+                                            oninput: .EditSettingDownloadDir
+                                            style: "w-full h-8 px-2 rounded border bg-background text-xs"
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2257,6 +2281,14 @@ widget App {
         .OpenSettings -> {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "open_settings"
+        }
+        .SelectSettingsSection(sec str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_settings_section"
+            .cmd_arg = sec
+        }
+        .SyncSettingsSection(sec str) -> {
+            .settings_section = sec
         }
         .SyncSettingsCore(visible bool, theme str, search_engine str, bilingual_lang str, https_only bool, shield_enabled bool, vault_timeout int, status str) -> {
             .show_settings = visible

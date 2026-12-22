@@ -339,7 +339,7 @@ fn plan051_at_ui_and_mcp_zero_omega_manage() {
             }}
         }))
         .unwrap();
-    assert!(test_resp.to_string().contains("SOCKS5 127.0.0.1:1080"));
+    assert!(test_resp.to_string().contains("SOCKS5 127.0.0.1:10808"));
     let rev_resp = sess
         .handle_mcp_message(&json!({
             "jsonrpc":"2.0","id":5,"method":"tools/call",

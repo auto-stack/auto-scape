@@ -131,8 +131,17 @@ fn p022_v01_builtin_proxy_pac_validation_and_persistence() {
     {
         let mut host =
             AutoscapeHost::with_roots(root.path().to_path_buf(), cfg.path().to_path_buf());
-        assert_eq!(host.proxy_manager().active_policy(), &ProxyConfig::System);
-        assert!(host.proxy_manager().webview2_proxy_args().is_empty());
+        assert_eq!(
+            host.proxy_manager().active_policy(),
+            &auto_scape::proxy_manager::default_proxy_config()
+        );
+        assert_eq!(
+            host.proxy_manager().webview2_proxy_args(),
+            vec![
+                "--proxy-server=socks5://127.0.0.1:10808".to_string(),
+                "--proxy-bypass-list=localhost;127.0.0.1".to_string(),
+            ]
+        );
 
         host.set_builtin_proxy(ProxyConfig::Direct).unwrap();
         assert_eq!(
