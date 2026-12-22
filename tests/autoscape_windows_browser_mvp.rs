@@ -1,3 +1,4 @@
+
 //! PLAN-008 Windows 独立窗口浏览 MVP 集成测试（V-01 至 V-05）。
 //!
 //! 全部在隔离配置目录、隔离 WebView2 profile 与本地回环 HTTP/HTTPS 测试站上运行；
@@ -5,6 +6,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_scape::browser_shell::{
     resolve_address_with_webview, resolve_fixture_root, shell_app_table, AutoscapeHost,
     Bookmark, BookmarkRoute, HistoryRoute, ShellAppKind,
@@ -304,6 +307,7 @@ fn run_autoscape_script(
     hold_ms: u64,
     min_frames: usize,
 ) -> (std::process::ExitStatus, serde_json::Value, tempfile::TempDir) {
+    let _win_guard = common::real_window_lock();
     let tmp = scratch(tag);
     let ev_path = tmp.path().join("evidence.json");
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));
@@ -341,7 +345,8 @@ fn p008_v01a_default_lazy_and_http_entry() {
         8,
     );
     assert!(status.success(), "local launch exit: {status}");
-    assert_eq!(ev["webview_probe"], serde_json::Value::Null);
+    assert_eq!(ev["webview_probe"]["webview_created"], false);
+    assert_eq!(ev["webview_probe"]["live_controllers"], 0);
 
     // 2. Normal product entry opens HTTP without --webview-probe.
     let http = spawn_http();
@@ -365,6 +370,7 @@ fn p008_v01a_default_lazy_and_http_entry() {
 
 #[test]
 fn p008_v01b_missing_runtime_bad_cert_and_probe_isolation() {
+    let _win_guard = common::real_window_lock();
     let t0 = Instant::now();
     let http = spawn_http();
     let url = format!("http://127.0.0.1:{}/page1", http.port);
@@ -592,6 +598,7 @@ fn click_menu_item(
 }
 
 fn run_menu_case(tag: &str, narrow: bool) {
+    let _win_guard = common::real_window_lock();
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,

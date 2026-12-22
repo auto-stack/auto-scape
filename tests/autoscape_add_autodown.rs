@@ -1,3 +1,4 @@
+
 //! PLAN-006 `add://` 直读 AutoDown 网页与普通 HTTPS 内容转交可行性验证（V-01、V-02、V-03）。
 //!
 //! 全部在隔离配置目录、隔离 WebView2 profile 与本地回环受控 TLS 服务上运行；
@@ -5,6 +6,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use ase_m0::autoweb::{sha256_hex, NavLimits};
 use auto_scape::browser_shell::{resolve_fixture_root, AutoscapeHost, BookmarkRoute};
 use auto_scape::webview_probe::WebViewProbeOptions;
@@ -361,6 +364,7 @@ fn nav_options(ca_pem: Vec<u8>, doc_limit: usize) -> AutowebNavOptions {
 
 #[test]
 fn p006_v01_add_direct_autodown_window() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let (site, ca_pem, _pin) = tls_site::spawn(&["localhost"]);
     let body = "# ADD Direct Guide\n\nDirect AutoDown document via `add://`.\n\n- Zero descriptor\n- Native viewport\n";
@@ -710,6 +714,7 @@ fn p006_v03a_legacy_autoweb_and_bookmarks_roundtrip() {
 
 #[test]
 fn p006_v03b_https_negotiation_and_webview_autodown_handoff() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let (site, ca_pem, spki_pin) = tls_site::spawn(&["localhost", "127.0.0.1"]);
     let html_neg = "<!doctype html><html><head><title>HTML Negotiated</title></head><body><h1>HTML</h1></body></html>";

@@ -9283,7 +9283,11 @@ impl Component for AutoscapeWindow {
     }
 
     fn tick_interval_ms(&self) -> Option<u32> {
-        Some(20)
+        let override_ms = auto_ui_runtime::ui::ace_node_desktop::tick_interval_override_ms();
+        Some(
+            with_shell_host(|host| host.shell_tick_interval_ms(override_ms))
+                .unwrap_or(SHELL_TICK_IDLE_MS),
+        )
     }
 
     fn tick_msg(&self) -> Option<ShellMsg> {

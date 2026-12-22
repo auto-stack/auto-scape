@@ -1,3 +1,4 @@
+
 //! PLAN-019 Windows 浏览数据与隐私（V-01 至 V-03）。
 //!
 //! 分两层验证：
@@ -12,6 +13,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_scape::{
     auto_shell::{collect_frame_texts, find_frame_event, AutoShellRuntime},
     browser_shell::{resolve_fixture_root, AutoscapeHost},
@@ -296,6 +299,7 @@ struct Run {
 }
 
 fn run_app(home: &Path, script: &str) -> Run {
+    let _win_guard = common::real_window_lock();
     let evidence = home.join("evidence.json");
     let output = Command::new(env!("CARGO_BIN_EXE_auto-scape"))
         .arg("--webview-probe")

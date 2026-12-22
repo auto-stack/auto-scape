@@ -1,3 +1,4 @@
+
 //! PLAN-013 Windows 浏览会话恢复与故障隔离集成测试（V-01 至 V-05）。
 //!
 //! 全部在隔离配置目录、隔离 WebView2 profile 与本地回环 HTTP 测试站上运行；
@@ -5,6 +6,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_scape::auto_shell::AutoShellRuntime;
 use auto_scape::browser_shell::{
     resolve_fixture_root, AutoscapeHost, HistoryRoute,
@@ -170,6 +173,7 @@ fn run_autoscape_script(
     probe: bool,
     hold_ms: u64,
 ) -> serde_json::Value {
+    let _win_guard = common::real_window_lock();
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));
     let mut cmd = Command::new(&exe);
     cmd.arg("--config-home")
@@ -381,6 +385,7 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
 /// V-02：真实子进程异常退出恢复、未选择重开保留候选、放弃后不再提示。
 #[test]
 fn p013_v02_abnormal_exit_recovery_and_dismiss() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let tmp = scratch("v02");
     let cfg = tmp.path().join("cfg");

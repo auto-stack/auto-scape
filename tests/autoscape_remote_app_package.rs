@@ -21,7 +21,7 @@ use auto_scape::remote_app::{
     RemotePublisherRegistry, DEFAULT_ACE_PROFILE, DEFAULT_AGE_SCHEMA,
 };
 use auto_ui_runtime::ui::ace_node_desktop::{
-    host_session_display, host_session_stats, push_event, StepOutcome,
+    host_session_display, host_session_stats, push_session_event, StepOutcome,
 };
 use auto_ui_runtime::ui::ace_state_bridge::AceStateValue;
 use std::collections::HashMap;
@@ -270,7 +270,8 @@ fn p007_v01_local_and_remote_https_source_app_session() {
         .as_ref()
         .and_then(|p| p.session)
         .expect("local session");
-    push_event(0, 2);
+    let local_ui = host.session_host().ui_session_of(local_session).expect("local counter ui session");
+    push_session_event(local_ui, 0, 2);
     host.step();
     let local_states = host.session_host().engine_states(local_session).unwrap();
     assert_eq!(int_state(&local_states, "count"), 1);
@@ -342,7 +343,7 @@ fn p007_v01_local_and_remote_https_source_app_session() {
         display.0.iter().flatten().any(|t| t.contains("ASE M0 Counter A")),
         "expected Counter view text, got {display:?}"
     );
-    push_event(0, 2);
+    push_session_event(active.ui_session, 0, 2);
     assert!(matches!(active.bridge.step(), StepOutcome::Dispatched { .. }));
     let states = active.bridge.states(0).unwrap();
     assert_eq!(int_state(&states, "count"), 1);
@@ -505,7 +506,8 @@ fn p007_v03_rejection_isolation_cancellation_and_authorized_control() {
         .unwrap();
     slot.install_and_mount_source(gen1, &m1, &b1, &s1, &route)
         .unwrap();
-    push_event(0, 2);
+    let slot_session = slot.active.as_ref().unwrap().ui_session;
+    push_session_event(slot_session, 0, 2);
     assert!(matches!(
         slot.active.as_mut().unwrap().bridge.step(),
         StepOutcome::Dispatched { .. }
@@ -613,7 +615,8 @@ fn p007_v03_rejection_isolation_cancellation_and_authorized_control() {
 
     // 全部负控后，原 v1 活动会话仍可用且状态连续（count: 1 -> 2）。
     assert_eq!(slot.active.as_ref().unwrap().version, "1.0.0");
-    push_event(0, 2);
+    let slot_session = slot.active.as_ref().unwrap().ui_session;
+    push_session_event(slot_session, 0, 2);
     assert!(matches!(
         slot.active.as_mut().unwrap().bridge.step(),
         StepOutcome::Dispatched { .. }

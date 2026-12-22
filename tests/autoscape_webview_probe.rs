@@ -1,3 +1,4 @@
+
 //! PLAN-004 Windows 系统 WebView2 最小探针集成测试（V-01、V-02、V-03）。
 //!
 //! 全部在隔离配置目录、隔离 WebView2 profile 与本地回环 HTTP/HTTPS 测试站上
@@ -5,6 +6,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -266,6 +269,7 @@ fn run_autoscape_probe(
     hold_ms: u64,
     min_frames: usize,
 ) -> (tempfile::TempDir, serde_json::Value) {
+    let _win_guard = common::real_window_lock();
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));
     let temp = scratch(tag);
     let tmp = temp.path();

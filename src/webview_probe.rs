@@ -3999,6 +3999,28 @@ fn create_owned_popup(
     hwnd.ok()
 }
 
+#[cfg(windows)]
+pub fn menu_popup_item_screen_rect(popup_hwnd: HWND, cmd: &str) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        if !IsWindow(Some(popup_hwnd)).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(popup_hwnd, &mut rc).ok()?;
+        let scale = GetDpiForWindow(popup_hwnd) as f64 / 96.0;
+        let width_px = (MENU_WIDTH_DIP * scale).round() as i32;
+        for (idx, row) in MENU_ROWS.iter().enumerate() {
+            if let MenuRowSpec::Item { cmd: item_cmd, .. } = row {
+                if *item_cmd == cmd {
+                    let (l, t, r, b) = menu_row_bounds_px(idx, scale, width_px);
+                    return Some((rc.left + l, rc.top + t, rc.left + r, rc.top + b));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32, wv_rect: &RECT) {
     let show = layout.active_is_webview && layout.open_menu;
     if !show {

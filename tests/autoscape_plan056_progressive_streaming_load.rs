@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+
+
+mod common;
 use ace_av::age_package::WidgetViewItem;
 use auto_scape::auto_shell::AutoShellRuntime;
 use auto_scape::browser_shell::{resolve_fixture_root, AutoscapeHost};
@@ -231,6 +234,7 @@ fn p056_v04_theme_default_background_color_matches_dark_light() {
 
 #[test]
 fn p056_v05_live_slow_subresource_streams_on_content_loading() {
+    let _win_guard = common::real_window_lock();
     // 1x1 transparent PNG.
     const PNG_1X1: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,

@@ -20,7 +20,7 @@ use auto_scape::remote_app::{
     DEFAULT_ACE_PROFILE, DEFAULT_AGE_SCHEMA,
 };
 use auto_ui_runtime::ui::ace_node_desktop::{
-    host_session_display, host_session_stats, push_event, StepOutcome,
+    host_session_display, host_session_stats, push_session_event, StepOutcome,
 };
 use auto_ui_runtime::ui::ace_state_bridge::AceStateValue;
 use std::collections::HashMap;
@@ -376,7 +376,8 @@ fn p024_t2_tier2_hard_crash_isolation_preserves_shell_and_last_good_view_and_rec
     host.navigate("app://auto.demo.counter/").unwrap();
     host.step();
     let app_session = host.tabs()[0].committed.as_ref().unwrap().session.unwrap();
-    push_event(0, 2); // + -> count = 1
+    let app_ui = host.session_host().ui_session_of(app_session).expect("counter ui session");
+    push_session_event(app_ui, 0, 2); // + -> count = 1
     host.step();
     assert_eq!(
         int_state(&host.session_host().engine_states(app_session).unwrap(), "count"),
@@ -438,7 +439,8 @@ fn p024_t2_tier2_hard_crash_isolation_preserves_shell_and_last_good_view_and_rec
     // 3. AutoScape shell switches back to native app:// tab and stays completely unaffected
     host.select_tab(0).unwrap();
     host.step();
-    push_event(0, 2); // + -> count = 2
+    let app_ui = host.session_host().ui_session_of(app_session).expect("counter ui session");
+    push_session_event(app_ui, 0, 2); // + -> count = 2
     host.step();
     assert_eq!(
         int_state(&host.session_host().engine_states(app_session).unwrap(), "count"),
@@ -629,7 +631,7 @@ fn p024_t4_pure_abc_remote_app_mounts_and_dispatches_with_zero_source_compile() 
     );
 
     // Target 2 = "+" -> Inc handler
-    push_event(0, 2);
+    push_session_event(active.ui_session, 0, 2);
     assert!(matches!(active.bridge.step(), StepOutcome::Dispatched { .. }));
     let states = active.bridge.states(0).unwrap();
     assert_eq!(int_state(&states, "count"), 1);

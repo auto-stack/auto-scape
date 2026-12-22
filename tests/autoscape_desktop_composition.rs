@@ -1,3 +1,4 @@
+
 //! PLAN-005 AutoOS 虚拟桌面 WebView 合成可行性探针集成测试（V-01、V-02、V-03）。
 //!
 //! 全部在隔离管道名、隔离 `--config-home` / `--webview-profile` 与本地回环 HTTP 上运行；
@@ -11,6 +12,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_ui_runtime::ui::desktop_protocol::message::{DisplayOp, FrameMode, MouseButton};
 use auto_ui_runtime::ui::desktop_protocol::rqhost::{
     adopt_one, composed_v2, pump_client, RqEvent, RqIds, RqServe,
@@ -376,6 +379,7 @@ fn spawn_loopback_http(stop: Arc<AtomicBool>) -> u16 {
 /// （注：代理表面仅证明宿主机制，不计作真实网页验收。）
 #[test]
 fn p005_v01_broker_session_identity_and_proxy_surface() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let tmp = scratch("v01");
 
@@ -509,6 +513,7 @@ fn p005_v01_broker_session_identity_and_proxy_surface() {
 /// 同步暴露 `Session` 缺 DPI 下发（G-03）及桌面 broker 丢弃 `ImeRequest`/`SetCursor`（G-04）的接缝缺口。
 #[test]
 fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let tmp = scratch("v02");
     let pipe = unique_pipe("v02");
@@ -640,6 +645,7 @@ fn p005_v02_occlusion_menu_zorder_focus_ime_and_resize_proxy() {
 /// 3) RQ Close 与管道 EOF 都应令客户端干净退出，session_host.live 归零。
 #[test]
 fn p005_v03_workspace_minimize_close_lifecycle_and_gaps() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let tmp = scratch("v03");
     let pipe = unique_pipe("v03");
@@ -747,6 +753,7 @@ fn p005_v03_workspace_minimize_close_lifecycle_and_gaps() {
 /// 同时同一桌面会话内的本地 Gallery / `Counter` 仍可正常打开与干净退出。
 #[test]
 fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
+    let _win_guard = common::real_window_lock();
     let started = Instant::now();
     let tmp = scratch("v02-v03-neg");
     let http_stop = Arc::new(AtomicBool::new(false));

@@ -1,3 +1,4 @@
+
 //! PLAN-1118 AutoScape 外壳导航永久 case（AutoScape 应用）。
 //!
 //! 覆盖 V-02（同一导航入口三路、Gallery 零 guest）、V-03（历史/游标/提交、
@@ -11,6 +12,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_scape::browser_shell::{
     resolve_address, with_shell_host, AutoscapeHost, AutoscapeWindow, Bookmark, BookmarkLoad,
     BookmarkStore, ShellAppKind, ShellMenu, ShellMsg, SHELL_IDENTITY_CLOCK, SHELL_IDENTITY_COUNTER,
@@ -1049,6 +1052,7 @@ fn p1118_v03_mount_capacity_refusal_keeps_committed() {
 /// 帧数、历史/收藏证据与零错误。真鼠标/键盘注入与真人走查归手工档。
 #[test]
 fn p1118_window_e2e_navigation_normal_and_narrow() {
+    let _win_guard = common::real_window_lock();
     if std::env::var("AUTO_UI_ASE_M0_E2E").ok().as_deref() != Some("1") {
         eprintln!(
             "p1118_window_e2e_navigation_normal_and_narrow: not scheduled (set \

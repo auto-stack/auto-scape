@@ -1,7 +1,10 @@
+
 //! PLAN-009 WebView2 新窗口请求（`target="_blank"` / `window.open`）转新页签与scheme隔离测试。
 
 #![cfg(windows)]
 
+
+mod common;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -86,6 +89,7 @@ fn spawn_http() -> LoopbackHttp {
 }
 
 fn run_script(tag: &str, script: &str, hold_ms: u64, min_frames: usize) -> serde_json::Value {
+    let _win_guard = common::real_window_lock();
     let tmp = scratch(tag);
     let ev_path = tmp.path().join("evidence.json");
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));

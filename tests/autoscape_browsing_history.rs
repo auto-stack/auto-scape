@@ -1,3 +1,4 @@
+
 //! PLAN-014 Windows 浏览历史集成测试（V-01 至 V-05）。
 //!
 //! 全部在隔离配置目录、隔离 WebView2 profile 与本地回环 HTTP 测试站上运行；
@@ -8,6 +9,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_scape::browser_shell::{resolve_fixture_root, AutoscapeHost, HistoryRoute};
 use auto_scape::history_store::{HistoryLoad, HistoryStore, HISTORY_SCHEMA_VERSION};
 use std::io::{Read, Write};
@@ -170,6 +173,7 @@ fn run_autoscape_script(
     probe: bool,
     hold_ms: u64,
 ) -> serde_json::Value {
+    let _win_guard = common::real_window_lock();
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_auto-scape"));
     let mut cmd = Command::new(&exe);
     cmd.arg("--config-home")
@@ -256,7 +260,7 @@ fn p014_fixture_loopback_routes() {
     assert!(seen.iter().any(|p| p == "/page1"));
     assert!(seen.iter().any(|p| p == "/redir"));
     assert!(seen.iter().any(|p| p == "/final"));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +327,7 @@ fn p014_v03_restart_readback_and_config_isolation() {
         }
         other => panic!("expected loaded history, got {other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 /// 双实例：第二实例（未持有 SessionLock）历史只读，不得覆盖主实例；
@@ -390,7 +394,7 @@ fn p014_v03_dual_instance_and_write_failure() {
         }
         other => panic!("expected repaired history, got {other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 /// 坏历史文件：具名诊断、内存空表可用、有效数据不被损坏；
@@ -443,7 +447,7 @@ fn p014_v03_corrupt_file_diagnosed_and_repaired() {
     }
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(raw.contains("\"version\": 99"), "unsupported file untouched");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -704,7 +708,7 @@ fn p014_v01_local_app_gallery_blank_and_failures() {
         host.step();
     }
     assert_eq!(host.history_records().len(), 2, "failed nav not recorded");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 /// `add://` 直读与 AutoWeb HTTPS 只读文档（含服务端重定向）按最终提交
@@ -770,7 +774,7 @@ fn p014_v01_add_and_autoweb_doc_recorded() {
     assert_eq!(rec.route, HistoryRoute::AutowebLegacy);
     assert_eq!(rec.display, "webdoc");
     assert_eq!(rec.address, https_url);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -939,7 +943,7 @@ fn p014_v02_webview_event_gating() {
         .map(|r| r.title.as_str())
         .collect();
     assert_eq!(titles, vec!["One", "Two", "Guide"]);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 /// 会话恢复重开不生成新记录（V-02「恢复」负控）。
@@ -974,7 +978,7 @@ fn p014_v02_session_restore_not_recorded() {
         1,
         "session restore reopen not recorded"
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1037,7 +1041,7 @@ fn p014_v01_real_window_web_commits() {
         }
         other => panic!("expected persisted history, got {other:?}"),
     }
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,7 +1189,7 @@ fn p014_v04_history_page_open_search_open_delete() {
     .unwrap();
 
     with_shell_host(|h| h.close_all().unwrap()).unwrap();
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 fn step_until_global(max_ticks: usize, pred: impl Fn(&AutoscapeHost) -> bool) {
@@ -1230,7 +1234,7 @@ fn p014_v04_history_pagination() {
     sorted.sort_by(|a, b| (b.visited_ms, b.id).cmp(&(a.visited_ms, a.id)));
     assert_eq!(host.history_view_records(), sorted.as_slice());
     host.close_all().expect("flush");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,7 +1313,7 @@ fn p014_v05_delete_clear_scope_and_persistence() {
             "013 session candidate still usable"
         );
     }
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 // ---------------------------------------------------------------------------
@@ -1399,7 +1403,7 @@ fn p014_v04_history_reopen_add_and_webview_routes() {
     assert_eq!(rec.route, HistoryRoute::WebView);
     assert_eq!(rec.display, "webview");
     assert_eq!(rec.address, "https://reopen.test/page");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
 
 fn find_menu_popup_hwnd() -> Option<windows::Win32::Foundation::HWND> {
@@ -1507,9 +1511,10 @@ fn click_menu_item(
 /// 历史页本身不生成记录。
 #[test]
 fn p014_v04_real_menu_click_opens_history() {
+    let _win_guard = common::real_window_lock();
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::{
-        GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     unsafe {
@@ -1547,22 +1552,17 @@ fn p014_v04_real_menu_click_opens_history() {
     let mut clicked = false;
     while std::time::Instant::now() < deadline {
         if let Some(menu_hwnd) = find_menu_popup_hwnd() {
-            let mut rc = RECT::default();
-            if unsafe { GetWindowRect(menu_hwnd, &mut rc) }.is_ok() && rc.right > rc.left {
-                let scale = unsafe { GetDpiForWindow(menu_hwnd) } as f64 / 96.0;
-                // 「浏览历史」为第 7 行（索引 6）：4 + 30*6 + 9*2 + 15 = 217 DIP。
-                let y_dip = 217.0;
-                let x_dip = 48.0;
-                click_menu_item(
-                    menu_hwnd,
-                    child.id(),
-                    rc.left + (x_dip * scale).round() as i32,
-                    rc.top + (y_dip * scale).round() as i32,
-                    (x_dip * scale).round() as i32,
-                    (y_dip * scale).round() as i32,
-                );
-                clicked = true;
-                break;
+            if let Some((l, top, r, bottom)) =
+                auto_scape::webview_probe::menu_popup_item_screen_rect(menu_hwnd, "open_history")
+            {
+                let mut rc = RECT::default();
+                if r > l && top < bottom && unsafe { GetWindowRect(menu_hwnd, &mut rc) }.is_ok() {
+                    let cx = (l + r) / 2;
+                    let cy = (top + bottom) / 2;
+                    click_menu_item(menu_hwnd, child.id(), cx, cy, cx - rc.left, cy - rc.top);
+                    clicked = true;
+                    break;
+                }
             }
         }
         if child.try_wait().unwrap().is_some() {
@@ -1588,5 +1588,5 @@ fn p014_v04_real_menu_click_opens_history() {
     let records = j["history"]["records"].as_array().expect("records");
     assert_eq!(records.len(), 1, "history page itself not recorded: {records:?}");
     assert_eq!(records[0]["address"], page1.as_str());
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }

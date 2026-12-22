@@ -1,3 +1,4 @@
+
 //! PLAN-017 r2：AutoScape 是统一下载体系的前端。
 //!
 //! 每个用例经 AutoUI 的正式解析入口（`resolve_manifest_host_shared_for_app`）
@@ -9,6 +10,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use auto_ui_runtime::ui::desktop_protocol::endpoint::HostAction;
 use auto_ui_runtime::ui::desktop_protocol::message::{FrameMsg, ProtocolMsg};
 use auto_ui_runtime::ui::desktop_protocol::rqhost::{adopt_one, pump_client, RqIds, RqServe};
@@ -562,6 +565,7 @@ impl Fixture {
 
     /// Run the real browser with the managed keys and a script.
     fn run(&self, script: &str, daemon: &str, pid: &str, cred: &str) -> Run {
+    let _win_guard = common::real_window_lock();
         let evidence = self.home.join(format!("evidence-{}.json", now_ns()));
         let started_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1044,6 +1048,7 @@ fn p017_v04_service_resume_and_narrow_popup() {
 
 #[test]
 fn p017_v05_open_download_center_sends_activate_on_desktop_bus() {
+    let _win_guard = common::real_window_lock();
     let test_started = Instant::now();
     let temp = tempfile::Builder::new()
         .prefix("p017-v05-desktop-")

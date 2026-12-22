@@ -212,6 +212,8 @@ name = "ace-core"
 version = "0.1.0"
 dependencies = [
  "ace-foreign-contract",
+ "ace-frontend-autoparser",
+ "ace-source-ast",
  "ace-syntax-grammar",
  "ace-syntax-runtime",
  "anyhow",
@@ -228,6 +230,15 @@ dependencies = [
  "blake3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ace-frontend-autoparser"
+version = "0.1.0"
+dependencies = [
+ "ace-source-ast",
+ "ace-syntax-grammar",
+ "ace-syntax-runtime",
 ]
 
 [[package]]
@@ -257,6 +268,7 @@ dependencies = [
  "cranelift-frontend",
  "cranelift-module",
  "cranelift-object",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -293,6 +305,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "ace-source-ast"
+version = "0.1.0"
 
 [[package]]
 name = "ace-source-cte"
@@ -1055,6 +1071,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-parser-core"
+version = "0.1.0"
+dependencies = [
+ "ace-syntax-grammar",
+ "ace-syntax-runtime",
+ "auto-ape",
+ "auto-atom",
+ "auto-val",
+ "blake3",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "auto-project-model"
 version = "0.1.0"
 dependencies = [
@@ -1189,6 +1220,7 @@ dependencies = [
  "auto-host-runtime",
  "auto-lang-ace-host",
  "auto-media-core",
+ "auto-parser-core",
  "auto-terminal-core",
  "auto-text-core",
  "auto-ui-compiler",
@@ -1260,6 +1292,7 @@ dependencies = [
  "ace-av-core",
  "ace-core",
  "ace-lowering",
+ "ace-native",
  "auto-ace-config",
  "auto-api-contract",
  "auto-diagnostics",
@@ -1267,6 +1300,7 @@ dependencies = [
  "auto-host-runtime",
  "auto-media-core",
  "auto-stdlib-assembly",
+ "auto-tool-execution",
  "auto-val",
  "auto-web-contract",
  "axum",
@@ -1283,6 +1317,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2",
  "socket2 0.5.10",
+ "tempfile",
  "tokio",
  "toml",
 ]

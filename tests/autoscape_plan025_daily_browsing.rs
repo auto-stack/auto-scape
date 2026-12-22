@@ -53,6 +53,26 @@ fn tool_pac_abc() -> &'static str {
 }"#
 }
 
+fn step_until_committed(host: &mut AutoscapeHost, expected: &str) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if host.active_tab().committed_address() == Some(expected) && host.active_tab().pending.is_none() {
+            return;
+        }
+        host.step();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        host.active_tab().committed_address(),
+        Some(expected),
+        "errors={:?} failure={:?} pending={}",
+        host.errors,
+        host.active_tab().failure,
+        host.active_tab().pending.is_some()
+    );
+    assert!(host.active_tab().pending.is_none(), "navigation still pending for {expected}");
+}
+
 #[test]
 fn p025_v01_undo_close_tab_and_tab_cycling() {
     let cfg = TempDir::new().unwrap();
@@ -62,10 +82,10 @@ fn p025_v01_undo_close_tab_and_tab_cycling() {
     host.new_tab(); // Tab 1 = about:blank
     host.new_tab();
     host.navigate("app://auto.demo.counter/").unwrap();
-    host.step();
+    step_until_committed(&mut host, "app://auto.demo.counter/");
     host.new_tab();
     host.navigate("app://auto.demo.clock/").unwrap();
-    host.step();
+    step_until_committed(&mut host, "app://auto.demo.clock/");
     assert_eq!(host.tabs().len(), 4);
 
     // Tab cycling wraps cleanly both ways.
@@ -85,14 +105,14 @@ fn p025_v01_undo_close_tab_and_tab_cycling() {
     assert_eq!(host.closed_tabs_len(), 2);
 
     host.reopen_closed_tab().unwrap();
-    host.step();
+    step_until_committed(&mut host, "app://auto.demo.clock/");
     assert_eq!(
         host.active_tab().committed_address(),
         Some("app://auto.demo.clock/")
     );
 
     host.reopen_closed_tab().unwrap();
-    host.step();
+    step_until_committed(&mut host, "app://auto.demo.counter/");
     assert_eq!(
         host.active_tab().committed_address(),
         Some("app://auto.demo.counter/")
@@ -165,7 +185,7 @@ fn p025_v02_search_engine_persistence_and_omnibox_suggestions() {
         .position(|s| s.target == "app://auto.demo.counter/")
         .unwrap();
     host2.pick_omnibox_suggestion(counter_idx).unwrap();
-    host2.step();
+    step_until_committed(&mut host2, "app://auto.demo.counter/");
     assert_eq!(
         host2.active_tab().committed_address(),
         Some("app://auto.demo.counter/")
@@ -191,7 +211,7 @@ fn p025_v03_per_origin_zoom_isolation_and_persistence() {
     // Switching to another app origin keeps its own default zoom (100%).
     host.new_tab();
     host.navigate("app://auto.demo.counter/").unwrap();
-    host.step();
+    step_until_committed(&mut host, "app://auto.demo.counter/");
     assert_eq!(host.current_zoom_percent(), 100);
     assert_eq!(host.zoom_out(), 90);
     host.close_all().unwrap();
@@ -202,7 +222,7 @@ fn p025_v03_per_origin_zoom_isolation_and_persistence() {
     assert_eq!(host2.zoom_reset(), 100);
     host2.new_tab();
     host2.navigate("app://auto.demo.counter/").unwrap();
-    host2.step();
+    step_until_committed(&mut host2, "app://auto.demo.counter/");
     assert_eq!(host2.current_zoom_percent(), 90);
     host2.close_all().unwrap();
 }
@@ -237,8 +257,17 @@ fn p025_v04_find_in_page_and_escape_dismissal() {
 
     // Native app:// tab also finds in rendered session texts.
     host.navigate("app://auto.demo.counter/").unwrap();
-    host.step();
-    host.set_find_query("Counter");
+    step_until_committed(&mut host, "app://auto.demo.counter/");
+    let find_start = Instant::now();
+    loop {
+        host.set_find_query("Counter");
+        if host.find_state().total_matches >= 1 {
+            break;
+        }
+        assert!(find_start.elapsed() < Duration::from_secs(10), "Counter find texts not ready: errors={:?}", host.errors);
+        host.step();
+        std::thread::sleep(Duration::from_millis(15));
+    }
     assert!(host.find_state().total_matches >= 1);
 
     // WebView tab handles FindResult callback cleanly.

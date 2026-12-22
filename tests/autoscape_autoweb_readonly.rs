@@ -1,3 +1,4 @@
+
 //! PLAN-1119 AutoWeb HTTPS 只读导航永久 case（AutoScape 应用）。
 //!
 //! 覆盖 V-01（真实 TLS 全链 + 双写法共用来源/缓存）、V-02（对真实服务器
@@ -17,6 +18,8 @@
 
 #![cfg(windows)]
 
+
+mod common;
 use ase_m0::autoweb::NavLimits;
 use auto_scape::browser_shell::{resolve_address, AutoscapeHost};
 use auto_ui_runtime::ui::autoweb_nav::AutowebNavOptions;
@@ -1444,6 +1447,7 @@ fn p1119_v04_close_tab_and_close_all_release_pending_navigation() {
 
 #[test]
 fn p1119_v04_window_e2e_autoweb_readonly_navigation() {
+    let _win_guard = common::real_window_lock();
     if std::env::var("AUTO_UI_ASE_M0_E2E").ok().as_deref() != Some("1") {
         return;
     }

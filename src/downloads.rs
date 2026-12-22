@@ -101,7 +101,7 @@ pub fn listener_is(_port: u16, _pid: u32) -> bool {
 #[cfg(windows)]
 fn listener_pid(port: u16) -> Option<u32> {
     use std::ffi::c_void;
-    const AF_INET: u16 = 2;
+    const AF_INET: u32 = 2;
     const OWNER_PID_LISTENER: u32 = 3;
     const INSUFFICIENT_BUFFER: u32 = 122;
     #[repr(C)]
@@ -124,7 +124,7 @@ fn listener_pid(port: u16) -> Option<u32> {
             table: *mut c_void,
             size: *mut u32,
             order: i32,
-            family: u16,
+            family: u32,
             class: u32,
             reserved: u32,
         ) -> u32;
