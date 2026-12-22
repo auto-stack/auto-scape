@@ -196,6 +196,13 @@ struct SyncSnapshot {
     window_chrome: WindowChromeSyncRow,
     login_prompt: LoginPromptSyncRow,
     loading_view: LoadingViewSyncRow,
+    proxy_quick: ProxyQuickSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProxyQuickSyncRow {
+    enabled: bool,
+    badge: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1089,6 +1096,10 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 label: format!("{frame} 正在加载页面{dots}"),
             }
         },
+        proxy_quick: ProxyQuickSyncRow {
+            enabled: host.proxy_enabled(),
+            badge: host.proxy_badge(),
+        },
     }
 }
 
@@ -1809,6 +1820,17 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.proxy_quick != snap.proxy_quick) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncProxyQuick",
+                &[
+                    AceStateValue::Bool(snap.proxy_quick.enabled),
+                    AceStateValue::Str(snap.proxy_quick.badge.clone()),
+                ],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2497,6 +2519,7 @@ impl AutoShellRuntime {
                 host.dismiss_login_prompt();
                 Ok(())
             }
+            "toggle_proxy_enabled" => host.toggle_proxy_enabled().map(|_| ()),
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

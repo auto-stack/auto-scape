@@ -4277,21 +4277,75 @@ impl AutoscapeHost {
         self.proxy_panel_open = false;
     }
 
+    pub fn proxy_enabled(&self) -> bool {
+        self.proxy_manager.is_enabled()
+    }
+
+    pub fn proxy_badge(&self) -> String {
+        self.proxy_manager.summary_badge()
+    }
+
+    pub fn set_proxy_enabled(&mut self, enabled: bool) -> Result<u64, String> {
+        let rev = self.proxy_manager.set_enabled(enabled)?;
+        self.sync_proxy_to_host_and_webview();
+        self.proxy_panel_error.clear();
+        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+        Ok(rev)
+    }
+
+    pub fn toggle_proxy_enabled(&mut self) -> Result<bool, String> {
+        let next = self.proxy_manager.toggle_enabled()?;
+        self.sync_proxy_to_host_and_webview();
+        self.proxy_panel_error.clear();
+        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+        Ok(next)
+    }
+
     pub fn apply_builtin_proxy_mode(&mut self, mode: &str, host_port: &str) -> Result<u64, String> {
+        let parse_hp = |raw: &str, err_slot: &mut String| -> Result<(String, u16), String> {
+            let Some((host, port_s)) = raw.trim().rsplit_once(':') else {
+                let msg = "代理地址格式应为 host:port".to_string();
+                *err_slot = msg.clone();
+                return Err(msg);
+            };
+            let port: u16 = port_s.trim().parse().map_err(|_| {
+                let msg = format!("无效端口号: {port_s}");
+                *err_slot = msg.clone();
+                msg
+            })?;
+            Ok((host.trim().to_string(), port))
+        };
         let cfg = match mode.trim().to_ascii_lowercase().as_str() {
             "direct" => crate::proxy_manager::ProxyConfig::Direct,
             "system" => crate::proxy_manager::ProxyConfig::System,
+            "https_socks5" => {
+                let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
+                crate::proxy_manager::ProxyConfig::ProtocolMap {
+                    http: None,
+                    https: Some(crate::proxy_manager::ProxyEndpoint {
+                        scheme: crate::proxy_manager::ProxyScheme::Socks5,
+                        host,
+                        port,
+                    }),
+                    fallback: None,
+                    bypass_list: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+                }
+            }
+            "https_http" => {
+                let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
+                crate::proxy_manager::ProxyConfig::ProtocolMap {
+                    http: None,
+                    https: Some(crate::proxy_manager::ProxyEndpoint {
+                        scheme: crate::proxy_manager::ProxyScheme::Http,
+                        host,
+                        port,
+                    }),
+                    fallback: None,
+                    bypass_list: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+                }
+            }
             scheme @ ("http" | "socks5") => {
-                let Some((host, port_s)) = host_port.trim().rsplit_once(':') else {
-                    let msg = "代理地址格式应为 host:port".to_string();
-                    self.proxy_panel_error = msg.clone();
-                    return Err(msg);
-                };
-                let port: u16 = port_s.trim().parse().map_err(|_| {
-                    let msg = format!("无效端口号: {port_s}");
-                    self.proxy_panel_error = msg.clone();
-                    msg
-                })?;
+                let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
                 let proxy_scheme = if scheme == "socks5" {
                     crate::proxy_manager::ProxyScheme::Socks5
                 } else {
@@ -4300,7 +4354,7 @@ impl AutoscapeHost {
                 crate::proxy_manager::ProxyConfig::Fixed {
                     endpoint: crate::proxy_manager::ProxyEndpoint {
                         scheme: proxy_scheme,
-                        host: host.trim().to_string(),
+                        host,
                         port,
                     },
                     bypass_list: vec!["localhost".to_string(), "127.0.0.1".to_string()],

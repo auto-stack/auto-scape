@@ -206,7 +206,9 @@ widget App {
         LoginPromptFill,
         LoginPromptDismiss,
         SyncLoginPrompt(bool, str, int, bool),
-        SyncLoadingView(bool, str, str)
+        SyncLoadingView(bool, str, str),
+        ToggleProxyEnabled,
+        SyncProxyQuick(bool, str)
     }
 
     bind {
@@ -381,6 +383,8 @@ widget App {
         var loading_view_visible bool = false
         var loading_view_url str = ""
         var loading_view_label str = "⠋ 正在加载页面..."
+        var proxy_enabled bool = true
+        var proxy_badge str = "代理: 系统"
     }
 
     view {
@@ -697,16 +701,22 @@ widget App {
                                 row (style: "gap-2") {
                                     button "直连" { onclick: .ApplyProxyMode("direct"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
                                     button "跟随系统" { onclick: .ApplyProxyMode("system"), style: "px-2 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                    if .proxy_enabled {
+                                        button "关闭代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-destructive/10 border text-xs text-destructive hover:bg-destructive/20" }
+                                    } else {
+                                        button "开启代理" { onclick: .ToggleProxyEnabled, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    }
                                 }
                                 row (style: "gap-2 items-center") {
                                     input {
                                         value: .proxy_input
-                                        placeholder: "127.0.0.1:7890"
+                                        placeholder: "127.0.0.1:1080"
                                         oninput: .EditProxyInput
                                         style: "w-56 h-8 px-2 rounded-md border bg-background text-sm text-foreground"
                                     }
                                     button "应用 HTTP 代理" { onclick: .ApplyProxyMode("http"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
                                     button "应用 SOCKS5 代理" { onclick: .ApplyProxyMode("socks5"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    button "HTTPS 走 SOCKS5" { onclick: .ApplyProxyMode("https_socks5"), style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
                                 }
                                 if .proxy_status != "" {
                                     text .proxy_status { style: "font-mono text-xs text-muted-foreground" }
@@ -1119,6 +1129,12 @@ widget App {
                     text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
                 }
                 button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                button .proxy_badge { onclick: .OpenProxyPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                if .proxy_enabled {
+                    button "关代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                } else {
+                    button "开代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-primary/15 text-xs text-primary hover:bg-accent" }
+                }
                 button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                 button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
@@ -2357,6 +2373,14 @@ widget App {
             .loading_view_visible = visible
             .loading_view_url = target_url
             .loading_view_label = label
+        }
+        .ToggleProxyEnabled -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_proxy_enabled"
+        }
+        .SyncProxyQuick(enabled bool, badge str) -> {
+            .proxy_enabled = enabled
+            .proxy_badge = badge
         }
     }
 }

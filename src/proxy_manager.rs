@@ -27,6 +27,8 @@ pub const MAX_PATTERN_BYTES: usize = 253;
 #[serde(rename_all = "snake_case")]
 pub enum ProxyScheme {
     Http,
+    Https,
+    Socks4,
     Socks5,
 }
 
@@ -34,6 +36,8 @@ impl ProxyScheme {
     pub fn cli_scheme(self) -> &'static str {
         match self {
             ProxyScheme::Http => "http",
+            ProxyScheme::Https => "https",
+            ProxyScheme::Socks4 => "socks4",
             ProxyScheme::Socks5 => "socks5",
         }
     }
@@ -41,6 +45,8 @@ impl ProxyScheme {
     pub fn pac_keyword(self) -> &'static str {
         match self {
             ProxyScheme::Http => "PROXY",
+            ProxyScheme::Https => "HTTPS",
+            ProxyScheme::Socks4 => "SOCKS",
             ProxyScheme::Socks5 => "SOCKS5",
         }
     }
@@ -85,6 +91,17 @@ pub enum ProxyConfig {
         #[serde(default)]
         bypass_list: Vec<String>,
     },
+    /// PLAN-050: per-protocol mapping (e.g. `https=socks5://127.0.0.1:1080;http=http://127.0.0.1:7890`).
+    ProtocolMap {
+        #[serde(default)]
+        http: Option<ProxyEndpoint>,
+        #[serde(default)]
+        https: Option<ProxyEndpoint>,
+        #[serde(default)]
+        fallback: Option<ProxyEndpoint>,
+        #[serde(default)]
+        bypass_list: Vec<String>,
+    },
     AutoSwitch {
         rules: Vec<ProxyRule>,
         fallback: ProxyTarget,
@@ -106,10 +123,16 @@ pub struct ProxyAuditEntry {
     pub reason: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedProxyState {
     version: u32,
     revision: u64,
+    #[serde(default = "default_true")]
+    enabled: bool,
     last_builtin_policy: ProxyConfig,
     active_policy: ProxyConfig,
     owner: ProxyPolicyOwner,
@@ -183,6 +206,32 @@ pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<(), String> {
             bypass_list,
         } => {
             validate_endpoint(endpoint)?;
+            if bypass_list.len() > MAX_BYPASS_ENTRIES {
+                return Err(format!("bypass_list exceeds {MAX_BYPASS_ENTRIES} entries"));
+            }
+            for entry in bypass_list {
+                validate_bypass_entry(entry)?;
+            }
+            Ok(())
+        }
+        ProxyConfig::ProtocolMap {
+            http,
+            https,
+            fallback,
+            bypass_list,
+        } => {
+            if http.is_none() && https.is_none() && fallback.is_none() {
+                return Err("protocol_map requires at least one of http, https, or fallback".into());
+            }
+            if let Some(ep) = http {
+                validate_endpoint(ep)?;
+            }
+            if let Some(ep) = https {
+                validate_endpoint(ep)?;
+            }
+            if let Some(ep) = fallback {
+                validate_endpoint(ep)?;
+            }
             if bypass_list.len() > MAX_BYPASS_ENTRIES {
                 return Err(format!("bypass_list exceeds {MAX_BYPASS_ENTRIES} entries"));
             }
@@ -320,6 +369,7 @@ impl Drop for LocalPacServer {
 
 pub struct ProxyManager {
     config_path: PathBuf,
+    enabled: bool,
     last_builtin_policy: ProxyConfig,
     active_policy: ProxyConfig,
     owner: ProxyPolicyOwner,
@@ -333,13 +383,14 @@ impl ProxyManager {
     pub fn open(config_root: PathBuf) -> Self {
         let config_path = config_root.join("proxy.json");
         let mut load_error = None;
-        let (last_builtin_policy, active_policy, owner, revision) =
+        let (enabled, last_builtin_policy, active_policy, owner, revision) =
             match std::fs::read_to_string(&config_path) {
                 Ok(raw) => match serde_json::from_str::<PersistedProxyState>(&raw) {
                     Ok(st) if validate_proxy_config(&st.active_policy).is_ok()
                         && validate_proxy_config(&st.last_builtin_policy).is_ok() =>
                     {
                         (
+                            st.enabled,
                             st.last_builtin_policy,
                             st.active_policy,
                             st.owner,
@@ -348,14 +399,15 @@ impl ProxyManager {
                     }
                     Ok(_) => {
                         load_error = Some("invalid persisted proxy.json; falling back to System".into());
-                        (ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                        (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
                     }
                     Err(e) => {
                         load_error = Some(format!("corrupt proxy.json ({e}); falling back to System"));
-                        (ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                        (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
                     }
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                    true,
                     ProxyConfig::System,
                     ProxyConfig::System,
                     ProxyPolicyOwner::Builtin,
@@ -363,12 +415,13 @@ impl ProxyManager {
                 ),
                 Err(e) => {
                     load_error = Some(format!("read proxy.json failed ({e}); using System"));
-                    (ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
+                    (true, ProxyConfig::System, ProxyConfig::System, ProxyPolicyOwner::Builtin, 1)
                 }
             };
 
         let mut mgr = Self {
             config_path,
+            enabled,
             last_builtin_policy,
             active_policy,
             owner,
@@ -381,6 +434,96 @@ impl ProxyManager {
             mgr.load_error = Some(e);
         }
         mgr
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn set_enabled(&mut self, enabled: bool) -> Result<u64, String> {
+        let prev = self.enabled;
+        let prev_rev = self.revision;
+        self.enabled = enabled;
+        self.revision = self.revision.saturating_add(1);
+        if let Err(err) = self.persist() {
+            self.enabled = prev;
+            self.revision = prev_rev;
+            self.audit_log.push(ProxyAuditEntry {
+                revision: self.revision,
+                actor: "builtin:toggle".into(),
+                accepted: false,
+                reason: err.clone(),
+            });
+            return Err(err);
+        }
+        self.audit_log.push(ProxyAuditEntry {
+            revision: self.revision,
+            actor: "builtin:toggle".into(),
+            accepted: true,
+            reason: if enabled { "enabled" } else { "disabled" }.into(),
+        });
+        Ok(self.revision)
+    }
+
+    pub fn toggle_enabled(&mut self) -> Result<bool, String> {
+        let next = !self.enabled;
+        self.set_enabled(next)?;
+        Ok(next)
+    }
+
+    pub fn summary_badge(&self) -> String {
+        if !self.enabled {
+            return "代理: 关".into();
+        }
+        match &self.active_policy {
+            ProxyConfig::Direct => "代理: 直连".into(),
+            ProxyConfig::System => "代理: 系统".into(),
+            ProxyConfig::Fixed { endpoint, .. } => match endpoint.scheme {
+                ProxyScheme::Socks5 => "代理: SOCKS5".into(),
+                ProxyScheme::Socks4 => "代理: SOCKS4".into(),
+                ProxyScheme::Https => "代理: HTTPS".into(),
+                ProxyScheme::Http => "代理: HTTP".into(),
+            },
+            ProxyConfig::ProtocolMap { https, http, fallback, .. } => {
+                if let Some(ep) = https {
+                    if ep.scheme == ProxyScheme::Socks5 {
+                        return "代理: HTTPS→SOCKS5".into();
+                    }
+                    return format!("代理: HTTPS→{}", ep.scheme.cli_scheme().to_ascii_uppercase());
+                }
+                if http.is_some() || fallback.is_some() {
+                    return "代理: 协议映射".into();
+                }
+                "代理: 关".into()
+            }
+            ProxyConfig::AutoSwitch { .. } => "代理: 自动分流".into(),
+        }
+    }
+
+    /// Returns a single upstream proxy URL for host `reqwest` clients when enabled.
+    pub fn reqwest_proxy_url(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        match &self.active_policy {
+            ProxyConfig::Fixed { endpoint, .. } => Some(format!(
+                "{}://{}:{}",
+                endpoint.scheme.cli_scheme(),
+                endpoint.host,
+                endpoint.port
+            )),
+            ProxyConfig::ProtocolMap {
+                https,
+                http,
+                fallback,
+                ..
+            } => https
+                .as_ref()
+                .or(fallback.as_ref())
+                .or(http.as_ref())
+                .map(|ep| format!("{}://{}:{}", ep.scheme.cli_scheme(), ep.host, ep.port)),
+            ProxyConfig::Direct | ProxyConfig::System | ProxyConfig::AutoSwitch { .. } => None,
+        }
     }
 
     pub fn active_policy(&self) -> &ProxyConfig {
@@ -431,6 +574,7 @@ impl ProxyManager {
         let payload = PersistedProxyState {
             version: 1,
             revision: self.revision,
+            enabled: self.enabled,
             last_builtin_policy: self.last_builtin_policy.clone(),
             active_policy: self.active_policy.clone(),
             owner: self.owner.clone(),
@@ -463,7 +607,11 @@ impl ProxyManager {
         let prev_builtin = self.last_builtin_policy.clone();
         let prev_owner = self.owner.clone();
         let prev_rev = self.revision;
+        let prev_enabled = self.enabled;
 
+        if !matches!(cfg, ProxyConfig::Direct) {
+            self.enabled = true;
+        }
         self.active_policy = cfg.clone();
         if update_builtin_fallback {
             self.last_builtin_policy = cfg;
@@ -472,6 +620,7 @@ impl ProxyManager {
         self.revision = self.revision.saturating_add(1);
 
         if let Err(err) = self.sync_pac_server().and_then(|_| self.persist()) {
+            self.enabled = prev_enabled;
             self.active_policy = prev_active;
             self.last_builtin_policy = prev_builtin;
             self.owner = prev_owner;
@@ -534,6 +683,9 @@ impl ProxyManager {
     /// Emits mutually exclusive WebView2 CLI proxy flags (never combining
     /// `--proxy-server` and `--proxy-pac-url`, per PLAN-020).
     pub fn webview2_proxy_args(&self) -> Vec<String> {
+        if !self.enabled {
+            return vec!["--no-proxy-server".into()];
+        }
         match &self.active_policy {
             ProxyConfig::Direct => vec!["--no-proxy-server".into()],
             ProxyConfig::System => Vec::new(),
@@ -547,6 +699,31 @@ impl ProxyManager {
                     endpoint.host,
                     endpoint.port
                 )];
+                if !bypass_list.is_empty() {
+                    args.push(format!("--proxy-bypass-list={}", bypass_list.join(";")));
+                }
+                args
+            }
+            ProxyConfig::ProtocolMap {
+                http,
+                https,
+                fallback,
+                bypass_list,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(ep) = https {
+                    parts.push(format!("https={}://{}:{}", ep.scheme.cli_scheme(), ep.host, ep.port));
+                }
+                if let Some(ep) = http {
+                    parts.push(format!("http={}://{}:{}", ep.scheme.cli_scheme(), ep.host, ep.port));
+                }
+                if let Some(ep) = fallback {
+                    parts.push(format!("{}://{}:{}", ep.scheme.cli_scheme(), ep.host, ep.port));
+                }
+                if parts.is_empty() {
+                    return vec!["--no-proxy-server".into()];
+                }
+                let mut args = vec![format!("--proxy-server={}", parts.join(";"))];
                 if !bypass_list.is_empty() {
                     args.push(format!("--proxy-bypass-list={}", bypass_list.join(";")));
                 }
@@ -567,14 +744,18 @@ impl ProxyManager {
             ProxyConfig::Direct => "direct",
             ProxyConfig::System => "system",
             ProxyConfig::Fixed { .. } => "fixed",
+            ProxyConfig::ProtocolMap { .. } => "protocol_map",
             ProxyConfig::AutoSwitch { .. } => "auto_switch",
         };
         serde_json::json!({
             "revision": self.revision,
+            "enabled": self.enabled,
+            "badge": self.summary_badge(),
             "owner": self.owner,
             "mode": mode,
             "pac_url": self.pac_url(),
             "proxy_args": self.webview2_proxy_args(),
+            "reqwest_proxy_url": self.reqwest_proxy_url(),
         })
     }
 }

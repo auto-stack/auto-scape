@@ -116,6 +116,7 @@ impl McpSession {
                 tool_def("settings_manage", "Read, update, or reset browser settings (API keys are ALWAYS redacted).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["get","update","reset"]},"patch":{"type":"object"}}})),
                 tool_def("window_manage", "Manage window fullscreen, InPrivate status, tab reorder/duplicate, and new-window launch args.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle_fullscreen","move_tab","duplicate_tab","new_window_args"]},"from":{"type":"integer"},"to":{"type":"integer"},"in_private":{"type":"boolean"},"url":{"type":"string"}}})),
                 tool_def("page_live_action", "Invoke live web-page loops: selection translate/clip+highlight/AutoLens capture, login prompt status/fill/dismiss, and redacted embedding provider status.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["selection_translate","selection_clip_highlight","selection_lens_capture","login_prompt_status","login_prompt_fill","login_prompt_dismiss","embedding_status"]},"selection_text":{"type":"string"},"page_url":{"type":"string"},"page_title":{"type":"string"}}})),
+                tool_def("proxy_manage", "Inspect, toggle, or configure built-in proxy policies including https->socks5 protocol mapping.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle","set_enabled","set_direct","set_system","set_https_socks5","set_fixed"]},"enabled":{"type":"boolean"},"host_port":{"type":"string"},"scheme":{"type":"string","enum":["http","socks5"]}}})),
             ]
         })
     }
@@ -1292,6 +1293,39 @@ impl McpSession {
                             }
                             other => Err(format!("unknown page_live_action `{other}`")),
                         }
+                    })
+                    .and_then(|r| r)
+            }
+            "proxy_manage" => {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+                let host_port = args.get("host_port").and_then(|v| v.as_str()).unwrap_or("");
+                self.pool
+                    .with_context_mut(&context_id, |ctx| -> Result<Value, String> {
+                        match action {
+                            "status" => {}
+                            "toggle" => {
+                                ctx.host.toggle_proxy_enabled()?;
+                            }
+                            "set_enabled" => {
+                                let en = args.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                                ctx.host.set_proxy_enabled(en)?;
+                            }
+                            "set_direct" => {
+                                ctx.host.apply_builtin_proxy_mode("direct", "")?;
+                            }
+                            "set_system" => {
+                                ctx.host.apply_builtin_proxy_mode("system", "")?;
+                            }
+                            "set_https_socks5" => {
+                                ctx.host.apply_builtin_proxy_mode("https_socks5", host_port)?;
+                            }
+                            "set_fixed" => {
+                                let scheme = args.get("scheme").and_then(|v| v.as_str()).unwrap_or("socks5");
+                                ctx.host.apply_builtin_proxy_mode(scheme, host_port)?;
+                            }
+                            other => return Err(format!("unknown proxy_manage action `{other}`")),
+                        }
+                        Ok(ctx.host.proxy_manager().status_json())
                     })
                     .and_then(|r| r)
             }
