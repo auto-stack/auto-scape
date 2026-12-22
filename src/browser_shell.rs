@@ -4466,7 +4466,17 @@ impl AutoscapeHost {
 
     pub fn apply_builtin_proxy_mode(&mut self, mode: &str, host_port: &str) -> Result<u64, String> {
         let parse_hp = |raw: &str, err_slot: &mut String| -> Result<(String, u16), String> {
-            let Some((host, port_s)) = raw.trim().rsplit_once(':') else {
+            let trimmed = raw.trim().trim_end_matches('/');
+            let stripped = trimmed
+                .split_once("://")
+                .and_then(|(scheme, rest)| {
+                    let s = scheme.to_ascii_lowercase();
+                    matches!(s.as_str(), "http" | "https" | "socks5" | "socks4" | "socks")
+                        .then_some(rest)
+                })
+                .unwrap_or(trimmed)
+                .trim_end_matches('/');
+            let Some((host, port_s)) = stripped.rsplit_once(':') else {
                 let msg = "代理地址格式应为 host:port".to_string();
                 *err_slot = msg.clone();
                 return Err(msg);
@@ -4478,11 +4488,19 @@ impl AutoscapeHost {
             })?;
             Ok((host.trim().to_string(), port))
         };
+        let mut sync_omega_proxy: Option<(bool, crate::proxy_manager::ProxyScheme, String, u16)> =
+            None;
         let cfg = match mode.trim().to_ascii_lowercase().as_str() {
             "direct" => crate::proxy_manager::ProxyConfig::Direct,
             "system" => crate::proxy_manager::ProxyConfig::System,
             "https_socks5" => {
                 let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
+                sync_omega_proxy = Some((
+                    true,
+                    crate::proxy_manager::ProxyScheme::Socks5,
+                    host.clone(),
+                    port,
+                ));
                 crate::proxy_manager::ProxyConfig::ProtocolMap {
                     http: None,
                     https: Some(crate::proxy_manager::ProxyEndpoint {
@@ -4496,6 +4514,12 @@ impl AutoscapeHost {
             }
             "https_http" => {
                 let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
+                sync_omega_proxy = Some((
+                    true,
+                    crate::proxy_manager::ProxyScheme::Http,
+                    host.clone(),
+                    port,
+                ));
                 crate::proxy_manager::ProxyConfig::ProtocolMap {
                     http: None,
                     https: Some(crate::proxy_manager::ProxyEndpoint {
@@ -4514,6 +4538,7 @@ impl AutoscapeHost {
                 } else {
                     crate::proxy_manager::ProxyScheme::Http
                 };
+                sync_omega_proxy = Some((false, proxy_scheme, host.clone(), port));
                 crate::proxy_manager::ProxyConfig::Fixed {
                     endpoint: crate::proxy_manager::ProxyEndpoint {
                         scheme: proxy_scheme,
@@ -4531,6 +4556,24 @@ impl AutoscapeHost {
         };
         match self.set_builtin_proxy(cfg) {
             Ok(rev) => {
+                if let Some((https_only, scheme, host, port)) = sync_omega_proxy {
+                    let srv = crate::zero_omega::OmegaProxyServer { scheme, host, port };
+                    let _ = self.zero_omega.upsert_profile(
+                        crate::zero_omega::OmegaProfile::FixedProfile {
+                            name: "proxy".into(),
+                            color: "#3b82f6".into(),
+                            fallback_proxy: (!https_only).then(|| srv.clone()),
+                            proxy_for_http: None,
+                            proxy_for_https: https_only.then_some(srv),
+                            proxy_for_ftp: None,
+                            bypass_list: vec![
+                                "localhost".into(),
+                                "127.0.0.1".into(),
+                                "<local>".into(),
+                            ],
+                        },
+                    );
+                }
                 self.proxy_panel_error.clear();
                 self.proxy_panel_status = self.proxy_manager.status_json().to_string();
                 Ok(rev)

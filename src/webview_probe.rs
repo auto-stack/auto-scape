@@ -604,6 +604,10 @@ struct ProbeState {
     pending_crash_renderer: bool,
     env_failed: Option<String>,
     env_started_at: Option<Instant>,
+    /// PLAN-052: waiting for a retired environment (e.g. proxy hot-switch) to exit before recreating.
+    env_waiting_exit_gen: Option<u64>,
+    env_retry_after: Option<Instant>,
+    env_retry_attempts: u32,
     tabs: BTreeMap<usize, TabNavState>,
     com_tabs: BTreeMap<usize, TabComHandle>,
     pending_evals: VecDeque<(usize, String, String)>,
@@ -643,6 +647,9 @@ impl ProbeState {
             pending_crash_renderer: false,
             env_failed: None,
             env_started_at: None,
+            env_waiting_exit_gen: None,
+            env_retry_after: None,
+            env_retry_attempts: 0,
             tabs: BTreeMap::new(),
             com_tabs: BTreeMap::new(),
             pending_evals: VecDeque::new(),
@@ -1188,6 +1195,76 @@ fn fail_all_pending_tabs(state: &mut ProbeState, msg: &str, status_code: i32) {
     }
 }
 
+/// PLAN-052: assembles WebView2 `additional_browser_arguments` with proper quoting
+/// for semicolon-containing flags, `--disable-quic` for SOCKS5 proxies (preventing
+/// HTTP/3 UDP bypass), and remote DNS `--host-resolver-rules` for global SOCKS5.
+pub fn build_webview2_browser_args(base_args: &str, proxy_args: &[String]) -> String {
+    let mut out = base_args.trim().to_string();
+    let mut has_socks5 = false;
+    let mut global_socks5_host: Option<String> = None;
+
+    for raw in proxy_args {
+        let arg = raw.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--proxy-server=") {
+            if val.to_ascii_lowercase().contains("socks5://") {
+                has_socks5 = true;
+            }
+            if let Some(rest) = val.strip_prefix("socks5://") {
+                if !rest.contains(';') {
+                    let host = rest
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .rsplit_once(':')
+                        .map(|(h, _)| h)
+                        .unwrap_or(rest)
+                        .trim();
+                    if !host.is_empty() {
+                        global_socks5_host = Some(host.to_string());
+                    }
+                }
+            }
+        }
+        out.push(' ');
+        if let Some((flag, val)) = arg.split_once('=') {
+            if (val.contains(';') || val.contains(' ')) && !(val.starts_with('"') && val.ends_with('"')) {
+                out.push_str(flag);
+                out.push_str("=\"");
+                out.push_str(val);
+                out.push('"');
+            } else {
+                out.push_str(arg);
+            }
+        } else {
+            out.push_str(arg);
+        }
+    }
+
+    if has_socks5 {
+        out.push_str(" --disable-quic");
+    }
+    if let Some(host) = global_socks5_host {
+        let mut excludes = vec![host];
+        for d in ["localhost", "127.0.0.1"] {
+            if !excludes.iter().any(|e| e.eq_ignore_ascii_case(d)) {
+                excludes.push(d.to_string());
+            }
+        }
+        let ex_clause = excludes
+            .into_iter()
+            .map(|h| format!("EXCLUDE {h}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            " --host-resolver-rules=\"MAP * ~NOTFOUND , {ex_clause}\""
+        ));
+    }
+    out
+}
+
 fn maybe_start_environment() {
     let prep = with_probe(|state| {
         if state.env.is_some()
@@ -1198,6 +1275,10 @@ fn maybe_start_environment() {
         {
             return None;
         }
+        if state.env_retry_after.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        state.env_retry_after = None;
         if !state.com_initialized {
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr.is_ok() || hr.0 == windows::Win32::Foundation::RPC_E_CHANGED_MODE.0 {
@@ -1259,22 +1340,17 @@ fn maybe_start_environment() {
     let user_data = HSTRING::from(options.profile_dir.to_string_lossy().as_ref());
 
     let opts = CoreWebView2EnvironmentOptions::default();
-    let mut browser_args =
-        String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
+    let base_args = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
+    let mut base_buf = base_args.to_string();
     if options.probe_mode {
         if let Some(pin) = &options.spki_pin {
             if !pin.is_empty() {
-                browser_args.push_str(" --ignore-certificate-errors-spki-list=");
-                browser_args.push_str(pin);
+                base_buf.push_str(" --ignore-certificate-errors-spki-list=");
+                base_buf.push_str(pin);
             }
         }
     }
-    for arg in &options.proxy_args {
-        if !arg.is_empty() {
-            browser_args.push(' ');
-            browser_args.push_str(arg);
-        }
-    }
+    let browser_args = build_webview2_browser_args(&base_buf, &options.proxy_args);
     unsafe {
         opts.set_additional_browser_arguments(browser_args);
     }
@@ -1314,6 +1390,10 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             return None;
         }
         if state.retired_env_gens.contains(&env_gen) {
+            if state.env_waiting_exit_gen == Some(env_gen) {
+                state.env_waiting_exit_gen = None;
+                state.env_retry_after = None;
+            }
             state.report.dropped_late_callbacks += 1;
             state.report.fault_events.push(json!({
                 "event": "BrowserProcessExited",
@@ -1400,6 +1480,7 @@ fn on_environment_created(
     error_code: windows::core::Result<()>,
     environment: Option<ICoreWebView2Environment>,
 ) {
+    let err_hr = error_code.as_ref().err().map(|e| e.code().0);
     let env_opt = error_code
         .and_then(|()| environment.ok_or_else(|| windows::core::Error::from(E_POINTER)))
         .ok();
@@ -1407,6 +1488,7 @@ fn on_environment_created(
         .as_ref()
         .map(|env| collect_process_snapshot(Some(env), true, "after_env_ready"));
 
+    const ERROR_INVALID_STATE_HR: i32 = 0x8007_139Fu32 as i32;
     let subscribed_env = with_probe(|state| {
         state.env_creating = false;
         if state.closing_all || env_gen != state.env_generation {
@@ -1414,13 +1496,27 @@ fn on_environment_created(
             return None;
         }
         let Some(env) = env_opt else {
-            let msg = "WebView2 environment creation failed".to_string();
+            if err_hr == Some(ERROR_INVALID_STATE_HR) && state.env_retry_attempts < 24 {
+                state.env_retry_attempts += 1;
+                state.env_retry_after = Some(Instant::now() + Duration::from_millis(500));
+                state.report.callbacks.push(json!({
+                    "event": "EnvironmentRetryAfter0x8007139F",
+                    "env_generation": env_gen,
+                    "attempt": state.env_retry_attempts,
+                }));
+                return None;
+            }
+            let msg = format!("WebView2 environment creation failed (hr={err_hr:?})");
             state.env_failed = Some(msg.clone());
             state.report.runtime_error = Some(msg.clone());
             state.report.init_phase = "environment_failed".to_string();
             fail_all_pending_tabs(state, &msg, 0);
             return None;
         };
+        state.env_retry_attempts = 0;
+        state.env_retry_after = None;
+        state.env_waiting_exit_gen = None;
+        state.env_failed = None;
         state.report.webview_created = true;
         state.report.init_phase = "environment_ready".to_string();
         if let Some(started) = state.env_started_at {
@@ -4017,13 +4113,31 @@ pub fn sync_on_ui_thread(
                 }
                 WebViewCommand::ApplyProxyArgs { proxy_args } => {
                     state.options.proxy_args = proxy_args;
-                    if state.env.is_some() {
+                    state.env_failed = None;
+                    state.env_retry_attempts = 0;
+                    if state.env.is_some() || state.env_creating {
+                        let old_gen = state.env_generation;
+                        if !state.retired_env_gens.contains(&old_gen) {
+                            state.retired_env_gens.push(old_gen);
+                        }
                         let coms = std::mem::take(&mut state.com_tabs);
                         for (_, com) in coms {
                             let _ = unsafe { com.controller.Close() };
                         }
+                        for tab in state.tabs.values_mut() {
+                            tab.controller_pending = false;
+                            tab.in_flight_nav = false;
+                            if !tab.closed
+                                && tab.pending_url.is_none()
+                                && !tab.current_url.is_empty()
+                            {
+                                tab.pending_url = Some(tab.current_url.clone());
+                            }
+                        }
                         state.env = None;
                         state.env_creating = false;
+                        state.env_waiting_exit_gen = Some(old_gen);
+                        state.env_retry_after = Some(Instant::now() + Duration::from_millis(350));
                     }
                 }
                 WebViewCommand::OpenDevTools { tab_id } => {

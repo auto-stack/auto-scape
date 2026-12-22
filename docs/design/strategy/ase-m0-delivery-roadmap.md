@@ -1,5 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
+> 2026-12-22 · r36 · **PLAN-052 已完成并合入 `main`**：修复 WebView2 运行时切换代理的 `0x8007139F` 同 UDF 锁竞态与自动重载、SOCKS5 下补充 `--disable-quic` 与远端 DNS `--host-resolver-rules`、支持 `http://`/`socks5://` 前缀容错并自动同步 ZeroOmega `"proxy"` 端口。
 > 2026-12-22 · r35 · **Design 36（PLAN-049~051）全部完成并合入 `main`**：日用体验打磨（无黑框 GUI 子系统、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https=socks5://host:port` + 总开关 + `proxy_manage`），以及基于 `ape.plugin/v2` + `browser.proxy` 的官方 **ZeroOmega APE 插件**（`plugins/zero-omega/`，7 类情景模式、6 类匹配条件、AutoProxy/Base64 RuleList、URL 匹配测试器、标准 `.bak` 导入导出、`zero_omega_manage` MCP 工具，总计 53 工具，0 warnings；顺手修复 `has_capability` 未校验 `is_authorized` 的撤权漏洞）。
 > 2026-12-22 · r34 · **PLAN-049 & PLAN-050 已完成并合入 `main`**：完成 GUI 子系统无黑框、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态（PLAN-049），以及完整内建代理（`ProtocolMap` `https=socks5://host:port`、总开关记忆与状态栏快捷切换、`reqwest` 代理 URL 导出、`proxy_manage` MCP 工具，总计 52 工具，0 warnings）。
 > 2026-12-22 · r33 · **Design 36（PLAN-049~051）立项**：日用体验打磨（无黑框 GUI 子系统、多分辨率应用图标与标题栏 Logo、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https`→`socks5` 与总开关）及 APE 版 ZeroOmega 插件复刻。见 [Design 36](../autoscape/36-daily-ux-polish-and-zeroomega-proxy.md) 与 §4.8。
