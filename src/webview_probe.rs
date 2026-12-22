@@ -706,6 +706,80 @@ struct ProbeReport {
     fault_events: Vec<serde_json::Value>,
 }
 
+const REPORT_CAP_CALLBACKS: usize = 4096;
+const REPORT_CAP_RESPONSE_METADATA: usize = 4096;
+const REPORT_CAP_FOCUS_TRANSITIONS: usize = 1024;
+const REPORT_CAP_BOUNDS_HISTORY: usize = 512;
+const REPORT_CAP_FAILURES: usize = 1024;
+const REPORT_CAP_HANDOFF_EVENTS: usize = 1024;
+const REPORT_CAP_BLOCKED_SCHEMES: usize = 1024;
+const REPORT_CAP_FAULT_EVENTS: usize = 1024;
+const REPORT_CAP_PROCESS_SNAPSHOTS: usize = 256;
+
+fn cap_json_vec(v: &mut Vec<serde_json::Value>, max: usize) {
+    if v.len() > max {
+        let excess = v.len() - max;
+        v.drain(..excess);
+    }
+}
+
+fn trim_report_logs(report: &mut ProbeReport) {
+    cap_json_vec(&mut report.callbacks, REPORT_CAP_CALLBACKS);
+    cap_json_vec(&mut report.response_metadata, REPORT_CAP_RESPONSE_METADATA);
+    cap_json_vec(&mut report.focus_transitions, REPORT_CAP_FOCUS_TRANSITIONS);
+    cap_json_vec(&mut report.bounds_history, REPORT_CAP_BOUNDS_HISTORY);
+    cap_json_vec(&mut report.failures, REPORT_CAP_FAILURES);
+    cap_json_vec(&mut report.handoff_events, REPORT_CAP_HANDOFF_EVENTS);
+    cap_json_vec(&mut report.blocked_schemes, REPORT_CAP_BLOCKED_SCHEMES);
+    cap_json_vec(&mut report.fault_events, REPORT_CAP_FAULT_EVENTS);
+    cap_json_vec(&mut report.process_snapshots, REPORT_CAP_PROCESS_SNAPSHOTS);
+}
+
+#[derive(Default)]
+pub struct WebViewApplyCache {
+    bounds: BTreeMap<usize, (u64, [i32; 4])>,
+    visible: BTreeMap<usize, (u64, bool)>,
+    zoom: BTreeMap<usize, (u64, u64)>,
+}
+
+impl WebViewApplyCache {
+    pub fn should_apply_bounds(&mut self, tab_id: usize, controller_generation: u64, rect: [i32; 4]) -> bool {
+        if self.bounds.get(&tab_id) == Some(&(controller_generation, rect)) {
+            return false;
+        }
+        self.bounds.insert(tab_id, (controller_generation, rect));
+        true
+    }
+
+    pub fn should_apply_visible(&mut self, tab_id: usize, controller_generation: u64, visible: bool) -> bool {
+        if self.visible.get(&tab_id) == Some(&(controller_generation, visible)) {
+            return false;
+        }
+        self.visible.insert(tab_id, (controller_generation, visible));
+        true
+    }
+
+    pub fn should_apply_zoom(&mut self, tab_id: usize, controller_generation: u64, factor_bits: u64) -> bool {
+        if self.zoom.get(&tab_id) == Some(&(controller_generation, factor_bits)) {
+            return false;
+        }
+        self.zoom.insert(tab_id, (controller_generation, factor_bits));
+        true
+    }
+
+    pub fn remove(&mut self, tab_id: usize) {
+        self.bounds.remove(&tab_id);
+        self.visible.remove(&tab_id);
+        self.zoom.remove(&tab_id);
+    }
+
+    pub fn clear(&mut self) {
+        self.bounds.clear();
+        self.visible.clear();
+        self.zoom.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct MenuPopupState {
     hwnd: HWND,
@@ -756,6 +830,7 @@ struct ProbeState {
     /// PLAN-056: Single pre-warmed spare controller (only created after the first real web tab).
     spare_controller: Option<SpareControllerHandle>,
     spare_creating: bool,
+    apply_cache: WebViewApplyCache,
     report: ProbeReport,
 }
 
@@ -812,6 +887,7 @@ impl ProbeState {
             profile_audited_env_gen: 0,
             spare_controller: None,
             spare_creating: false,
+            apply_cache: WebViewApplyCache::default(),
             report: ProbeReport {
                 desktop_mode,
                 init_phase: "idle_before_first_web_tab".to_string(),
@@ -831,6 +907,51 @@ fn with_probe<R>(f: impl FnOnce(&mut ProbeState) -> R) -> Option<R> {
         let mut guard = cell.borrow_mut();
         guard.as_mut().map(f)
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_SNAPSHOT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_probe_for_step(options: &WebViewProbeOptions, entries: usize) {
+    ensure_probe(options);
+    with_probe(|state| {
+        state.env_failed = Some("plan057_unit_test_no_env".to_string());
+        for i in 0..entries {
+            state.report.response_metadata.push(json!({
+                "idx": i,
+                "url": format!("https://example.test/item/{i}?payload={}", "x".repeat(120)),
+                "status_code": 200,
+            }));
+            state.report.callbacks.push(json!({ "event": "Seed", "idx": i }));
+        }
+    });
+    PROBE_SNAPSHOT_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn test_insert_script_result(key: &str) {
+    with_probe(|state| {
+        state.report.script_results.insert(key.to_string(), json!({ "ok": true }));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_probe_snapshot_builds() -> usize {
+    PROBE_SNAPSHOT_BUILDS.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(crate) fn test_probe_log_lengths() -> (usize, usize) {
+    with_probe(|s| (s.report.response_metadata.len(), s.report.callbacks.len())).unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+pub(crate) fn test_reset_probe_for_step() {
+    PROBE.with(|cell| *cell.borrow_mut() = None);
+    PROBE_SNAPSHOT_BUILDS.with(|c| c.set(0));
 }
 
 fn ensure_probe(options: &WebViewProbeOptions) {
@@ -3366,6 +3487,7 @@ unsafe fn configure_security_and_handlers(
                     return (true, None, None, None, Vec::new());
                 }
                 let dropped_com = state.com_tabs.remove(&tab_id);
+                state.apply_cache.remove(tab_id);
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     tab.pending_url = None;
                     tab.controller_pending = false;
@@ -4042,11 +4164,40 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             None
         };
 
-        let handles: Vec<(usize, ICoreWebView2Controller)> = state
+        let controllers: Vec<(usize, ICoreWebView2Controller, u64)> = state
             .com_tabs
             .iter()
-            .map(|(&tab_id, com)| (tab_id, com.controller.clone()))
+            .map(|(&tab_id, com)| {
+                let ctrl_gen = state.tabs.get(&tab_id).map(|t| t.controller_generation).unwrap_or(0);
+                (tab_id, com.controller.clone(), ctrl_gen)
+            })
             .collect();
+        let mut updates: Vec<(ICoreWebView2Controller, RECT, bool, bool, bool, Option<bool>)> =
+            Vec::new();
+        for (tab_id, controller, ctrl_gen) in controllers {
+            let pane_opt = pane_local_rects.iter().find(|(id, _)| *id == tab_id);
+            let visible = pane_opt.is_some();
+            let target_rect = match pane_opt {
+                Some((_, r)) => RECT {
+                    left: r[0],
+                    top: r[1],
+                    right: r[2],
+                    bottom: r[3],
+                },
+                None => RECT {
+                    left: 0,
+                    top: 0,
+                    right: (eff_rect.right - eff_rect.left).max(1),
+                    bottom: (eff_rect.bottom - eff_rect.top).max(1),
+                },
+            };
+            let rect_arr = [target_rect.left, target_rect.top, target_rect.right, target_rect.bottom];
+            let bounds_dirty = state.apply_cache.should_apply_bounds(tab_id, ctrl_gen, rect_arr);
+            let visible_dirty = state.apply_cache.should_apply_visible(tab_id, ctrl_gen, visible);
+            if bounds_dirty || visible_dirty || theme_changed.is_some() {
+                updates.push((controller, target_rect, visible, bounds_dirty, visible_dirty, theme_changed));
+            }
+        }
         Some((
             hwnd,
             eff_rect,
@@ -4057,9 +4208,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             screen_rect,
             host_visible,
             host_needs_update,
-            handles,
-            pane_local_rects,
-            theme_changed,
+            updates,
         ))
     })
     .flatten();
@@ -4074,9 +4223,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         screen_rect,
         host_visible,
         host_needs_update,
-        handles,
-        pane_local_rects,
-        theme_changed,
+        updates,
     )) = snapshot
     else {
         return;
@@ -4103,32 +4250,18 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         }
     }
 
-    let fallback_local_rect = RECT {
-        left: 0,
-        top: 0,
-        right: (rect.right - rect.left).max(1),
-        bottom: (rect.bottom - rect.top).max(1),
-    };
-
     // 在释放 PROBE 借用后再调用 SetBounds / SetIsVisible，避免 Win32 焦点或大小回调重入。
-    for (tab_id, controller) in handles {
-        let pane_opt = pane_local_rects.iter().find(|(id, _)| *id == tab_id);
-        let visible = pane_opt.is_some();
-        let target_rect = match pane_opt {
-            Some((_, r)) => RECT {
-                left: r[0],
-                top: r[1],
-                right: r[2],
-                bottom: r[3],
-            },
-            None => fallback_local_rect,
-        };
+    for (controller, target_rect, visible, bounds_dirty, vis_dirty, theme_dark) in updates {
         unsafe {
-            if let Some(dark) = theme_changed {
+            if let Some(dark) = theme_dark {
                 apply_controller_background(&controller, dark);
             }
-            let _ = controller.SetBounds(target_rect);
-            let _ = controller.SetIsVisible(visible);
+            if bounds_dirty {
+                let _ = controller.SetBounds(target_rect);
+            }
+            if vis_dirty {
+                let _ = controller.SetIsVisible(visible);
+            }
         }
     }
     sync_menu_popup(hwnd, &layout, scale, client_w, &rect);
@@ -4445,6 +4578,7 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
+                        state.apply_cache.remove(tab_id);
                         // The tab's undecided downloads end with its WebView.
                         crate::downloads::platform::forget_tab(tab_id);
                         if state.com_tabs.is_empty()
@@ -4555,6 +4689,7 @@ pub fn sync_on_ui_thread(
                             state.retired_env_gens.push(old_gen);
                         }
                         let coms = std::mem::take(&mut state.com_tabs);
+                        state.apply_cache.clear();
                         for (_, com) in coms {
                             let _ = unsafe { com.controller.Close() };
                         }
@@ -4588,12 +4723,17 @@ pub fn sync_on_ui_thread(
                     }
                 }
                 WebViewCommand::SetZoomFactor { tab_id, factor } => {
-                    if let Some(com) = state.com_tabs.get(&tab_id) {
-                        actions.push(DeferredComAction::SetZoomFactor {
-                            tab_id,
-                            factor,
-                            controller: com.controller.clone(),
-                        });
+                    let ctrl_gen = state.tabs.get(&tab_id).map(|t| t.controller_generation).unwrap_or(0);
+                    let should_apply = state.com_tabs.contains_key(&tab_id)
+                        && state.apply_cache.should_apply_zoom(tab_id, ctrl_gen, factor.to_bits());
+                    if should_apply {
+                        if let Some(com) = state.com_tabs.get(&tab_id) {
+                            actions.push(DeferredComAction::SetZoomFactor {
+                                tab_id,
+                                factor,
+                                controller: com.controller.clone(),
+                            });
+                        }
                     }
                 }
                 WebViewCommand::FindInPage {
@@ -5122,6 +5262,7 @@ pub fn sync_on_ui_thread(
     crate::downloads::platform::on_tick();
 
     with_probe(|state| {
+        trim_report_logs(&mut state.report);
         if let Some(prompt) = state.permissions.project() {
             state.outcomes.push_back(WebViewOutcome::SitePermissionPrompt(prompt));
         }
@@ -5142,6 +5283,7 @@ pub fn close_all_on_ui_thread() {
     uninstall_frameless_titlebar();
     let taken = with_probe(|state| {
         state.closing_all = true;
+        state.apply_cache.clear();
         let coms = std::mem::take(&mut state.com_tabs);
         let spare = state.spare_controller.take();
         state.spare_creating = false;
@@ -5217,8 +5359,20 @@ pub fn close_all_on_ui_thread() {
     });
 }
 
+#[cfg(test)]
+fn bump_probe_snapshot_builds_for_test() {
+    PROBE_SNAPSHOT_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+pub fn script_result_exists(key: &str) -> bool {
+    with_probe(|state| state.report.script_results.contains_key(key)).unwrap_or(false)
+}
+
 pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
     with_probe(|state| {
+        #[cfg(test)]
+        bump_probe_snapshot_builds_for_test();
+        trim_report_logs(&mut state.report);
         let r = &state.report;
         json!({
             "enabled": state.options.enabled,
@@ -5380,5 +5534,63 @@ pub fn preset_probe_script(preset: &str) -> String {
         })()"#
             .to_string(),
         other => other.to_string(),
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod plan057_unit_tests {
+    use super::*;
+
+    fn seq_values(n: usize) -> Vec<serde_json::Value> {
+        (0..n).map(|i| json!({ "idx": i })).collect()
+    }
+
+    fn assert_newest_kept(v: &[serde_json::Value], total: usize, cap: usize) {
+        let expected_len = total.min(cap);
+        assert_eq!(v.len(), expected_len, "cap length mismatch");
+        if expected_len == 0 {
+            return;
+        }
+        assert_eq!(v[0]["idx"].as_u64(), Some((total - expected_len) as u64), "oldest kept idx");
+        assert_eq!(v[v.len() - 1]["idx"].as_u64(), Some((total - 1) as u64), "newest idx");
+    }
+
+    #[test]
+    fn p057_v03_report_trim_keeps_newest_fifo_and_preserves_script_results() {
+        let t0 = std::time::Instant::now();
+        for total in [4095usize, 4096, 4097, 45_000] {
+            let mut report = ProbeReport::default();
+            report.callbacks = seq_values(total);
+            report.response_metadata = seq_values(total);
+            report.focus_transitions = seq_values(total);
+            report.bounds_history = seq_values(total);
+            report.failures = seq_values(total);
+            report.handoff_events = seq_values(total);
+            report.blocked_schemes = seq_values(total);
+            report.fault_events = seq_values(total);
+            report.process_snapshots = seq_values(total);
+            for k in 0..500 {
+                report.script_results.insert(format!("k{k}"), json!(k));
+            }
+            trim_report_logs(&mut report);
+            assert_newest_kept(&report.callbacks, total, REPORT_CAP_CALLBACKS);
+            assert_newest_kept(&report.response_metadata, total, REPORT_CAP_RESPONSE_METADATA);
+            assert_newest_kept(&report.focus_transitions, total, REPORT_CAP_FOCUS_TRANSITIONS);
+            assert_newest_kept(&report.bounds_history, total, REPORT_CAP_BOUNDS_HISTORY);
+            assert_newest_kept(&report.failures, total, REPORT_CAP_FAILURES);
+            assert_newest_kept(&report.handoff_events, total, REPORT_CAP_HANDOFF_EVENTS);
+            assert_newest_kept(&report.blocked_schemes, total, REPORT_CAP_BLOCKED_SCHEMES);
+            assert_newest_kept(&report.fault_events, total, REPORT_CAP_FAULT_EVENTS);
+            assert_newest_kept(&report.process_snapshots, total, REPORT_CAP_PROCESS_SNAPSHOTS);
+            assert_eq!(report.script_results.len(), 500, "script_results must not be FIFO trimmed");
+        }
+
+        let mut exact = ProbeReport::default();
+        exact.bounds_history = seq_values(REPORT_CAP_BOUNDS_HISTORY);
+        trim_report_logs(&mut exact);
+        assert_newest_kept(&exact.bounds_history, REPORT_CAP_BOUNDS_HISTORY, REPORT_CAP_BOUNDS_HISTORY);
+        assert_eq!(exact.bounds_history[0]["idx"].as_u64(), Some(0));
+        eprintln!("p057_v03 case total elapsed: {:.3}s", t0.elapsed().as_secs_f64());
     }
 }

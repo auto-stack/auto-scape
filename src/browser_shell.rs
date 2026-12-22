@@ -947,6 +947,8 @@ pub struct AutoscapeHost {
     #[cfg(windows)]
     webview_commands: Vec<crate::webview_probe::WebViewCommand>,
     #[cfg(windows)]
+    webview_sync_started: bool,
+    #[cfg(windows)]
     webview_evidence: Option<serde_json::Value>,
     /// PLAN-011：自定义无标题栏模式（独立窗口默认启用；测试可显式覆写）。
     custom_titlebar_override: Option<bool>,
@@ -1285,6 +1287,8 @@ impl AutoscapeHost {
             webview_options: None,
             #[cfg(windows)]
             webview_commands: Vec::new(),
+            #[cfg(windows)]
+            webview_sync_started: false,
             #[cfg(windows)]
             webview_evidence: None,
             custom_titlebar_override: None,
@@ -6420,11 +6424,7 @@ impl AutoscapeHost {
             ShellAction::WebViewWaitEval(key) => {
                 #[cfg(windows)]
                 {
-                    self.webview_evidence
-                        .as_ref()
-                        .and_then(|ev| ev.get("script_results"))
-                        .and_then(|map| map.get(key))
-                        .is_some()
+                    crate::webview_probe::script_result_exists(key)
                 }
                 #[cfg(not(windows))]
                 {
@@ -7123,10 +7123,12 @@ impl AutoscapeHost {
         let permission_tab = (!self.site_permission_panel()
             && active_tab.pending.as_ref().map_or(active_is_webview, |pending| pending.is_webview))
             .then_some(active_tab.id);
-        if self.webview_commands.is_empty() && !any_wv_visible && self.webview_evidence.is_none()
+        if self.webview_commands.is_empty() && !any_wv_visible && !self.webview_sync_started
         {
             return;
         }
+        self.webview_sync_started = true;
+        let had_commands = !self.webview_commands.is_empty();
         let commands = std::mem::take(&mut self.webview_commands);
         let right_sidebar_dip: f32 = if self.clipper_panel_open {
             388.0
@@ -7167,10 +7169,13 @@ impl AutoscapeHost {
             modal_overlay_open,
         };
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
+        let had_outcomes = !outcomes.is_empty();
         for outcome in outcomes {
             self.handle_webview_outcome(outcome);
         }
-        self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
+        if had_commands || had_outcomes || !self.script_done() {
+            self.webview_evidence = crate::webview_probe::probe_evidence_snapshot();
+        }
     }
 
     /// 单个 WebView2 事件裁决（UI 线程 sync 与 CPU 测试注入同一边界；PLAN-014）。
@@ -9037,7 +9042,13 @@ impl AutoscapeHost {
     fn webview_evidence_json(&self) -> serde_json::Value {
         #[cfg(windows)]
         {
-            self.webview_evidence.clone().unwrap_or(serde_json::Value::Null)
+            if self.webview_probe_enabled() {
+                crate::webview_probe::probe_evidence_snapshot()
+                    .or_else(|| self.webview_evidence.clone())
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
         }
         #[cfg(not(windows))]
         {
@@ -9819,5 +9830,180 @@ fn menu_label(menu: ShellMenu) -> &'static str {
         ShellMenu::Nav => "导航",
         ShellMenu::Favorites => "收藏",
         ShellMenu::Window => "⋯",
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod plan057_tests {
+    use super::*;
+    use std::time::Instant;
+
+    struct ProbeGuard;
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            crate::webview_probe::test_reset_probe_for_step();
+        }
+    }
+
+    fn probe_opts(dir: &std::path::Path) -> crate::webview_probe::WebViewProbeOptions {
+        crate::webview_probe::WebViewProbeOptions {
+            enabled: true,
+            profile_dir: dir.join("wv-profile"),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn p057_v01_step_with_50k_logs_builds_zero_snapshots_and_evidence_on_demand() {
+        let case_start = Instant::now();
+        let _guard = ProbeGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = probe_opts(tmp.path());
+        crate::webview_probe::test_seed_probe_for_step(&opts, 50_000);
+        let fixture = resolve_fixture_root().expect("fixture root");
+        let mut host = AutoscapeHost::with_roots(fixture, tmp.path().join("config"))
+            .with_webview_probe(opts);
+        host.webview_sync_started = true;
+
+        let t0 = Instant::now();
+        for _ in 0..5 {
+            host.step();
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            crate::webview_probe::test_probe_snapshot_builds(),
+            0,
+            "steady-state step() must not build full evidence snapshots"
+        );
+        let (meta_len, cb_len) = crate::webview_probe::test_probe_log_lengths();
+        assert_eq!(meta_len, 4096, "response_metadata must be trimmed by tick");
+        assert_eq!(cb_len, 4096, "callbacks must be trimmed by tick");
+        eprintln!(
+            "p057_v01 5 steps with 50k seeded logs elapsed: {:.3}ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+
+        let ev = host.evidence();
+        assert!(ev["webview_probe"].is_object());
+        assert_eq!(
+            crate::webview_probe::test_probe_snapshot_builds(),
+            1,
+            "explicit evidence() builds one fresh snapshot on demand"
+        );
+        assert_eq!(
+            ev["webview_probe"]["response_metadata"].as_array().map(|a| a.len()),
+            Some(4096)
+        );
+        let _ = host.close_all();
+        drop(host);
+        drop(tmp);
+        eprintln!("p057_v01 case total elapsed (incl close_all/drop): {:.3}s", case_start.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn p057_v02_wait_eval_queries_live_script_results_without_snapshot() {
+        let case_start = Instant::now();
+        let _guard = ProbeGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = probe_opts(tmp.path());
+        crate::webview_probe::test_seed_probe_for_step(&opts, 0);
+        let fixture = resolve_fixture_root().expect("fixture root");
+        let host = AutoscapeHost::with_roots(fixture, tmp.path().join("config"))
+            .with_webview_probe(opts);
+        let key_action = ShellAction::WebViewWaitEval("p057_key".to_string());
+        let other_action = ShellAction::WebViewWaitEval("other_key".to_string());
+        assert!(!host.wait_action_satisfied(&key_action));
+        assert!(!host.wait_action_satisfied(&other_action));
+        crate::webview_probe::test_insert_script_result("p057_key");
+        assert!(host.wait_action_satisfied(&key_action));
+        assert!(!host.wait_action_satisfied(&other_action));
+        assert_eq!(crate::webview_probe::test_probe_snapshot_builds(), 0);
+        eprintln!("p057_v02 case total elapsed: {:.3}s", case_start.elapsed().as_secs_f64());
+    }
+}
+
+
+#[cfg(all(test, windows))]
+mod plan057_xthread_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    struct ProbeGuard;
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            crate::webview_probe::test_reset_probe_for_step();
+        }
+    }
+
+    #[test]
+    fn p057_v06_cross_thread_evidence_ondemand_and_close_clean_state() {
+        let started = Instant::now();
+        let _guard = ProbeGuard;
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = crate::webview_probe::WebViewProbeOptions {
+            enabled: true,
+            profile_dir: tmp.path().join("wv-profile"),
+            ..Default::default()
+        };
+        crate::webview_probe::test_seed_probe_for_step(&opts, 0);
+        let fixture = resolve_fixture_root().expect("fixture root");
+        let mut host = AutoscapeHost::with_roots(fixture, tmp.path().join("config"))
+            .with_webview_probe(opts);
+        host.webview_sync_started = true;
+
+        crate::webview_probe::test_insert_script_result("s1");
+        assert!(host.wait_action_satisfied(&ShellAction::WebViewWaitEval("s1".to_string())));
+        assert_eq!(crate::webview_probe::test_probe_snapshot_builds(), 0);
+
+        let tid = host.active_tab().id;
+        host.webview_commands
+            .push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: tid });
+        host.step();
+
+        let shared = Arc::new(Mutex::new(host));
+        let (before_cross, cross_builds) = {
+            let shared2 = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let h = shared2.lock().unwrap();
+                (h.evidence(), crate::webview_probe::test_probe_snapshot_builds())
+            })
+            .join()
+            .unwrap()
+        };
+        let wp = &before_cross["webview_probe"];
+        assert!(wp.is_object(), "cross-thread evidence must fall back to UI cache: {wp}");
+        assert_eq!(wp["script_results"]["s1"]["ok"], true, "s1 in cross-thread cache: {wp}");
+        assert_eq!(wp["closed_cleanly"], false);
+        assert_eq!(cross_builds, 0, "cross-thread reader has no thread-local PROBE snapshot");
+
+        crate::webview_probe::test_insert_script_result("s2");
+        {
+            let h = shared.lock().unwrap();
+            let builds_before = crate::webview_probe::test_probe_snapshot_builds();
+            let live = h.evidence();
+            assert_eq!(live["webview_probe"]["script_results"]["s2"]["ok"], true, "UI evidence must see s2 without another tick");
+            assert_eq!(crate::webview_probe::test_probe_snapshot_builds(), builds_before + 1);
+        }
+
+        {
+            let mut h = shared.lock().unwrap();
+            h.close_all().expect("close_all");
+        }
+        let after_cross = {
+            let shared2 = Arc::clone(&shared);
+            std::thread::spawn(move || shared2.lock().unwrap().evidence())
+                .join()
+                .unwrap()
+        };
+        assert_eq!(after_cross["webview_probe"]["closed_cleanly"], true);
+        assert_eq!(after_cross["webview_probe"]["live_controllers"], 0);
+        assert_eq!(after_cross["webview_probe"]["script_results"]["s2"]["ok"], true);
+
+        drop(shared);
+        let secs = started.elapsed().as_secs_f64();
+        eprintln!("p057_v06_cross_thread_evidence_ondemand_and_close_clean_state elapsed: {secs:.3}s");
+        assert!(secs <= 10.0);
     }
 }
