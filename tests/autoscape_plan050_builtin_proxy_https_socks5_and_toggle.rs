@@ -12,9 +12,13 @@ fn plan050_https_socks5_master_toggle_and_persistence() {
     let cfg = TempDir::new().unwrap();
     let mut host = AutoscapeHost::with_roots(fixture, cfg.path().to_path_buf());
 
-    // Default state: enabled, system proxy.
+    // Default state: enabled, default global SOCKS5 127.0.0.1:10808.
     assert!(host.proxy_enabled());
-    assert_eq!(host.proxy_badge(), "代理: 系统");
+    assert_eq!(host.proxy_badge(), "代理: SOCKS5");
+    assert_eq!(
+        host.proxy_configured_host_port(),
+        "127.0.0.1:10808"
+    );
 
     // Configure HTTPS -> SOCKS5.
     host.apply_builtin_proxy_mode("https_socks5", "127.0.0.1:1080")

@@ -61,6 +61,12 @@ pub const SHELL_ADDRESS_BLANK: &str = "about:blank";
 pub const SHELL_ADDRESS_HISTORY: &str = "app://auto.history/";
 /// PLAN-046：统一设置页地址（`app://auto.settings/`）。
 pub const SHELL_ADDRESS_SETTINGS: &str = "app://auto.settings/";
+/// PLAN-054：设置页分区别名（统一打开独立 `浏览器设置` Tab 并切到对应分区）。
+pub const SHELL_ADDRESS_SETTINGS_PROXY: &str = "app://auto.settings/proxy";
+pub const SHELL_ADDRESS_SETTINGS_EXTENSIONS: &str = "app://auto.settings/extensions";
+pub const SHELL_ADDRESS_EXTENSIONS: &str = "app://auto.extensions/";
+pub const SHELL_ADDRESS_SETTINGS_PRIVACY: &str = "app://auto.settings/privacy";
+pub const SHELL_ADDRESS_SETTINGS_PERMISSIONS: &str = "app://auto.settings/permissions";
 /// 冻结的 Todo 演示身份（PLAN-1128；原 Gallery 013，经 1111/1112 本地绑定）。
 pub use auto_ui_runtime::ui::ase_gallery::TODO_IDENTITY as SHELL_IDENTITY_TODO;
 
@@ -239,11 +245,54 @@ pub fn resolve_address_with_webview(
             add: None,
         });
     }
-    if input.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS) {
+    let settings_trimmed = input.trim_end_matches('/');
+    if settings_trimmed.eq_ignore_ascii_case("app://auto.settings") {
         return Ok(ResolvedTarget {
             identity: "auto.settings".to_string(),
             display: "浏览器设置".to_string(),
             canonical: SHELL_ADDRESS_SETTINGS.to_string(),
+            kind: ShellAppKind::Settings,
+            web: None,
+            add: None,
+        });
+    }
+    if settings_trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PROXY) {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS_PROXY.to_string(),
+            kind: ShellAppKind::Settings,
+            web: None,
+            add: None,
+        });
+    }
+    if settings_trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_EXTENSIONS)
+        || settings_trimmed.eq_ignore_ascii_case("app://auto.extensions")
+    {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS_EXTENSIONS.to_string(),
+            kind: ShellAppKind::Settings,
+            web: None,
+            add: None,
+        });
+    }
+    if settings_trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PRIVACY) {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS_PRIVACY.to_string(),
+            kind: ShellAppKind::Settings,
+            web: None,
+            add: None,
+        });
+    }
+    if settings_trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PERMISSIONS) {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS_PERMISSIONS.to_string(),
             kind: ShellAppKind::Settings,
             web: None,
             add: None,
@@ -867,7 +916,6 @@ pub struct AutoscapeHost {
     favorites_bar_new_tab_only: bool,
     favorites_panel_open: bool,
     open_menu: Option<ShellMenu>,
-    site_permission_panel: bool,
     site_permission_prompt: Option<crate::site_permissions::PermissionPrompt>,
     site_permission_rules: Vec<crate::site_permissions::SiteRule>,
     /// The last download panel seen on the UI thread, for evidence gathered elsewhere.
@@ -876,7 +924,6 @@ pub struct AutoscapeHost {
     downloads_override: Option<crate::downloads::Panel>,
     site_permission_error: String,
     /// PLAN-019：浏览数据与隐私面板的待确认操作、最近结果与站点范围。
-    browsing_panel: bool,
     browsing_pending: Option<crate::browsing_data::ClearRequest>,
     browsing_report: Option<crate::browsing_data::ClearReport>,
     browsing_error: String,
@@ -963,10 +1010,10 @@ pub struct AutoscapeHost {
     find_state: crate::daily_browsing::FindInPageState,
     omnibox_query: String,
     omnibox_suggestions: Vec<crate::daily_browsing::OmniboxSuggestion>,
-    proxy_panel_open: bool,
+    /// PLAN-054：统一设置页当前分区（general / proxy / extensions / privacy / permissions）。
+    settings_section: String,
     proxy_panel_error: String,
     proxy_panel_status: String,
-    extensions_panel_open: bool,
     extensions_panel_error: String,
     devtools_panel_open: bool,
     devtools_domain: String,
@@ -1217,13 +1264,11 @@ impl AutoscapeHost {
             favorites_bar_new_tab_only: true,
             favorites_panel_open: false,
             open_menu: None,
-            site_permission_panel: false,
             site_permission_prompt: None,
             site_permission_rules: Vec::new(),
             downloads_seen: std::sync::RwLock::new(crate::downloads::platform::snapshot()),
             downloads_override: None,
             site_permission_error: String::new(),
-            browsing_panel: false,
             browsing_pending: None,
             browsing_report: None,
             browsing_error: String::new(),
@@ -1293,10 +1338,9 @@ impl AutoscapeHost {
             find_state: crate::daily_browsing::FindInPageState::default(),
             omnibox_query: String::new(),
             omnibox_suggestions: Vec::new(),
-            proxy_panel_open: false,
+            settings_section: "general".to_string(),
             proxy_panel_error: String::new(),
             proxy_panel_status: String::new(),
-            extensions_panel_open: false,
             extensions_panel_error: String::new(),
             devtools_panel_open: false,
             devtools_domain: "elements".to_string(),
@@ -3911,7 +3955,6 @@ impl AutoscapeHost {
                     tab_id: tab.id,
                 });
             }
-            self.close_site_permissions();
             self.login_prompt_visible = false;
         }
         self.active = index;
@@ -4427,7 +4470,13 @@ impl AutoscapeHost {
     }
 
     pub fn proxy_panel_open(&self) -> bool {
-        self.proxy_panel_open
+        let tab = self.active_tab();
+        Self::tab_is_settings(tab)
+            && self.settings_section == "proxy"
+            && tab
+                .pending
+                .as_ref()
+                .is_none_or(|p| matches!(p.target.kind, ShellAppKind::Settings))
     }
 
     pub fn proxy_panel_error(&self) -> &str {
@@ -4439,18 +4488,13 @@ impl AutoscapeHost {
     }
 
     pub fn open_proxy_panel(&mut self) {
-        self.close_menu();
-        self.browsing_panel = false;
-        self.site_permission_panel = false;
-        self.extensions_panel_open = false;
-        self.devtools_panel_open = false;
-        self.proxy_panel_open = true;
-        self.proxy_panel_error.clear();
-        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+        self.open_settings_section("proxy");
     }
 
     pub fn close_proxy_panel(&mut self) {
-        self.proxy_panel_open = false;
+        if self.proxy_panel_open() {
+            self.close_settings_tab_if_active();
+        }
     }
 
     pub fn proxy_enabled(&self) -> bool {
@@ -4509,6 +4553,15 @@ impl AutoscapeHost {
             None;
         let mut auto_detected_notice: Option<String> = None;
         let cfg = match mode.trim().to_ascii_lowercase().as_str() {
+            "default" => {
+                sync_omega_proxy = Some((
+                    false,
+                    crate::proxy_manager::ProxyScheme::Socks5,
+                    crate::proxy_manager::DEFAULT_PROXY_HOST.to_string(),
+                    crate::proxy_manager::DEFAULT_PROXY_PORT,
+                ));
+                crate::proxy_manager::default_proxy_config()
+            }
             "direct" => crate::proxy_manager::ProxyConfig::Direct,
             "system" => crate::proxy_manager::ProxyConfig::System,
             "https_socks5" => {
@@ -4620,7 +4673,7 @@ impl AutoscapeHost {
     }
 
     pub fn extensions_panel_open(&self) -> bool {
-        self.extensions_panel_open
+        Self::tab_is_settings(self.active_tab()) && self.settings_section == "extensions"
     }
 
     pub fn extensions_panel_error(&self) -> &str {
@@ -4628,23 +4681,18 @@ impl AutoscapeHost {
     }
 
     pub fn open_extensions_panel(&mut self) {
-        self.close_menu();
-        self.browsing_panel = false;
-        self.site_permission_panel = false;
-        self.proxy_panel_open = false;
-        self.devtools_panel_open = false;
-        self.extensions_panel_open = true;
-        self.extensions_panel_error.clear();
+        self.open_settings_section("extensions");
     }
 
     pub fn close_extensions_panel(&mut self) {
-        self.extensions_panel_open = false;
+        if self.extensions_panel_open() {
+            self.close_settings_tab_if_active();
+        }
     }
 
     pub fn open_extension_tool_tab(&mut self, plugin_id: &str) -> Result<(usize, String), String> {
         match self.open_ape_tool_tab(plugin_id, "main", serde_json::Value::Null) {
             Ok(res) => {
-                self.extensions_panel_open = false;
                 self.extensions_panel_error.clear();
                 Ok(res)
             }
@@ -4708,10 +4756,6 @@ impl AutoscapeHost {
                 ..
             }
         ) {
-            self.browsing_panel = false;
-            self.site_permission_panel = false;
-            self.proxy_panel_open = false;
-            self.extensions_panel_open = false;
             self.devtools_panel_open = true;
             self.refresh_devtools_snapshot();
         }
@@ -4775,11 +4819,11 @@ impl AutoscapeHost {
             self.close_find();
             return true;
         }
-        if self.browsing_panel {
+        if self.browsing_panel() {
             self.close_browsing_data();
             return true;
         }
-        if self.site_permission_panel {
+        if self.site_permission_panel() {
             self.close_site_permissions();
             return true;
         }
@@ -4787,11 +4831,11 @@ impl AutoscapeHost {
             self.dismiss_login_prompt();
             return true;
         }
-        if self.proxy_panel_open {
+        if self.proxy_panel_open() {
             self.close_proxy_panel();
             return true;
         }
-        if self.extensions_panel_open {
+        if self.extensions_panel_open() {
             self.close_extensions_panel();
             return true;
         }
@@ -5457,10 +5501,20 @@ impl AutoscapeHost {
                     return Err(error);
                 }
             },
+            ShellAppKind::Settings => {
+                self.settings_section = Self::settings_section_from_address(&target.canonical)
+                    .to_string();
+                if self.settings_section == "proxy" {
+                    self.proxy_panel_error.clear();
+                    self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+                } else if self.settings_section == "extensions" {
+                    self.extensions_panel_error.clear();
+                }
+                (None, None, false)
+            }
             ShellAppKind::Gallery
             | ShellAppKind::Blank
             | ShellAppKind::History
-            | ShellAppKind::Settings
             | ShellAppKind::ApeToolTab { .. } => (None, None, false),
             ShellAppKind::WebDoc => {
                 if let Some(add_addr) = target.add.clone() {
@@ -5914,12 +5968,12 @@ impl AutoscapeHost {
     }
 
     pub(crate) fn site_permission_panel(&self) -> bool {
-        self.site_permission_panel
+        Self::tab_is_settings(self.active_tab()) && self.settings_section == "permissions"
     }
 
     pub(crate) fn site_permission_prompt(&self) -> Option<&crate::site_permissions::PermissionPrompt> {
         self.site_permission_prompt.as_ref().filter(|prompt| {
-            !self.site_permission_panel && prompt.tab_id == self.tabs[self.active].id
+            !self.site_permission_panel() && prompt.tab_id == self.tabs[self.active].id
         })
     }
 
@@ -5988,7 +6042,7 @@ impl AutoscapeHost {
     }
 
     pub(crate) fn browsing_panel(&self) -> bool {
-        self.browsing_panel
+        Self::tab_is_settings(self.active_tab()) && self.settings_section == "privacy"
     }
 
     pub fn browsing_pending(&self) -> Option<&crate::browsing_data::ClearRequest> {
@@ -6031,31 +6085,37 @@ impl AutoscapeHost {
         self.close_menu();
         #[cfg(windows)]
         if self.browsing_data_available() {
-            self.browsing_panel = true;
+            let site = if Self::tab_is_settings(self.active_tab()) {
+                self.browsing_site.clone()
+            } else {
+                self.active_tab()
+                    .committed_address()
+                    .and_then(crate::browsing_data::SiteScope::parse)
+            };
             self.browsing_pending = None;
             self.browsing_report = None;
             self.browsing_error.clear();
-            self.browsing_site = self
-                .active_tab()
-                .committed_address()
-                .and_then(crate::browsing_data::SiteScope::parse);
+            self.browsing_site = site;
             if self.browsing_site.is_none() {
                 self.browsing_error = "当前页签不是网页，没有可管理的站点数据".to_owned();
             }
+            self.open_settings_section("privacy");
         }
     }
 
     pub fn close_browsing_data(&mut self) {
-        self.browsing_panel = false;
         // A request that was never confirmed never reached the engine.
         self.browsing_pending = None;
+        if self.browsing_panel() {
+            self.close_settings_tab_if_active();
+        }
     }
 
     /// Asks the user to confirm one category for the panel's site, or the
     /// profile cache. Nothing reaches the engine before the confirmation.
     pub fn request_browsing_clear(&mut self, kind: crate::browsing_data::DataKind) {
         // Without an open panel there is no site to hold the request to.
-        if !self.browsing_panel {
+        if !self.browsing_panel() {
             self.browsing_error = "浏览数据面板未打开".to_owned();
             return;
         }
@@ -6120,13 +6180,15 @@ impl AutoscapeHost {
         self.close_menu();
         #[cfg(windows)]
         if self.site_permissions_available() {
-            self.site_permission_panel = true;
             self.read_site_permission_rules();
+            self.open_settings_section("permissions");
         }
     }
 
     pub(crate) fn close_site_permissions(&mut self) {
-        self.site_permission_panel = false;
+        if self.site_permission_panel() {
+            self.close_settings_tab_if_active();
+        }
     }
 
     #[cfg(windows)]
@@ -6148,7 +6210,7 @@ impl AutoscapeHost {
         #[cfg(not(windows))]
         let _ = (origin, kind);
         #[cfg(windows)]
-        if self.site_permission_panel {
+        if self.site_permission_panel() {
             let (Some(options), Some(rule)) = (
                 self.webview_options.as_ref(),
                 self.site_permission_rules.iter().find(|rule| {
@@ -6475,7 +6537,7 @@ impl AutoscapeHost {
             ShellAction::BrowsingClear(kind) => {
                 // The panel is opened by `browsing:open`; a clear on a closed
                 // panel is a named refusal, not an implicit open.
-                if !self.browsing_panel {
+                if !self.browsing_panel() {
                     return Err("browsing data panel is not open".to_owned());
                 }
                 match crate::browsing_data::DataKind::from_command(kind) {
@@ -7028,7 +7090,7 @@ impl AutoscapeHost {
                 .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
                 && t.preview.is_none()
                 && !t.webview_crashed
-                && !self.site_permission_panel
+                && !self.site_permission_panel()
         };
         let active_is_webview = is_wv_visible(active_tab);
         let (split_active, split_primary_tab_id, split_secondary_tab_id, split_primary_is_webview, split_secondary_is_webview) =
@@ -7039,7 +7101,7 @@ impl AutoscapeHost {
             };
         let any_wv_visible = active_is_webview
             || (split_active && (split_primary_is_webview || split_secondary_is_webview));
-        let permission_tab = (!self.site_permission_panel
+        let permission_tab = (!self.site_permission_panel()
             && active_tab.pending.as_ref().map_or(active_is_webview, |pending| pending.is_webview))
             .then_some(active_tab.id);
         if self.webview_commands.is_empty() && !any_wv_visible && self.webview_evidence.is_none()
@@ -7060,11 +7122,7 @@ impl AutoscapeHost {
         };
         let modal_overlay_open = self.palette_open
             || self.task_manager_open
-            || self.proxy_panel_open
-            || self.extensions_panel_open
-            || self.devtools_panel_open
-            || self.browsing_panel
-            || self.site_permission_panel;
+            || self.devtools_panel_open;
         let layout = crate::webview_probe::WebViewLayout {
             active_tab_id: active_tab.id,
             active_is_webview,
@@ -8479,7 +8537,52 @@ impl AutoscapeHost {
         Ok(())
     }
 
-    pub fn open_settings(&mut self) {
+    fn normalize_settings_section(section: &str) -> &'static str {
+        match section.trim().to_ascii_lowercase().as_str() {
+            "proxy" => "proxy",
+            "extensions" => "extensions",
+            "privacy" => "privacy",
+            "permissions" => "permissions",
+            _ => "general",
+        }
+    }
+
+    fn settings_section_from_address(canonical: &str) -> &'static str {
+        let trimmed = canonical.trim_end_matches('/');
+        if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PROXY) {
+            "proxy"
+        } else if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_EXTENSIONS)
+            || trimmed.eq_ignore_ascii_case("app://auto.extensions")
+        {
+            "extensions"
+        } else if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PRIVACY) {
+            "privacy"
+        } else if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PERMISSIONS) {
+            "permissions"
+        } else {
+            "general"
+        }
+    }
+
+    pub fn settings_section(&self) -> &str {
+        &self.settings_section
+    }
+
+    pub fn open_settings_section(&mut self, section: &str) {
+        let normalized = Self::normalize_settings_section(section);
+        self.settings_section = normalized.to_string();
+        self.close_menu();
+        self.devtools_panel_open = false;
+        match normalized {
+            "proxy" => {
+                self.proxy_panel_error.clear();
+                self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+            }
+            "extensions" => {
+                self.extensions_panel_error.clear();
+            }
+            _ => {}
+        }
         if let Some(index) = self.tabs.iter().position(Self::tab_is_settings) {
             let _ = self.select_tab(index);
             return;
@@ -8507,6 +8610,42 @@ impl AutoscapeHost {
         self.tabs.push(tab);
         self.activate_tab_index(self.tabs.len() - 1);
         self.mark_user_browsed_and_checkpoint();
+    }
+
+    pub fn select_settings_section(&mut self, section: &str) {
+        match Self::normalize_settings_section(section) {
+            "privacy" => {
+                if Self::tab_is_settings(self.active_tab()) {
+                    self.open_settings_section("privacy");
+                } else {
+                    self.open_browsing_data();
+                }
+            }
+            "permissions" => {
+                #[cfg(windows)]
+                if self.site_permissions_available() {
+                    self.read_site_permission_rules();
+                }
+                self.open_settings_section("permissions");
+            }
+            other => self.open_settings_section(other),
+        }
+    }
+
+    fn close_settings_tab_if_active(&mut self) {
+        if !Self::tab_is_settings(self.active_tab()) {
+            return;
+        }
+        if self.tabs.len() > 1 {
+            let _ = self.close_tab(self.active);
+        } else {
+            self.settings_section = "general".to_string();
+            let _ = self.navigate("app://auto.gallery/");
+        }
+    }
+
+    pub fn open_settings(&mut self) {
+        self.open_settings_section("general");
     }
 
     /// 打开历史页：已有历史页签时聚焦该页签，否则新页签打开；

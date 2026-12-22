@@ -193,6 +193,7 @@ struct SyncSnapshot {
     top_sites_hidden_count: i32,
     settings_core: SettingsCoreSyncRow,
     settings_ai: SettingsAiSyncRow,
+    settings_section: String,
     window_chrome: WindowChromeSyncRow,
     login_prompt: LoginPromptSyncRow,
     loading_view: LoadingViewSyncRow,
@@ -717,10 +718,14 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
 
     let tab = host.active_tab();
     let display_addr = tab.display_address().unwrap_or_default().to_string();
-    let pending_from_empty_home = tab.pending.is_some()
-        && tab.committed.as_ref().is_none_or(|p| {
-            matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
-        });
+    let pending_from_empty_home = tab.pending.as_ref().is_some_and(|pending| {
+        !matches!(pending.target.kind, ShellAppKind::Settings)
+    }) && tab.committed.as_ref().is_none_or(|p| {
+        matches!(
+            p.target.kind,
+            ShellAppKind::Blank | ShellAppKind::Gallery | ShellAppKind::Settings
+        )
+    });
     let show_loading_page = pending_from_empty_home;
     let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
         matches!(p.target.kind, ShellAppKind::Node { .. })
@@ -1139,6 +1144,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             active_profile: host.zero_omega().active_profile().to_string(),
             profile_count: host.zero_omega().profile_count() as i32,
         },
+        settings_section: host.settings_section().to_string(),
     }
 }
 
@@ -1883,6 +1889,14 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.settings_section != snap.settings_section) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncSettingsSection",
+                &[AceStateValue::Str(snap.settings_section.clone())],
+            )?;
+        }
+
         self.last_sync = Some(snap);
         Ok(())
     }
@@ -2472,6 +2486,10 @@ impl AutoShellRuntime {
             }
             "open_settings" => {
                 host.open_settings();
+                Ok(())
+            }
+            "select_settings_section" => {
+                host.select_settings_section(arg);
                 Ok(())
             }
             "set_setting_theme" => {

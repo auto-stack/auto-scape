@@ -746,13 +746,13 @@ impl OmegaStore {
             OmegaProfile::FixedProfile {
                 name: "proxy".into(),
                 color: default_color_blue(),
-                fallback_proxy: None,
-                proxy_for_http: None,
-                proxy_for_https: Some(OmegaProxyServer {
+                fallback_proxy: Some(OmegaProxyServer {
                     scheme: ProxyScheme::Socks5,
-                    host: "127.0.0.1".into(),
-                    port: 1080,
+                    host: crate::proxy_manager::DEFAULT_PROXY_HOST.into(),
+                    port: crate::proxy_manager::DEFAULT_PROXY_PORT,
                 }),
+                proxy_for_http: None,
+                proxy_for_https: None,
                 proxy_for_ftp: None,
                 bypass_list: vec!["localhost".into(), "127.0.0.1".into(), "<local>".into()],
             },

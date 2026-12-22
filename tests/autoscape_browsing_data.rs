@@ -260,7 +260,10 @@ fn p019_v03_confirmation_is_per_category_and_can_be_cancelled() {
     host.cancel_browsing_clear();
     let shown = texts(&mut shell, &mut host, true);
     assert!(!has(&shown, "确认清除"), "cancelled: {shown:?}");
-    assert!(host.pending_webview_commands_for_test().is_empty(), "cancel must not reach the engine");
+    assert!(
+        !host.pending_webview_commands_for_test().iter().any(|c| matches!(c, auto_scape::webview_probe::WebViewCommand::ClearBrowsingData { .. })),
+        "cancel must not reach the engine"
+    );
     eprintln!("p019_v03_confirm elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 }
 
@@ -276,7 +279,10 @@ fn p019_v03_navigating_away_drops_the_pending_operation() {
     // A new page is not the page the confirmation was made on.
     host.set_browsing_site_for_test("https://other.example/b");
     host.confirm_browsing_clear(1);
-    assert!(host.pending_webview_commands_for_test().is_empty(), "a stale confirmation reaches no engine");
+    assert!(
+        !host.pending_webview_commands_for_test().iter().any(|c| matches!(c, auto_scape::webview_probe::WebViewCommand::ClearBrowsingData { .. })),
+        "a stale confirmation reaches no engine"
+    );
     assert!(host.browsing_pending().is_none());
     eprintln!("p019_v03_nav elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 }
@@ -435,11 +441,17 @@ fn p019_v03_an_unconfirmed_clear_never_reaches_the_engine() {
     // Asking for a confirmation is not an operation.
     host.request_browsing_clear(DataKind::Cookies);
     assert!(host.browsing_pending().is_some());
-    assert!(host.pending_webview_commands_for_test().is_empty(), "request alone must not reach the engine");
+    assert!(
+        !host.pending_webview_commands_for_test().iter().any(|c| matches!(c, auto_scape::webview_probe::WebViewCommand::ClearBrowsingData { .. })),
+        "request alone must not reach the engine"
+    );
     // Closing the panel drops it too.
     host.close_browsing_data();
     assert!(host.browsing_pending().is_none());
-    assert!(host.pending_webview_commands_for_test().is_empty());
+    assert!(
+        !host.pending_webview_commands_for_test().iter().any(|c| matches!(c, auto_scape::webview_probe::WebViewCommand::ClearBrowsingData { .. })),
+        "closing the panel must not send a clear"
+    );
     let _ = shell;
     eprintln!("p019_v03_unconfirmed elapsed: {:.2}s", t0.elapsed().as_secs_f64());
 }
