@@ -93,6 +93,11 @@ const TRACKER_HOSTS: &[&str] = &[
     "mixpanel.com",
 ];
 
+/// Returns the built-in tracker host list used by `ResourceBlockPolicy::block_trackers`.
+pub fn tracker_hosts() -> &'static [&'static str] {
+    TRACKER_HOSTS
+}
+
 const IMAGE_EXTS: &[&str] = &[".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif"];
 const MEDIA_EXTS: &[&str] = &[".mp4", ".webm", ".mp3", ".ogg", ".wav", ".m3u8"];
 const FONT_EXTS: &[&str] = &[".woff", ".woff2", ".ttf", ".otf", ".eot"];

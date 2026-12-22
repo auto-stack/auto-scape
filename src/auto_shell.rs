@@ -220,6 +220,7 @@ struct LoadingViewSyncRow {
     visible: bool,
     target_url: String,
     label: String,
+    suppress_pending_banner: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -718,14 +719,21 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
 
     let tab = host.active_tab();
     let display_addr = tab.display_address().unwrap_or_default().to_string();
-    let pending_from_empty_home = tab.pending.as_ref().is_some_and(|pending| {
-        !matches!(pending.target.kind, ShellAppKind::Settings)
-    }) && tab.committed.as_ref().is_none_or(|p| {
-        matches!(
-            p.target.kind,
-            ShellAppKind::Blank | ShellAppKind::Gallery | ShellAppKind::Settings
-        )
-    });
+    let active_is_webview = host.tab_is_webview_visible(tab);
+    let streaming_webview = tab
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.is_webview && p.webview_streaming);
+    let pending_from_empty_home = !streaming_webview
+        && tab.pending.as_ref().is_some_and(|pending| {
+            !matches!(pending.target.kind, ShellAppKind::Settings)
+        })
+        && tab.committed.as_ref().is_none_or(|p| {
+            matches!(
+                p.target.kind,
+                ShellAppKind::Blank | ShellAppKind::Gallery | ShellAppKind::Settings
+            )
+        });
     let show_loading_page = pending_from_empty_home;
     let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
         matches!(p.target.kind, ShellAppKind::Node { .. })
@@ -734,7 +742,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
     let has_webview = tab
         .committed
         .as_ref()
-        .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView));
+        .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
+        || streaming_webview;
     let has_preview = tab.preview.is_some();
     let has_ape_tool = tab
         .committed
@@ -1132,6 +1141,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 visible: show_loading_page,
                 target_url: display_addr,
                 label: format!("{frame} 正在加载页面{dots}"),
+                suppress_pending_banner: active_is_webview,
             }
         },
         proxy_quick: ProxyQuickSyncRow {
@@ -1861,6 +1871,7 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(snap.loading_view.visible),
                     AceStateValue::Str(snap.loading_view.target_url.clone()),
                     AceStateValue::Str(snap.loading_view.label.clone()),
+                    AceStateValue::Bool(snap.loading_view.suppress_pending_banner),
                 ],
             )?;
         }

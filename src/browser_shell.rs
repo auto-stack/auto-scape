@@ -618,6 +618,8 @@ pub struct PendingNav {
     pub web: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// PLAN-004：系统 WebView2 进行中请求标记。
     pub is_webview: bool,
+    /// PLAN-056：`ContentLoading` 已到达、文档正在流式解析与绘制（无需再等 `NavigationCompleted`）。
+    pub webview_streaming: bool,
     /// PLAN-014：成功提交时是否计入全局浏览历史（会话/故障恢复等
     /// 非用户主动访问置 false）。
     pub visit: bool,
@@ -5562,6 +5564,7 @@ impl AutoscapeHost {
             ticket,
             web: web_cancel,
             is_webview,
+            webview_streaming: false,
             visit: true,
         });
         self.address_editing = None;
@@ -5763,6 +5766,7 @@ impl AutoscapeHost {
                 ticket: None,
                 web: None,
                 is_webview: true,
+                webview_streaming: false,
                 visit: false,
             });
             self.tabs[self.active].failure = None;
@@ -7076,6 +7080,23 @@ impl AutoscapeHost {
         outcome
     }
 
+    /// PLAN-056: Returns whether `tab` should currently display the WebView2 viewport
+    /// (either already committed as `WebView`, or actively streaming after `ContentLoading`).
+    pub fn tab_is_webview_visible(&self, tab: &ShellTab) -> bool {
+        let committed_wv = tab
+            .committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView));
+        let streaming_wv = tab
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.is_webview && p.webview_streaming);
+        (committed_wv || streaming_wv)
+            && tab.preview.is_none()
+            && !tab.webview_crashed
+            && !self.site_permission_panel()
+    }
+
     #[cfg(windows)]
     fn sync_webview_probe(&mut self, narrow: bool) {
         let Some(opts) = self.webview_options.clone() else {
@@ -7084,18 +7105,16 @@ impl AutoscapeHost {
         let drag_left_dip = self.estimate_tab_strip_drag_left_dip(narrow);
         crate::webview_probe::sync_frameless_titlebar_on_ui_thread(opts.desktop_mode, drag_left_dip);
         let active_tab = &self.tabs[self.active];
-        let is_wv_visible = |t: &ShellTab| {
-            t.committed
-                .as_ref()
-                .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
-                && t.preview.is_none()
-                && !t.webview_crashed
-                && !self.site_permission_panel()
-        };
-        let active_is_webview = is_wv_visible(active_tab);
+        let active_is_webview = self.tab_is_webview_visible(active_tab);
         let (split_active, split_primary_tab_id, split_secondary_tab_id, split_primary_is_webview, split_secondary_is_webview) =
             if let Some((p, s)) = self.split_pane_tabs() {
-                (true, Some(p.id), Some(s.id), is_wv_visible(p), is_wv_visible(s))
+                (
+                    true,
+                    Some(p.id),
+                    Some(s.id),
+                    self.tab_is_webview_visible(p),
+                    self.tab_is_webview_visible(s),
+                )
             } else {
                 (false, None, None, false, false)
             };
@@ -7133,7 +7152,9 @@ impl AutoscapeHost {
             open_menu: self.open_menu.is_some(),
             find_open: self.find_state.open,
             has_failure_banner: active_tab.failure.is_some() && !self.fullscreen_active,
-            has_pending_banner: active_tab.pending.is_some() && !self.fullscreen_active,
+            has_pending_banner: active_tab.pending.is_some()
+                && !active_is_webview
+                && !self.fullscreen_active,
             tab_strip_drag_left_dip: drag_left_dip,
             split_active,
             split_primary_tab_id,
@@ -7192,6 +7213,37 @@ impl AutoscapeHost {
                         action: "webview-start",
                         address: url,
                         outcome: "started".to_string(),
+                    });
+                }
+                crate::webview_probe::WebViewOutcome::ContentLoading {
+                    tab_id,
+                    generation,
+                    url,
+                } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        if let Some(pending) = tab.pending.as_mut() {
+                            if pending.is_webview && pending.generation == generation {
+                                pending.webview_streaming = true;
+                                if url.starts_with("http://") || url.starts_with("https://") {
+                                    pending.target.canonical = url.clone();
+                                    if pending.target.display.trim().is_empty()
+                                        || pending.target.display.starts_with("http://")
+                                        || pending.target.display.starts_with("https://")
+                                    {
+                                        pending.target.display = url.clone();
+                                    }
+                                }
+                                tab.failure = None;
+                            }
+                        }
+                    }
+                    self.nav_log.push(NavEvent {
+                        tick: self.tick_no,
+                        tab: tab_id,
+                        generation,
+                        action: "webview-content-loading",
+                        address: url,
+                        outcome: "streaming".to_string(),
                     });
                 }
                 crate::webview_probe::WebViewOutcome::Committed {
@@ -7381,13 +7433,18 @@ impl AutoscapeHost {
                     can_go_forward,
                 } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        if tab
+                        let committed_wv = tab
                             .committed
                             .as_ref()
                             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::WebView))
                             && tab.pending.is_none()
-                            && tab.failure.is_none()
-                        {
+                            && tab.failure.is_none();
+                        let streaming_wv = tab
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.is_webview && p.webview_streaming)
+                            && tab.failure.is_none();
+                        if committed_wv {
                             if let Some(u) = url {
                                 if let Some(committed) = tab.committed.as_mut() {
                                     committed.target.canonical = u.clone();
@@ -7403,6 +7460,25 @@ impl AutoscapeHost {
                                 }
                                 if let Some(entry) = tab.history.get_mut(tab.cursor) {
                                     entry.title = t.clone();
+                                }
+                                tab.webview_title = Some(t);
+                            }
+                            if let Some(b) = can_go_back {
+                                tab.webview_can_go_back = b;
+                            }
+                            if let Some(f) = can_go_forward {
+                                tab.webview_can_go_forward = f;
+                            }
+                        } else if streaming_wv {
+                            if let Some(u) = url {
+                                if let Some(pending) = tab.pending.as_mut() {
+                                    pending.target.canonical = u.clone();
+                                }
+                                tab.webview_url = Some(u);
+                            }
+                            if let Some(t) = title {
+                                if let Some(pending) = tab.pending.as_mut() {
+                                    pending.target.display = t.clone();
                                 }
                                 tab.webview_title = Some(t);
                             }
@@ -7965,7 +8041,8 @@ impl AutoscapeHost {
                     ),
                 });
             }
-            other @ (crate::webview_probe::WebViewOutcome::Committed { .. }
+            other @ (crate::webview_probe::WebViewOutcome::ContentLoading { .. }
+            | crate::webview_probe::WebViewOutcome::Committed { .. }
             | crate::webview_probe::WebViewOutcome::StateUpdated { .. }
             | crate::webview_probe::WebViewOutcome::Failed { .. }
             | crate::webview_probe::WebViewOutcome::AutoDownHandoff { .. }) => {
