@@ -678,12 +678,25 @@ impl ShellTab {
             .unwrap_or("Gallery")
     }
 
-    /// PLAN-049：地址栏实时显示的地址（优先返回加载中的 `pending` 目标 URL，其次已提交地址）。
+    /// PLAN-049 / PLAN-053：地址栏实时显示的地址（优先加载中的 `pending` 目标 URL，
+    /// 其次在空白页上保留最近一次导航失败的目标 URL，最后返回已提交地址）。
     pub fn display_address(&self) -> Option<&str> {
         if let Some(pending) = self.pending.as_ref() {
             let url = pending.target.canonical.as_str();
             if !url.trim().is_empty() {
                 return Some(url);
+            }
+        }
+        if self
+            .committed
+            .as_ref()
+            .is_none_or(|p| matches!(p.target.kind, ShellAppKind::Blank))
+        {
+            if let Some(failure) = self.failure.as_ref() {
+                let url = failure.address.as_str();
+                if !url.trim().is_empty() {
+                    return Some(url);
+                }
             }
         }
         self.committed_address()
@@ -4448,6 +4461,10 @@ impl AutoscapeHost {
         self.proxy_manager.summary_badge()
     }
 
+    pub fn proxy_configured_host_port(&self) -> String {
+        self.proxy_manager.configured_host_port()
+    }
+
     pub fn set_proxy_enabled(&mut self, enabled: bool) -> Result<u64, String> {
         let rev = self.proxy_manager.set_enabled(enabled)?;
         self.sync_proxy_to_host_and_webview();
@@ -4490,6 +4507,7 @@ impl AutoscapeHost {
         };
         let mut sync_omega_proxy: Option<(bool, crate::proxy_manager::ProxyScheme, String, u16)> =
             None;
+        let mut auto_detected_notice: Option<String> = None;
         let cfg = match mode.trim().to_ascii_lowercase().as_str() {
             "direct" => crate::proxy_manager::ProxyConfig::Direct,
             "system" => crate::proxy_manager::ProxyConfig::System,
@@ -4514,16 +4532,21 @@ impl AutoscapeHost {
             }
             "https_http" => {
                 let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
-                sync_omega_proxy = Some((
-                    true,
-                    crate::proxy_manager::ProxyScheme::Http,
-                    host.clone(),
-                    port,
-                ));
+                let proxy_scheme = if crate::proxy_manager::probe_local_proxy_protocol(&host, port)
+                    == Some(crate::proxy_manager::ProxyScheme::Socks5)
+                {
+                    auto_detected_notice = Some(format!(
+                        "检测到 {host}:{port} 为 SOCKS5 端口，已自动应用 HTTPS→SOCKS5 代理"
+                    ));
+                    crate::proxy_manager::ProxyScheme::Socks5
+                } else {
+                    crate::proxy_manager::ProxyScheme::Http
+                };
+                sync_omega_proxy = Some((true, proxy_scheme, host.clone(), port));
                 crate::proxy_manager::ProxyConfig::ProtocolMap {
                     http: None,
                     https: Some(crate::proxy_manager::ProxyEndpoint {
-                        scheme: crate::proxy_manager::ProxyScheme::Http,
+                        scheme: proxy_scheme,
                         host,
                         port,
                     }),
@@ -4534,6 +4557,13 @@ impl AutoscapeHost {
             scheme @ ("http" | "socks5") => {
                 let (host, port) = parse_hp(host_port, &mut self.proxy_panel_error)?;
                 let proxy_scheme = if scheme == "socks5" {
+                    crate::proxy_manager::ProxyScheme::Socks5
+                } else if crate::proxy_manager::probe_local_proxy_protocol(&host, port)
+                    == Some(crate::proxy_manager::ProxyScheme::Socks5)
+                {
+                    auto_detected_notice = Some(format!(
+                        "检测到 {host}:{port} 为 SOCKS5 端口，已自动应用 SOCKS5 代理"
+                    ));
                     crate::proxy_manager::ProxyScheme::Socks5
                 } else {
                     crate::proxy_manager::ProxyScheme::Http
@@ -4575,7 +4605,11 @@ impl AutoscapeHost {
                     );
                 }
                 self.proxy_panel_error.clear();
-                self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+                self.proxy_panel_status = if let Some(notice) = auto_detected_notice {
+                    format!("{notice} | {}", self.proxy_manager.status_json())
+                } else {
+                    self.proxy_manager.status_json().to_string()
+                };
                 Ok(rev)
             }
             Err(err) => {

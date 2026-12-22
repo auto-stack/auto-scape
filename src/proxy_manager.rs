@@ -10,7 +10,7 @@
 use auto_host_runtime::state_file::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -23,6 +23,31 @@ pub const MAX_BYPASS_ENTRY_BYTES: usize = 128;
 pub const MAX_PAC_RULES: usize = 256;
 pub const MAX_PATTERN_BYTES: usize = 253;
 pub const MAX_PAC_SCRIPT_BYTES: usize = 512 * 1024;
+const LOCAL_PROXY_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Best-effort protocol probe for loopback proxy ports.
+/// Returns `Some(ProxyScheme::Socks5)` only when a loopback host replies to a
+/// standard SOCKS5 no-auth greeting (`0x05 0x01 0x00`) with version byte `0x05`.
+/// Non-loopback hosts return `None` immediately without opening any socket.
+pub fn probe_local_proxy_protocol(host: &str, port: u16) -> Option<ProxyScheme> {
+    if port == 0 {
+        return None;
+    }
+    let normalized = host.trim().to_ascii_lowercase();
+    let ip = match normalized.as_str() {
+        "127.0.0.1" | "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "::1" | "[::1]" => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => return None,
+    };
+    let addr = SocketAddr::new(ip, port);
+    let mut stream = TcpStream::connect_timeout(&addr, LOCAL_PROXY_PROBE_TIMEOUT).ok()?;
+    let _ = stream.set_read_timeout(Some(LOCAL_PROXY_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(LOCAL_PROXY_PROBE_TIMEOUT));
+    stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
+    let mut reply = [0u8; 2];
+    stream.read_exact(&mut reply).ok()?;
+    (reply[0] == 0x05).then_some(ProxyScheme::Socks5)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -491,6 +516,32 @@ impl ProxyManager {
         let next = !self.enabled;
         self.set_enabled(next)?;
         Ok(next)
+    }
+
+    /// Returns the persisted `host:port` string from `active_policy` (falling back
+    /// to `last_builtin_policy`) so the UI input reflects the real configured endpoint.
+    pub fn configured_host_port(&self) -> String {
+        fn extract(cfg: &ProxyConfig) -> Option<String> {
+            match cfg {
+                ProxyConfig::Fixed { endpoint, .. } => {
+                    Some(format!("{}:{}", endpoint.host, endpoint.port))
+                }
+                ProxyConfig::ProtocolMap {
+                    https,
+                    fallback,
+                    http,
+                    ..
+                } => https
+                    .as_ref()
+                    .or(fallback.as_ref())
+                    .or(http.as_ref())
+                    .map(|ep| format!("{}:{}", ep.host, ep.port)),
+                _ => None,
+            }
+        }
+        extract(&self.active_policy)
+            .or_else(|| extract(&self.last_builtin_policy))
+            .unwrap_or_default()
     }
 
     pub fn summary_badge(&self) -> String {

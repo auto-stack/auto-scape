@@ -211,6 +211,7 @@ struct ZeroOmegaSyncRow {
 struct ProxyQuickSyncRow {
     enabled: bool,
     badge: String,
+    endpoint_hint: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -566,6 +567,30 @@ fn key_to_menu(key: &str) -> Option<ShellMenu> {
 }
 
 pub const MAX_TAB_TITLE_UNITS: usize = 18;
+pub const MAX_STATUS_LINE_UNITS: usize = 36;
+
+/// PLAN-053: Caps the bottom status bar text visual width (CJK/non-ASCII = 2,
+/// ASCII = 1) so long navigation errors never push right-side controls off-screen.
+/// Emits plain `...` with no `\u{EE03}` hint protocol.
+pub fn format_status_line_display(raw: &str, narrow: bool) -> String {
+    let budget = if narrow { 18 } else { MAX_STATUS_LINE_UNITS };
+    let units: usize = raw.chars().map(|ch| if ch.is_ascii() { 1 } else { 2 }).sum();
+    if units <= budget {
+        return raw.to_string();
+    }
+    let prefix_budget = budget.saturating_sub(3);
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in raw.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if used + w > prefix_budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    format!("{}...", out.trim_end())
+}
 
 /// Formats a tab title for display:
 /// - In narrow mode, preserves the legacy 6-char + `…` truncation contract.
@@ -761,7 +786,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             .as_ref()
             .map(|f| f.message.clone())
             .unwrap_or_default(),
-        status_line: host.status_line(),
+        status_line: format_status_line_display(&host.status_line(), narrow),
         can_go_back: tab.cursor > 0,
         can_go_forward: tab.cursor + 1 < tab.history.len(),
         address_scheme,
@@ -1107,6 +1132,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         proxy_quick: ProxyQuickSyncRow {
             enabled: host.proxy_enabled(),
             badge: host.proxy_badge(),
+            endpoint_hint: host.proxy_configured_host_port(),
         },
         zero_omega: ZeroOmegaSyncRow {
             plugin_active: host.zero_omega_plugin_installed(),
@@ -1840,6 +1866,7 @@ impl AutoShellRuntime {
                 &[
                     AceStateValue::Bool(snap.proxy_quick.enabled),
                     AceStateValue::Str(snap.proxy_quick.badge.clone()),
+                    AceStateValue::Str(snap.proxy_quick.endpoint_hint.clone()),
                 ],
             )?;
         }

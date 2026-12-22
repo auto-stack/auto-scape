@@ -208,7 +208,7 @@ widget App {
         SyncLoginPrompt(bool, str, int, bool),
         SyncLoadingView(bool, str, str),
         ToggleProxyEnabled,
-        SyncProxyQuick(bool, str),
+        SyncProxyQuick(bool, str, str),
         InstallZeroOmega,
         OmegaSelectProfile(str),
         OmegaQuickAddHost,
@@ -313,6 +313,7 @@ widget App {
         var omnibox_suggestions List<OmniboxSuggestionItem> = []
         var proxy_open bool = false
         var proxy_input str = "127.0.0.1:7890"
+        var proxy_input_dirty bool = false
         var proxy_status str = ""
         var proxy_error str = ""
         var extensions_open bool = false
@@ -1135,55 +1136,57 @@ widget App {
             }
 
             // ── Region 6: Bottom status bar ──
-            row (style: "w-full px-3 py-1 gap-3 items-center border-t bg-background") {
+            row (style: "w-full px-3 py-1 gap-2 items-center border-t bg-background") {
                 text .status_line { style: "text-xs text-muted-foreground" }
-                if .zoom_percent != 100 {
-                    text f"缩放 ${.zoom_percent}%" { style: "text-xs text-primary" }
-                }
-                if .export_status != "" {
-                    text .export_status { style: "text-xs text-muted-foreground" }
-                }
-                if .split_active {
-                    row (style: "items-center gap-1") {
-                        text .split_summary { style: "text-xs text-primary" }
-                        button "⇄" { onclick: .SplitSwap, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
-                        button "✕" { onclick: .SplitClose, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                row (style: "ml-auto shrink-0 items-center gap-1.5") {
+                    if .zoom_percent != 100 {
+                        text f"缩放 ${.zoom_percent}%" { style: "text-xs text-primary" }
                     }
-                }
-                if .hibernated_count > 0 {
-                    text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
-                }
-                button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
-                button .proxy_badge { onclick: .OpenProxyPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
-                if .proxy_enabled {
-                    button "关代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
-                } else {
-                    button "开代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-primary/15 text-xs text-primary hover:bg-accent" }
-                }
-                button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
-                button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
-                button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
-                if .login_prompt_visible {
-                    row (style: "items-center gap-1 px-1.5 rounded bg-secondary text-secondary-foreground text-xs") {
-                        text f"登录表单 ${.login_prompt_origin}" { style: "text-xs font-medium" }
-                        if .login_prompt_locked {
-                            button "解锁填充" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                        }
-                        if !.login_prompt_locked && .login_prompt_matched > 0 {
-                            button f"一键填充(${.login_prompt_matched})" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                        }
-                        if !.login_prompt_locked && .login_prompt_matched == 0 {
-                            button "保存凭据" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                        }
-                        button "×" { onclick: .LoginPromptDismiss, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                    if .export_status != "" {
+                        text .export_status { style: "text-xs text-muted-foreground" }
                     }
-                }
-                if .in_private {
-                    text "无痕" { style: "px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-xs font-medium" }
-                }
-                button "⚙" { onclick: .OpenSettings, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
-                if .hover_hint == "" {
-                    text "就绪" { style: "ml-auto text-xs text-muted-foreground" }
+                    if .split_active {
+                        row (style: "items-center gap-1") {
+                            text .split_summary { style: "text-xs text-primary" }
+                            button "⇄" { onclick: .SplitSwap, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                            button "✕" { onclick: .SplitClose, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                        }
+                    }
+                    if .hibernated_count > 0 {
+                        text f"休眠 ${.hibernated_count}" { style: "text-xs text-muted-foreground" }
+                    }
+                    button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                    button .proxy_badge { onclick: .OpenProxyPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                    if .proxy_enabled {
+                        button "关代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    } else {
+                        button "开代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-primary/15 text-xs text-primary hover:bg-accent" }
+                    }
+                    button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                    button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                    button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    if .login_prompt_visible {
+                        row (style: "items-center gap-1 px-1.5 rounded bg-secondary text-secondary-foreground text-xs") {
+                            text f"登录表单 ${.login_prompt_origin}" { style: "text-xs font-medium" }
+                            if .login_prompt_locked {
+                                button "解锁填充" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                            }
+                            if !.login_prompt_locked && .login_prompt_matched > 0 {
+                                button f"一键填充(${.login_prompt_matched})" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                            }
+                            if !.login_prompt_locked && .login_prompt_matched == 0 {
+                                button "保存凭据" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                            }
+                            button "×" { onclick: .LoginPromptDismiss, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                        }
+                    }
+                    if .in_private {
+                        text "无痕" { style: "px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-xs font-medium" }
+                    }
+                    button "⚙" { onclick: .OpenSettings, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                    if .hover_hint == "" {
+                        text "就绪" { style: "text-xs text-muted-foreground" }
+                    }
                 }
             }
             if .palette_open {
@@ -1791,6 +1794,7 @@ widget App {
         }
         .EditProxyInput(text str) -> {
             .proxy_input = text
+            .proxy_input_dirty = true
         }
         .ApplyProxyMode(mode str) -> {
             .cmd_seq = .cmd_seq + 1
@@ -2403,9 +2407,12 @@ widget App {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "toggle_proxy_enabled"
         }
-        .SyncProxyQuick(enabled bool, badge str) -> {
+        .SyncProxyQuick(enabled bool, badge str, endpoint_hint str) -> {
             .proxy_enabled = enabled
             .proxy_badge = badge
+            if !.proxy_input_dirty && endpoint_hint != "" {
+                .proxy_input = endpoint_hint
+            }
         }
         .InstallZeroOmega -> {
             .cmd_seq = .cmd_seq + 1
