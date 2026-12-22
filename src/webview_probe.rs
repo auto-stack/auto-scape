@@ -2285,6 +2285,7 @@ fn on_permission_profile_ready(
         if let Err(err) = result {
             failed_controller = state.com_tabs.remove(&tab_id);
             state.apply_cache.remove(tab_id);
+            state.pending_evals.retain(|(id, _, _)| *id != tab_id);
             if let Some(url) = tab.pending_url.take() {
                 push_probe_outcome!(state, WebViewOutcome::Failed {
                     tab_id,
@@ -2845,7 +2846,16 @@ unsafe fn configure_security_and_handlers(
                             Ok(())
                         }),
                     );
-                    let _ = resp.GetContent(&handler);
+                    if resp.GetContent(&handler).is_err() {
+                        with_probe(|state| {
+                            if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                                tab.handoff_pending_gen = None;
+                                tab.pending_url = None;
+                                tab.in_flight_nav = false;
+                            }
+                        });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                    }
                 }
                 Ok(())
             })),
@@ -2909,6 +2919,7 @@ unsafe fn configure_security_and_handlers(
                 let generation = tab.generation;
                 if tab.handoff_pending_gen == Some(generation) {
                     tab.in_flight_nav = false;
+                    tab.pending_url = None;
                     state.report.callbacks.push(json!({
                         "event": "NavigationCompleted",
                         "tab_id": tab_id,
@@ -4282,6 +4293,9 @@ fn drive_pending_evals() {
         let mut ready = Vec::new();
         let mut deferred = VecDeque::new();
         while let Some((tab_id, key, script)) = state.pending_evals.pop_front() {
+            if state.tabs.get(&tab_id).is_none_or(|t| t.closed) {
+                continue;
+            }
             if let Some(com) = state.com_tabs.get(&tab_id).filter(|com| com.permissions_ready) {
                 ready.push((com.webview.clone(), key, script));
             } else {
@@ -4327,9 +4341,9 @@ enum DeferredComAction {
         url: String,
         webview: ICoreWebView2,
     },
-    GoBack(ICoreWebView2),
-    GoForward(ICoreWebView2),
-    Reload(ICoreWebView2),
+    GoBack(usize, ICoreWebView2),
+    GoForward(usize, ICoreWebView2),
+    Reload(usize, ICoreWebView2),
     Stop(ICoreWebView2),
     CloseTab(TabComHandle),
     CloseSpare(SpareControllerHandle),
@@ -4541,7 +4555,7 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
-                        actions.push(DeferredComAction::GoBack(com.webview.clone()));
+                        actions.push(DeferredComAction::GoBack(tab_id, com.webview.clone()));
                     }
                 }
                 WebViewCommand::GoForward { tab_id, generation } => {
@@ -4552,7 +4566,7 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
-                        actions.push(DeferredComAction::GoForward(com.webview.clone()));
+                        actions.push(DeferredComAction::GoForward(tab_id, com.webview.clone()));
                     }
                 }
                 WebViewCommand::Reload { tab_id, generation } => {
@@ -4564,7 +4578,7 @@ pub fn sync_on_ui_thread(
                         t.handoff_pending_gen = None;
                     }
                     if let Some(com) = state.com_tabs.get(&tab_id) {
-                        actions.push(DeferredComAction::Reload(com.webview.clone()));
+                        actions.push(DeferredComAction::Reload(tab_id, com.webview.clone()));
                     }
                 }
                 WebViewCommand::Stop { tab_id } => {
@@ -4580,6 +4594,7 @@ pub fn sync_on_ui_thread(
                     }
                 }
                 WebViewCommand::CloseTab { tab_id } => {
+                    state.pending_evals.retain(|(id, _, _)| *id != tab_id);
                     if let Some(t) = state.tabs.get_mut(&tab_id) {
                         t.closed = true;
                         t.pending_url = None;
@@ -4888,14 +4903,41 @@ pub fn sync_on_ui_thread(
                     });
                 }
             }
-            DeferredComAction::GoBack(wv) => {
-                let _ = unsafe { wv.GoBack() };
+            DeferredComAction::GoBack(tab_id, wv) => {
+                let __call = unsafe { wv.GoBack() };
+                if __call.is_err() {
+                    with_probe(|state| {
+                        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                            tab.pending_url = None;
+                            tab.in_flight_nav = false;
+                        }
+                    });
+                    auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                }
             }
-            DeferredComAction::GoForward(wv) => {
-                let _ = unsafe { wv.GoForward() };
+            DeferredComAction::GoForward(tab_id, wv) => {
+                let __call = unsafe { wv.GoForward() };
+                if __call.is_err() {
+                    with_probe(|state| {
+                        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                            tab.pending_url = None;
+                            tab.in_flight_nav = false;
+                        }
+                    });
+                    auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                }
             }
-            DeferredComAction::Reload(wv) => {
-                let _ = unsafe { wv.Reload() };
+            DeferredComAction::Reload(tab_id, wv) => {
+                let __call = unsafe { wv.Reload() };
+                if __call.is_err() {
+                    with_probe(|state| {
+                        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                            tab.pending_url = None;
+                            tab.in_flight_nav = false;
+                        }
+                    });
+                    auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                }
             }
             DeferredComAction::Stop(wv) => {
                 let _ = unsafe { wv.Stop() };

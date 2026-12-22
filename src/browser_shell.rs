@@ -1840,7 +1840,7 @@ impl AutoscapeHost {
         #[cfg(not(windows))]
         let wv_busy = false;
         #[cfg(windows)]
-        let wv_cmd_busy = !self.webview_commands.is_empty();
+        let wv_cmd_busy = self.webview_options.is_some() && !self.webview_commands.is_empty();
         #[cfg(not(windows))]
         let wv_cmd_busy = false;
         let nav_pending = self.tabs.iter().any(|t| t.pending.is_some());
@@ -10073,7 +10073,7 @@ mod idle_tick_tests {
     fn p058_idle_tick_adaptive_interval_policy() {
         let tmp = tempfile::tempdir().unwrap();
         let fixture = resolve_fixture_root().expect("fixture root");
-        let mut host = AutoscapeHost::with_roots(fixture, tmp.path().join("cfg"));
+        let mut host = AutoscapeHost::with_roots(fixture.clone(), tmp.path().join("cfg"));
         assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
         assert_eq!(host.shell_tick_interval_ms(Some(55)), 55);
         assert_eq!(host.shell_tick_interval_ms(Some(0)), SHELL_TICK_IDLE_MS);
@@ -10103,10 +10103,17 @@ mod idle_tick_tests {
 
         #[cfg(windows)]
         {
-            host.webview_commands.push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: host.tabs[0].id });
-            assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_FAST_MS);
-            host.webview_commands.clear();
-            assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+            let mut wv_host = AutoscapeHost::with_roots(fixture.clone(), tmp.path().join("cfg-wv-cmd"))
+                .with_webview_probe(crate::webview_probe::WebViewProbeOptions { enabled: true, ..Default::default() });
+            wv_host.webview_commands.push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: wv_host.tabs[0].id });
+            assert_eq!(wv_host.shell_tick_interval_ms(None), SHELL_TICK_FAST_MS);
+            wv_host.webview_commands.clear();
+            assert_eq!(wv_host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+
+            // F1: hosts without webview probe options never drain webview_commands; they must not pin fast tick.
+            let mut no_wv_host = AutoscapeHost::with_roots(fixture.clone(), tmp.path().join("cfg-no-wv"));
+            no_wv_host.webview_commands.push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: 999 });
+            assert_eq!(no_wv_host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
         }
     }
 
