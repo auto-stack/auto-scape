@@ -208,7 +208,7 @@ widget App {
         LoginPromptFill,
         LoginPromptDismiss,
         SyncLoginPrompt(bool, str, int, bool),
-        SyncLoadingView(bool, str, str),
+        SyncLoadingView(bool, str, str, bool),
         ToggleProxyEnabled,
         SyncProxyQuick(bool, str, str),
         InstallZeroOmega,
@@ -391,6 +391,7 @@ widget App {
         var loading_view_visible bool = false
         var loading_view_url str = ""
         var loading_view_label str = "⠋ 正在加载页面..."
+        var suppress_pending_banner bool = false
         var proxy_enabled bool = true
         var proxy_badge str = "代理: SOCKS5"
         var omega_plugin_active bool = false
@@ -636,7 +637,7 @@ widget App {
                             button "重试" { onclick: .RetryFailed, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
                         }
                     }
-                    if .pending && !.loading_view_visible {
+                    if .pending && !.loading_view_visible && !.suppress_pending_banner {
                         row (style: "w-full px-3 py-2 items-center bg-background border-b") {
                             text "加载中…" { style: "text-sm text-muted-foreground" }
                         }
@@ -2430,10 +2431,11 @@ widget App {
             .login_prompt_matched = matched
             .login_prompt_locked = locked
         }
-        .SyncLoadingView(visible bool, target_url str, label str) -> {
+        .SyncLoadingView(visible bool, target_url str, label str, suppress_banner bool) -> {
             .loading_view_visible = visible
             .loading_view_url = target_url
             .loading_view_label = label
+            .suppress_pending_banner = suppress_banner
         }
         .ToggleProxyEnabled -> {
             .cmd_seq = .cmd_seq + 1

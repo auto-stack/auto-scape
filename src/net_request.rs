@@ -136,6 +136,16 @@ impl NetRequestEngine {
             .count()
     }
 
+    /// Returns URL filter patterns for all enabled `Block` rules.
+    pub fn active_block_url_filters(&self) -> Vec<String> {
+        self.rules_by_plugin
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|r| r.enabled && matches!(r.action, NetRequestAction::Block))
+            .map(|r| r.url_filter.clone())
+            .collect()
+    }
+
     pub fn evaluate(&mut self, url: &str, resource_type: &str) -> NetRequestOutcome {
         self.stats.evaluated += 1;
         let host = extract_host(url);

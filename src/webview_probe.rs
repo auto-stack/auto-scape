@@ -24,10 +24,11 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment5,
-    ICoreWebView2Environment8, ICoreWebView2Environment9, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2_7, ICoreWebView2_8,
-    ICoreWebView2NavigationStartingEventArgs3,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+    ICoreWebView2Environment5, ICoreWebView2Environment8, ICoreWebView2Environment9,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2_7,
+    ICoreWebView2_8, ICoreWebView2NavigationStartingEventArgs3,
+    COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
@@ -37,18 +38,19 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND_PPAPI_PLUGIN_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
     COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
 };
 use webview2_com::{
     take_pwstr, AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
-    ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
+    ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
-    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    CustomItemSelectedEventHandler, DOMContentLoadedEventHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
+    HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, PrintToPdfCompletedHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, WebResourceRequestedEventHandler,
     WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
@@ -221,6 +223,12 @@ pub enum WebViewCommand {
 #[derive(Clone, Debug)]
 pub enum WebViewOutcome {
     Started {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+    },
+    /// PLAN-056: Document committed and streaming parse/paint has started (before `window.onload`).
+    ContentLoading {
         tab_id: usize,
         generation: u64,
         url: String,
@@ -542,6 +550,129 @@ struct TabComHandle {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
     permissions_ready: bool,
+    applied_filters: Vec<(String, i32)>,
+}
+
+#[derive(Clone)]
+struct SpareControllerHandle {
+    env_gen: u64,
+    controller: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+}
+
+/// PLAN-056: Pure helper computing the exact WebView2 `WebResourceRequested` filter set
+/// needed for the active `ResourceBlockPolicy` and `PrivacyShield` rules.
+/// Avoids intercepting `("*", ALL)` across the UI-thread COM boundary when only specific
+/// hosts or resource contexts need blocking.
+pub fn compute_web_resource_filters(
+    policy: &crate::headless::ResourceBlockPolicy,
+    privacy_shield_enabled: bool,
+    adblock_patterns: &[String],
+) -> Vec<(String, i32)> {
+    let all_ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL.0;
+    if !policy.blocked_patterns.is_empty() {
+        return vec![("*".to_string(), all_ctx)];
+    }
+
+    let mut out: Vec<(String, i32)> = Vec::new();
+    let mut push_unique = |uri: String, ctx: i32| {
+        if !out.iter().any(|(u, c)| *c == ctx && u == &uri) {
+            out.push((uri, ctx));
+        }
+    };
+
+    if policy.block_images {
+        push_unique("*".to_string(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE.0);
+    }
+    if policy.block_media {
+        push_unique("*".to_string(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA.0);
+    }
+    if policy.block_fonts {
+        push_unique("*".to_string(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT.0);
+    }
+
+    let mut host_patterns: Vec<&str> = Vec::new();
+    if privacy_shield_enabled {
+        for pat in adblock_patterns {
+            host_patterns.push(pat.as_str());
+        }
+    }
+    if policy.block_trackers {
+        for host in crate::headless::tracker_hosts() {
+            host_patterns.push(*host);
+        }
+    }
+
+    for raw in host_patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let host = trimmed.strip_prefix("*.").unwrap_or(trimmed);
+        if host.is_empty()
+            || host.contains('/')
+            || host.contains('*')
+            || host.chars().any(char::is_whitespace)
+        {
+            return vec![("*".to_string(), all_ctx)];
+        }
+        let host_lower = host.to_ascii_lowercase();
+        push_unique(format!("*://{host_lower}/*"), all_ctx);
+        push_unique(format!("*://*.{host_lower}/*"), all_ctx);
+    }
+
+    out
+}
+
+/// PLAN-056: Matches WebView2 default background color to AutoScape dark/light surface theme
+/// to eliminate white/dark flashes before first paint.
+pub fn theme_default_bg_color(dark: bool) -> COREWEBVIEW2_COLOR {
+    if dark {
+        COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 0x1c,
+            G: 0x1f,
+            B: 0x25,
+        }
+    } else {
+        COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 0xff,
+            G: 0xff,
+            B: 0xff,
+        }
+    }
+}
+
+unsafe fn apply_controller_background(controller: &ICoreWebView2Controller, dark: bool) {
+    if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
+        let _ = ctrl2.SetDefaultBackgroundColor(theme_default_bg_color(dark));
+    }
+}
+
+unsafe fn sync_webview_resource_filters(
+    webview: &ICoreWebView2,
+    old: &[(String, i32)],
+    new: &[(String, i32)],
+) {
+    for (uri, ctx) in old {
+        if !new.iter().any(|(nu, nc)| nc == ctx && nu == uri) {
+            let huri = HSTRING::from(uri.as_str());
+            let _ = webview.RemoveWebResourceRequestedFilter(
+                PCWSTR::from_raw(huri.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT(*ctx),
+            );
+        }
+    }
+    for (uri, ctx) in new {
+        if !old.iter().any(|(ou, oc)| oc == ctx && ou == uri) {
+            let huri = HSTRING::from(uri.as_str());
+            let _ = webview.AddWebResourceRequestedFilter(
+                PCWSTR::from_raw(huri.as_ptr()),
+                COREWEBVIEW2_WEB_RESOURCE_CONTEXT(*ctx),
+            );
+        }
+    }
 }
 
 #[derive(Default)]
@@ -619,6 +750,12 @@ struct ProbeState {
     outcomes: VecDeque<WebViewOutcome>,
     last_layout: Option<WebViewLayout>,
     last_bounds: Option<(i32, i32, i32, i32)>,
+    last_dark_mode: Option<bool>,
+    /// PLAN-056: Environment generation for which `permissions::audit_profile` succeeded.
+    profile_audited_env_gen: u64,
+    /// PLAN-056: Single pre-warmed spare controller (only created after the first real web tab).
+    spare_controller: Option<SpareControllerHandle>,
+    spare_creating: bool,
     report: ProbeReport,
 }
 
@@ -671,6 +808,10 @@ impl ProbeState {
             outcomes: VecDeque::new(),
             last_layout: None,
             last_bounds: None,
+            last_dark_mode: None,
+            profile_audited_env_gen: 0,
+            spare_controller: None,
+            spare_creating: false,
             report: ProbeReport {
                 desktop_mode,
                 init_phase: "idle_before_first_web_tab".to_string(),
@@ -1074,6 +1215,7 @@ fn compute_bounds(hwnd: HWND, layout: &WebViewLayout) -> (RECT, f64, i32, i32) {
 fn terminate_webview_process_by_kind(
     env: &ICoreWebView2Environment,
     target_kind: webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_KIND,
+    kill_all: bool,
 ) -> bool {
     let Ok(env8) = env.cast::<ICoreWebView2Environment8>() else {
         return false;
@@ -1085,6 +1227,7 @@ fn terminate_webview_process_by_kind(
     if unsafe { infos.Count(&mut len) }.is_err() {
         return false;
     }
+    let mut killed = false;
     for i in 0..len {
         let Ok(info) = (unsafe { infos.GetValueAtIndex(i) }) else {
             continue;
@@ -1098,11 +1241,14 @@ fn terminate_webview_process_by_kind(
             if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid as u32) } {
                 let _ = unsafe { TerminateProcess(handle, 1) };
                 let _ = unsafe { CloseHandle(handle) };
-                return true;
+                killed = true;
+                if !kill_all {
+                    return true;
+                }
             }
         }
     }
-    false
+    killed
 }
 
 fn collect_process_snapshot(env: Option<&ICoreWebView2Environment>, webview_created: bool, phase: &str) -> serde_json::Value {
@@ -1407,6 +1553,9 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
         if state.last_controller_closed_at.take().is_some() && state.com_tabs.is_empty() {
             // A fresh page may already be queued while the last controller's
             // browser process winds down. It belongs to the next environment.
+            let spare = state.spare_controller.take();
+            state.spare_creating = false;
+            state.profile_audited_env_gen = 0;
             state.env = None;
             state.env_creating = false;
             for tab in state.tabs.values_mut() {
@@ -1419,6 +1568,9 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
                 "kind": kind,
                 "outcome": "expected teardown after last controller closed",
             }));
+            if let Some(sp) = spare {
+                return Some((BTreeMap::new(), Some(sp), None, Vec::new()));
+            }
             return None;
         }
         if state.crashed_env_gens.contains(&env_gen) {
@@ -1426,6 +1578,9 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             return None;
         }
         state.crashed_env_gens.push(env_gen);
+        let spare = state.spare_controller.take();
+        state.spare_creating = false;
+        state.profile_audited_env_gen = 0;
         state.env = None;
         state.env_creating = false;
         state.env_failed = None;
@@ -1458,16 +1613,19 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             kind,
             reason,
         });
-        Some((coms, state.webview_host_hwnd, state.permissions.forget_all()))
+        Some((coms, spare, state.webview_host_hwnd, state.permissions.forget_all()))
     })
     .flatten();
 
-    if let Some((coms, wv_host, permissions)) = result {
+    if let Some((coms, spare, wv_host, permissions)) = result {
         permissions::deny_all(permissions, "browser_process_exit");
         if let Some(hwnd) = wv_host {
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
+        }
+        if let Some(sp) = spare {
+            let _ = unsafe { sp.controller.Close() };
         }
         for (_, com) in coms {
             let _ = unsafe { com.controller.Close() };
@@ -1662,16 +1820,32 @@ fn drive_pending_controllers() {
         }
     };
 
+    let mut reused_spares: Vec<(usize, u64, u64, SpareControllerHandle)> = Vec::new();
     for tab_id in waiting {
-        let ctrl_gen = with_probe(|state| {
+        let claim = with_probe(|state| {
             let tab = state.tabs.get_mut(&tab_id)?;
             tab.controller_generation += 1;
-            Some((state.env_generation, tab.controller_generation))
+            let env_gen = state.env_generation;
+            let ctrl_gen = tab.controller_generation;
+            let spare = if state
+                .spare_controller
+                .as_ref()
+                .is_some_and(|s| s.env_gen == env_gen)
+            {
+                state.spare_controller.take()
+            } else {
+                None
+            };
+            Some((env_gen, ctrl_gen, spare))
         })
         .flatten();
-        let Some((env_gen, ctrl_gen)) = ctrl_gen else {
+        let Some((env_gen, ctrl_gen, spare_opt)) = claim else {
             continue;
         };
+        if let Some(spare) = spare_opt {
+            reused_spares.push((tab_id, env_gen, ctrl_gen, spare));
+            continue;
+        }
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |error_code, controller| {
                 on_controller_created(tab_id, env_gen, ctrl_gen, error_code, controller);
@@ -1694,6 +1868,118 @@ fn drive_pending_controllers() {
                 }
             });
         }
+    }
+
+    for (tab_id, env_gen, ctrl_gen, spare) in reused_spares {
+        with_probe(|state| {
+            if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                tab.controller_pending = false;
+            }
+            state.report.callbacks.push(json!({
+                "event": "spare_controller_reused",
+                "tab_id": tab_id,
+                "env_generation": env_gen,
+            }));
+        });
+        attach_ready_controller(tab_id, env_gen, ctrl_gen, spare.controller, spare.webview);
+    }
+}
+
+fn maybe_prewarm_spare_controller() {
+    let prep = with_probe(|state| {
+        if state.closing_all
+            || state.pending_crash_renderer
+            || state.spare_controller.is_some()
+            || state.spare_creating
+            || state.com_tabs.is_empty()
+            || state.profile_audited_env_gen != state.env_generation
+            || state.tabs.values().any(|t| !t.closed && t.controller_pending)
+        {
+            return None;
+        }
+        let env = state.env.clone()?;
+        let wv_host = state
+            .webview_host_hwnd
+            .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() })?;
+        state.spare_creating = true;
+        Some((env, wv_host, state.env_generation))
+    })
+    .flatten();
+
+    let Some((env, wv_host, env_gen)) = prep else {
+        return;
+    };
+
+    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+        move |error_code, controller| {
+            on_spare_controller_created(env_gen, error_code, controller);
+            Ok(())
+        },
+    ));
+    if unsafe { env.CreateCoreWebView2Controller(wv_host, &handler) }.is_err() {
+        with_probe(|state| {
+            if state.env_generation == env_gen {
+                state.spare_creating = false;
+            }
+        });
+    }
+}
+
+fn on_spare_controller_created(
+    env_gen: u64,
+    error_code: windows::core::Result<()>,
+    controller: Option<ICoreWebView2Controller>,
+) {
+    let ctrl_opt = error_code
+        .and_then(|()| controller.ok_or_else(|| windows::core::Error::from(E_POINTER)))
+        .ok();
+    let keep = with_probe(|state| {
+        if state.env_generation == env_gen {
+            state.spare_creating = false;
+        }
+        !state.closing_all
+            && state.env.is_some()
+            && state.env_generation == env_gen
+            && !state.com_tabs.is_empty()
+            && state.spare_controller.is_none()
+    })
+    .unwrap_or(false);
+    let Some(ctrl) = ctrl_opt else {
+        return;
+    };
+    if !keep {
+        let _ = unsafe { ctrl.Close() };
+        return;
+    }
+    let Ok(webview) = (unsafe { ctrl.CoreWebView2() }) else {
+        let _ = unsafe { ctrl.Close() };
+        return;
+    };
+    let dark = auto_ui_runtime::ui::style::theme::dark_mode();
+    unsafe {
+        apply_controller_background(&ctrl, dark);
+        let _ = ctrl.SetIsVisible(false);
+    }
+    let rejected = with_probe(|state| {
+        if state.closing_all
+            || state.env.is_none()
+            || state.env_generation != env_gen
+            || state.com_tabs.is_empty()
+            || state.spare_controller.is_some()
+        {
+            true
+        } else {
+            state.spare_controller = Some(SpareControllerHandle {
+                env_gen,
+                controller: ctrl.clone(),
+                webview,
+            });
+            false
+        }
+    })
+    .unwrap_or(true);
+    if rejected {
+        let _ = unsafe { ctrl.Close() };
     }
 }
 
@@ -1776,46 +2062,82 @@ fn on_controller_created(
         }
     };
 
+    attach_ready_controller(tab_id, env_gen, ctrl_gen, ctrl, webview);
+}
+
+fn attach_ready_controller(
+    tab_id: usize,
+    env_gen: u64,
+    ctrl_gen: u64,
+    ctrl: ICoreWebView2Controller,
+    webview: ICoreWebView2,
+) {
     let mut browser_pid = 0u32;
     let got_pid = unsafe { webview.BrowserProcessId(&mut browser_pid) }.is_ok();
-
-    if let Err(err) = unsafe { configure_security_and_handlers(tab_id, env_gen, ctrl_gen, &ctrl, &webview) } {
-        let _ = unsafe { ctrl.Close() };
-        with_probe(|state| {
-            if let Some(tab) = state.tabs.get_mut(&tab_id) {
-                if let Some(url) = tab.pending_url.take() {
-                    state.outcomes.push_back(WebViewOutcome::Failed {
-                        tab_id,
-                        generation: tab.generation,
-                        url,
-                        message: format!("configure WebView2 failed: {err}"),
-                        web_error_status: 0,
-                    });
-                }
-            }
-        });
-        return;
+    let dark = auto_ui_runtime::ui::style::theme::dark_mode();
+    unsafe {
+        apply_controller_background(&ctrl, dark);
     }
 
-    with_probe(|state| {
+    let applied_filters = match unsafe {
+        configure_security_and_handlers(tab_id, env_gen, ctrl_gen, &ctrl, &webview)
+    } {
+        Ok(filters) => filters,
+        Err(err) => {
+            let _ = unsafe { ctrl.Close() };
+            with_probe(|state| {
+                if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                    if let Some(url) = tab.pending_url.take() {
+                        state.outcomes.push_back(WebViewOutcome::Failed {
+                            tab_id,
+                            generation: tab.generation,
+                            url,
+                            message: format!("configure WebView2 failed: {err}"),
+                            web_error_status: 0,
+                        });
+                    }
+                }
+            });
+            return;
+        }
+    };
+
+    let already_audited = with_probe(|state| {
         state.last_controller_closed_at = None;
+        state.last_dark_mode = Some(dark);
         if got_pid {
             state.report.browser_process_id = Some(browser_pid);
         }
         let snap = collect_process_snapshot(state.env.as_ref(), true, "after_controller_ready");
         state.report.process_snapshots.push(snap);
+        let audited = state.profile_audited_env_gen == env_gen;
         state.com_tabs.insert(
             tab_id,
             TabComHandle {
                 controller: ctrl,
                 webview: webview.clone(),
-                permissions_ready: false,
+                permissions_ready: audited,
+                applied_filters,
             },
         );
-    });
-    permissions::audit_profile(&webview, move |result| {
-        on_permission_profile_ready(tab_id, env_gen, ctrl_gen, result);
-    });
+        audited
+    })
+    .unwrap_or(false);
+
+    if already_audited {
+        on_permission_profile_ready(tab_id, env_gen, ctrl_gen, Ok(()));
+    } else {
+        permissions::audit_profile(&webview, move |result| {
+            if result.is_ok() {
+                with_probe(|state| {
+                    if state.env_generation == env_gen {
+                        state.profile_audited_env_gen = env_gen;
+                    }
+                });
+            }
+            on_permission_profile_ready(tab_id, env_gen, ctrl_gen, result);
+        });
+    }
 }
 
 fn on_permission_profile_ready(
@@ -1876,6 +2198,7 @@ fn on_permission_profile_ready(
                 });
             }
         }
+        maybe_prewarm_spare_controller();
     }
 }
 
@@ -1885,7 +2208,7 @@ unsafe fn configure_security_and_handlers(
     ctrl_gen: u64,
     controller: &ICoreWebView2Controller,
     webview: &ICoreWebView2,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<Vec<(String, i32)>> {
     let settings = webview.Settings()?;
     settings.SetAreHostObjectsAllowed(false)?;
     settings.SetIsWebMessageEnabled(false)?;
@@ -2135,7 +2458,65 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     )?;
 
+    webview.add_ContentLoading(
+        &ContentLoadingEventHandler::create(Box::new(move |sender, args| {
+            if let Some(args) = args {
+                let mut is_err = BOOL(0);
+                if args.IsErrorPage(&mut is_err).is_ok() && is_err.as_bool() {
+                    return Ok(());
+                }
+            }
+            let Some(wv) = sender else {
+                return Ok(());
+            };
+            let mut uri_pw = PWSTR::null();
+            wv.Source(&mut uri_pw)?;
+            let url = take_pwstr(uri_pw);
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get(&tab_id) else {
+                    state.report.dropped_late_callbacks += 1;
+                    return;
+                };
+                if tab.closed || tab.handoff_pending_gen == Some(tab.generation) {
+                    return;
+                }
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return;
+                }
+                let generation = tab.generation;
+                state.report.callbacks.push(json!({
+                    "event": "ContentLoading",
+                    "tab_id": tab_id,
+                    "generation": generation,
+                    "url": url,
+                }));
+                state.outcomes.push_back(WebViewOutcome::ContentLoading {
+                    tab_id,
+                    generation,
+                    url,
+                });
+            });
+            Ok(())
+        })),
+        &mut token,
+    )?;
+
     if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
+        let _ = webview2.add_DOMContentLoaded(
+            &DOMContentLoadedEventHandler::create(Box::new(move |_sender, _args| {
+                with_probe(|state| {
+                    if let Some(tab) = state.tabs.get(&tab_id).filter(|t| !t.closed) {
+                        state.report.callbacks.push(json!({
+                            "event": "DOMContentLoaded",
+                            "tab_id": tab_id,
+                            "generation": tab.generation,
+                        }));
+                    }
+                });
+                Ok(())
+            })),
+            &mut token,
+        );
         webview2.add_WebResourceResponseReceived(
             &WebResourceResponseReceivedEventHandler::create(Box::new(move |sender, args| {
                 let Some(args) = args else {
@@ -2146,6 +2527,18 @@ unsafe fn configure_security_and_handlers(
                 req.Uri(&mut uri_pw)?;
                 let url = take_pwstr(uri_pw);
                 if url.ends_with("/favicon.ico") {
+                    return Ok(());
+                }
+                // PLAN-056: Short-circuit non-top-level subresources before extra COM IPC & JSON bloat.
+                let is_top = with_probe(|state| {
+                    state.tabs.get(&tab_id).is_some_and(|tab| {
+                        !tab.closed
+                            && (tab.top_nav_urls.last() == Some(&url)
+                                || tab.pending_url.as_deref() == Some(url.as_str()))
+                    })
+                })
+                .unwrap_or(false);
+                if !is_top {
                     return Ok(());
                 }
                 let mut method_pw = PWSTR::null();
@@ -2961,7 +3354,7 @@ unsafe fn configure_security_and_handlers(
                 });
                 return Ok(());
             }
-            let (stale, hide_hwnd, dropped_com, pending_permissions) = with_probe(|state| {
+            let (stale, hide_hwnd, dropped_com, spare, pending_permissions) = with_probe(|state| {
                 let stale = state.closing_all
                     || env_gen != state.env_generation
                     || state
@@ -2970,7 +3363,7 @@ unsafe fn configure_security_and_handlers(
                         .is_none_or(|t| t.closed || t.controller_generation != ctrl_gen);
                 if stale {
                     state.report.dropped_late_callbacks += 1;
-                    return (true, None, None, Vec::new());
+                    return (true, None, None, None, Vec::new());
                 }
                 let dropped_com = state.com_tabs.remove(&tab_id);
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
@@ -2982,11 +3375,16 @@ unsafe fn configure_security_and_handlers(
                 // 在同一环境上重试会落到正在拆除的环境上。无其他存活页签即退役该环境，
                 // 让重试新建环境（新代次）；同环境仍有其他网页时保留环境。
                 let env_retired = state.com_tabs.keys().all(|&id| id == tab_id);
-                if env_retired {
+                let (env_retired, spare) = if env_retired {
                     state.env = None;
                     state.env_creating = false;
+                    state.spare_creating = false;
+                    state.profile_audited_env_gen = 0;
                     state.retired_env_gens.push(env_gen);
-                }
+                    (true, state.spare_controller.take())
+                } else {
+                    (false, None)
+                };
                 let reason = format!("WebView2 renderer/child process failed (kind={})", kind.0);
                 state.report.fault_events.push(json!({
                     "event": "ProcessFailed",
@@ -3011,13 +3409,16 @@ unsafe fn configure_security_and_handlers(
                 } else {
                     None
                 };
-                (false, hide, dropped_com, state.permissions.forget_tab(tab_id))
+                (false, hide, dropped_com, spare, state.permissions.forget_tab(tab_id))
             })
-            .unwrap_or((true, None, None, Vec::new()));
+            .unwrap_or((true, None, None, None, Vec::new()));
             if !stale {
                 permissions::deny_all(pending_permissions, "renderer_process_exit");
                 if let Some(hwnd) = hide_hwnd {
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                if let Some(sp) = spare {
+                    let _ = sp.controller.Close();
                 }
                 if let Some(com) = dropped_com {
                     let _ = com.controller.Close();
@@ -3071,11 +3472,16 @@ unsafe fn configure_security_and_handlers(
         );
     }
 
-    let filter_uri = HSTRING::from("*");
-    let _ = webview.AddWebResourceRequestedFilter(
-        PCWSTR::from_raw(filter_uri.as_ptr()),
-        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-    );
+    let initial_filters = with_probe(|state| {
+        let patterns = state.shield_net_engine.active_block_url_filters();
+        compute_web_resource_filters(
+            &state.resource_block_policy,
+            state.privacy_shield_enabled,
+            &patterns,
+        )
+    })
+    .unwrap_or_default();
+    sync_webview_resource_filters(webview, &[], &initial_filters);
     let _ = webview.add_WebResourceRequested(
         &WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
             let Some(args) = args else {
@@ -3136,7 +3542,8 @@ unsafe fn configure_security_and_handlers(
         &mut token,
     );
 
-    permissions::install(tab_id, env_gen, ctrl_gen, webview)
+    permissions::install(tab_id, env_gen, ctrl_gen, webview)?;
+    Ok(initial_filters)
 }
 
 enum MenuRowSpec {
@@ -3592,17 +3999,6 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
 
         let bounds_tuple = (eff_rect.left, eff_rect.top, eff_rect.right, eff_rect.bottom);
         let bounds_changed = state.last_bounds != Some(bounds_tuple);
-        if bounds_changed && !state.com_tabs.is_empty() {
-            state.last_bounds = Some(bounds_tuple);
-            state.report.bounds_history.push(json!({
-                "client_px": [client_w, client_h],
-                "dpi_scale": scale,
-                "webview_rect_px": [eff_rect.left, eff_rect.top, eff_rect.right, eff_rect.bottom],
-                "active_tab_id": layout.active_tab_id,
-                "active_is_webview": layout.active_is_webview,
-                "split_active": layout.split_active,
-            }));
-        }
 
         let mut pt = POINT {
             x: eff_rect.left,
@@ -3622,10 +4018,29 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
         let host_needs_update = state.last_host_screen_rect != Some(screen_rect)
             || state.last_host_visible != host_visible;
+        if (bounds_changed || state.last_host_visible != host_visible) && !state.com_tabs.is_empty()
+        {
+            state.last_bounds = Some(bounds_tuple);
+            state.report.bounds_history.push(json!({
+                "client_px": [client_w, client_h],
+                "dpi_scale": scale,
+                "webview_rect_px": [eff_rect.left, eff_rect.top, eff_rect.right, eff_rect.bottom],
+                "active_tab_id": layout.active_tab_id,
+                "active_is_webview": layout.active_is_webview,
+                "split_active": layout.split_active,
+            }));
+        }
         if host_needs_update {
             state.last_host_screen_rect = Some(screen_rect);
             state.last_host_visible = host_visible;
         }
+        let dark_now = auto_ui_runtime::ui::style::theme::dark_mode();
+        let theme_changed = if state.last_dark_mode != Some(dark_now) && !state.com_tabs.is_empty() {
+            state.last_dark_mode = Some(dark_now);
+            Some(dark_now)
+        } else {
+            None
+        };
 
         let handles: Vec<(usize, ICoreWebView2Controller)> = state
             .com_tabs
@@ -3644,6 +4059,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             host_needs_update,
             handles,
             pane_local_rects,
+            theme_changed,
         ))
     })
     .flatten();
@@ -3660,6 +4076,7 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
         host_needs_update,
         handles,
         pane_local_rects,
+        theme_changed,
     )) = snapshot
     else {
         return;
@@ -3707,6 +4124,9 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             None => fallback_local_rect,
         };
         unsafe {
+            if let Some(dark) = theme_changed {
+                apply_controller_background(&controller, dark);
+            }
             let _ = controller.SetBounds(target_rect);
             let _ = controller.SetIsVisible(visible);
         }
@@ -3770,6 +4190,12 @@ enum DeferredComAction {
     Reload(ICoreWebView2),
     Stop(ICoreWebView2),
     CloseTab(TabComHandle),
+    CloseSpare(SpareControllerHandle),
+    SyncResourceFilters {
+        webview: ICoreWebView2,
+        old: Vec<(String, i32)>,
+        new: Vec<(String, i32)>,
+    },
     OpenDevTools {
         tab_id: usize,
         webview: ICoreWebView2,
@@ -4025,6 +4451,10 @@ pub fn sync_on_ui_thread(
                             && !state.tabs.values().any(|tab| !tab.closed && tab.controller_pending)
                         {
                             state.last_controller_closed_at = Some(Instant::now());
+                            state.spare_creating = false;
+                            if let Some(spare) = state.spare_controller.take() {
+                                actions.push(DeferredComAction::CloseSpare(spare));
+                            }
                         }
                         actions.push(DeferredComAction::CloseTab(com));
                     }
@@ -4099,6 +4529,10 @@ pub fn sync_on_ui_thread(
                 WebViewCommand::CrashRenderer { tab_id: _ } => {
                     if state.options.probe_mode {
                         state.pending_crash_renderer = true;
+                        state.spare_creating = false;
+                        if let Some(spare) = state.spare_controller.take() {
+                            actions.push(DeferredComAction::CloseSpare(spare));
+                        }
                     }
                 }
                 WebViewCommand::CrashGpu => {
@@ -4124,6 +4558,11 @@ pub fn sync_on_ui_thread(
                         for (_, com) in coms {
                             let _ = unsafe { com.controller.Close() };
                         }
+                        if let Some(spare) = state.spare_controller.take() {
+                            actions.push(DeferredComAction::CloseSpare(spare));
+                        }
+                        state.spare_creating = false;
+                        state.profile_audited_env_gen = 0;
                         for tab in state.tabs.values_mut() {
                             tab.controller_pending = false;
                             tab.in_flight_nav = false;
@@ -4228,9 +4667,41 @@ pub fn sync_on_ui_thread(
                 }
                 WebViewCommand::SetResourceBlockPolicy { policy } => {
                     state.resource_block_policy = policy;
+                    let patterns = state.shield_net_engine.active_block_url_filters();
+                    let new_filters = compute_web_resource_filters(
+                        &state.resource_block_policy,
+                        state.privacy_shield_enabled,
+                        &patterns,
+                    );
+                    for com in state.com_tabs.values_mut() {
+                        if com.applied_filters != new_filters {
+                            let old = std::mem::replace(&mut com.applied_filters, new_filters.clone());
+                            actions.push(DeferredComAction::SyncResourceFilters {
+                                webview: com.webview.clone(),
+                                old,
+                                new: new_filters.clone(),
+                            });
+                        }
+                    }
                 }
                 WebViewCommand::SetPrivacyShield { enabled } => {
                     state.privacy_shield_enabled = enabled;
+                    let patterns = state.shield_net_engine.active_block_url_filters();
+                    let new_filters = compute_web_resource_filters(
+                        &state.resource_block_policy,
+                        state.privacy_shield_enabled,
+                        &patterns,
+                    );
+                    for com in state.com_tabs.values_mut() {
+                        if com.applied_filters != new_filters {
+                            let old = std::mem::replace(&mut com.applied_filters, new_filters.clone());
+                            actions.push(DeferredComAction::SyncResourceFilters {
+                                webview: com.webview.clone(),
+                                old,
+                                new: new_filters.clone(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -4284,6 +4755,12 @@ pub fn sync_on_ui_thread(
                 let _ = unsafe { com.webview.Stop() };
                 let _ = unsafe { com.controller.Close() };
             }
+            DeferredComAction::CloseSpare(spare) => {
+                let _ = unsafe { spare.controller.Close() };
+            }
+            DeferredComAction::SyncResourceFilters { webview, old, new } => unsafe {
+                sync_webview_resource_filters(&webview, &old, &new);
+            },
             DeferredComAction::OpenDevTools { tab_id, webview } => {
                 let res = unsafe { webview.OpenDevToolsWindow() };
                 with_probe(|state| {
@@ -4565,7 +5042,11 @@ pub fn sync_on_ui_thread(
             }
             DeferredComAction::CrashRenderer(env) => {
                 if let Some(env) = env {
-                    if terminate_webview_process_by_kind(&env, COREWEBVIEW2_PROCESS_KIND_RENDERER) {
+                    if terminate_webview_process_by_kind(
+                        &env,
+                        COREWEBVIEW2_PROCESS_KIND_RENDERER,
+                        true,
+                    ) {
                         with_probe(|state| {
                             state.pending_crash_renderer = false;
                         });
@@ -4577,12 +5058,17 @@ pub fn sync_on_ui_thread(
                     let _ = terminate_webview_process_by_kind(
                         &env,
                         webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_KIND_GPU,
+                        false,
                     );
                 }
             }
             DeferredComAction::CrashBrowser(env) => {
                 if let Some(env) = env {
-                    let _ = terminate_webview_process_by_kind(&env, COREWEBVIEW2_PROCESS_KIND_BROWSER);
+                    let _ = terminate_webview_process_by_kind(
+                        &env,
+                        COREWEBVIEW2_PROCESS_KIND_BROWSER,
+                        false,
+                    );
                 }
             }
         }
@@ -4630,6 +5116,7 @@ pub fn sync_on_ui_thread(
     }
     maybe_start_environment();
     drive_pending_controllers();
+    maybe_prewarm_spare_controller();
     apply_layout_outside_borrow(layout);
     drive_pending_evals();
     crate::downloads::platform::on_tick();
@@ -4656,6 +5143,9 @@ pub fn close_all_on_ui_thread() {
     let taken = with_probe(|state| {
         state.closing_all = true;
         let coms = std::mem::take(&mut state.com_tabs);
+        let spare = state.spare_controller.take();
+        state.spare_creating = false;
+        state.profile_audited_env_gen = 0;
         for tab in state.tabs.values_mut() {
             tab.closed = true;
             tab.pending_url = None;
@@ -4672,6 +5162,7 @@ pub fn close_all_on_ui_thread() {
         state.browsing_data.forget_all();
         (
             coms,
+            spare,
             popup,
             permission_popup,
             downloads_popup,
@@ -4683,6 +5174,7 @@ pub fn close_all_on_ui_thread() {
     });
     let Some((
         coms,
+        spare,
         popup,
         permission_popup,
         downloads_popup,
@@ -4702,6 +5194,9 @@ pub fn close_all_on_ui_thread() {
         if unsafe { IsWindow(Some(p_hwnd)).as_bool() } {
             let _ = unsafe { DestroyWindow(p_hwnd) };
         }
+    }
+    if let Some(sp) = spare {
+        let _ = unsafe { sp.controller.Close() };
     }
     for (_, com) in coms {
         let _ = unsafe { com.webview.Stop() };
@@ -4739,7 +5234,7 @@ pub fn probe_evidence_snapshot() -> Option<serde_json::Value> {
             "init_ms": r.init_ms,
             "browser_process_id": r.browser_process_id,
             "env_generation": state.env_generation,
-            "live_controllers": state.com_tabs.len(),
+            "live_controllers": state.com_tabs.len() + usize::from(state.spare_controller.is_some()),
             "fault_events": r.fault_events,
             "site_permissions": state.permissions.evidence(),
             "downloads": crate::downloads::platform::evidence(),
