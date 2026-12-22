@@ -1151,6 +1151,9 @@ impl McpSession {
                                 if let Some(p) = patch.get("privacy_shield_enabled").and_then(|v| v.as_bool()) {
                                     next.privacy_shield_enabled = p;
                                 }
+                                if let Some(f) = patch.get("favorites_bar_new_tab_only").and_then(|v| v.as_bool()) {
+                                    next.favorites_bar_new_tab_only = f;
+                                }
                                 if let Some(v) = patch.get("vault_auto_lock_secs").and_then(|v| v.as_u64()) {
                                     next.vault_auto_lock_secs = v;
                                 }

@@ -1,5 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
+> 2026-12-22 · r33 · **Design 36（PLAN-049~051）立项**：日用体验打磨（无黑框 GUI 子系统、多分辨率应用图标与标题栏 Logo、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https`→`socks5` 与总开关）及 APE 版 ZeroOmega 插件复刻。见 [Design 36](../autoscape/36-daily-ux-polish-and-zeroomega-proxy.md) 与 §4.8。
 > 2026-12-22 · r32 · **PLAN-048 已完成并合入 `main`**：网页活体闭环——WebView2 划词右键菜单（划词翻译/高亮批注并剪藏/AutoLens 采集选区）、导航完成自动探测登录表单并在状态栏弹出快捷填充/保存提示（零明文、零 Z-order 遮挡）、`settings.ai.embedding_url` 接入 `PageMemoryIndex` 混合向量记忆（支持 HTTP/HTTPS OpenAI 兼容 `/v1/embeddings` 与维度失配/离线平滑回退），新增 `page_live_action` MCP 工具（总计 51 工具，0 warnings）。
 > 2026-12-21 · r31 · **PLAN-047 已完成并合入 `main`**：WebView2 浮层 Z-order 避让（右侧栏预留与居中模态自动隐藏）、HTML5 视频全屏（`ContainsFullScreenElementChanged` + `F11`）、无痕窗口隔离（`--inprivate` 零历史/零会话/零记忆）、多窗口启动与页签重排/复制/循环快捷键、`window_manage` MCP 工具（总计 50 工具，0 warnings）。
 > 2026-12-21 · r30 · **PLAN-046 已完成并合入 `main`**：统一设置页（`app://auto.settings/`、`Ctrl+,`、状态栏 `⚙`）、`settings.json` 持久化（脱敏视图零 API Key 泄漏）、真实 OpenAI 兼容模型接入 Copilot 与双语翻译（失败平滑回退离线）、命令行 URL 启动参数（`--startup-url` / 位置 URL）与 `settings_manage` MCP 工具（总计 49 工具，0 warnings）。
@@ -175,6 +176,14 @@ flowchart TD
 | **Phase 2 · `browser.proxy` 原语与 Proxy 工具插件** | [022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md) 已归档（2026-12-08）。交付 `ProxyManager` + `LocalPacServer` 宿主原语、`"browser.proxy"` 权限门控、故障保留上一有效策略与撤权自动回退，并在真实 WebView2 实证 APE Proxy 插件驱动分流及同 UDF 重建。 | 已归档（[022](../../plans/archived/022-browser-proxy-primitive-and-ape-plugin.md)）。 |
 | **Phase 3 · ADP 协议与双内核 DevTools 插件** | [023](../../plans/archived/023-adp-and-dual-kernel-devtools.md) 已归档（2026-12-08）。交付 `adp/v1` 六大原生诊断域（Elements/Console/State/Network/Profiler/Application）、`"browser.devtools"` 权限门控、双内核分流路由及 WebView2 `OpenDevToolsWindow()` 实测验证。 | 已归档（[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)）。 |
 | **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | [024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md) 已归档（2026-12-08）。交付 Tier 2 独立扩展宿主进程（`auto-scape --ape-ext-host`、跨进程故障保留 `last_good_view` 并递增 `epoch` 重启恢复），并跨仓打通 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载接缝。 | 已归档（[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)）；Phase 1–4 全部闭环。 |
+
+### 4.8 日用打磨与 ZeroOmega 代理体系（Design 36 / PLAN-049 ~ PLAN-051）
+
+| 计划 | 目标与范围 | 状态 |
+|---|---|---|
+| **PLAN-049 · GUI 子系统、图标、页签与加载体验** | `#![windows_subsystem = "windows"]` + CLI `AttachConsole`、多分辨率 `.ico`（PE + `WM_SETICON` + 标题栏 Logo）、页签视觉宽度截断（`...` + `\u{EE03}` hint）且固定 `×`、收藏栏默认仅新标签页/首页显示、实时 pending URL 与动态“加载中”主视图。 | 已归档 |
+| **PLAN-050 · 完整内建代理与 HTTPS→SOCKS5 开关** | `ProxyConfig::ProtocolMap`（支持 `https=socks5://host:port`）、总开关记忆上次策略、WebView2 与 `reqwest` 同策略联动、工具栏代理徽章与快捷开关。 | 待实施 |
+| **PLAN-051 · ZeroOmega APE 插件完全复刻** | 官方插件 `plugins/zero-omega/`（`ape.plugin/v2` + `browser.proxy`）：Direct/System/Fixed/PAC/Switch/RuleList/Virtual 全情景模式、AutoProxy 列表解析、URL 匹配测试器、一键添加条件、标准 ZeroOmega `.bak` JSON 导入导出与撤权回退。 | 待实施 |
 
 ## 5. 接口准入与研究截止点
 

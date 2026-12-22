@@ -645,9 +645,23 @@ impl ShellTab {
     }
 
     /// 页签标题（提交地址的显示名；无提交 = Gallery）。
+    /// PLAN-049：在空白页/Gallery 上发起新导航时立即显示目标显示名或 URL，避免仍显示“新标签页”。
     pub fn title(&self) -> &str {
         if let Some(saved) = self.deferred_restore.as_ref() {
             return &saved.title;
+        }
+        if let Some(pending) = self.pending.as_ref() {
+            let from_empty_home = self.committed.as_ref().is_none_or(|p| {
+                matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
+            });
+            if from_empty_home {
+                if !pending.target.display.trim().is_empty() {
+                    return &pending.target.display;
+                }
+                if !pending.target.canonical.trim().is_empty() {
+                    return &pending.target.canonical;
+                }
+            }
         }
         if let Some(title) = self.webview_title.as_deref().filter(|t| !t.is_empty()) {
             if self
@@ -662,6 +676,17 @@ impl ShellTab {
             .get(self.cursor)
             .map(|entry| entry.title.as_str())
             .unwrap_or("Gallery")
+    }
+
+    /// PLAN-049：地址栏实时显示的地址（优先返回加载中的 `pending` 目标 URL，其次已提交地址）。
+    pub fn display_address(&self) -> Option<&str> {
+        if let Some(pending) = self.pending.as_ref() {
+            let url = pending.target.canonical.as_str();
+            if !url.trim().is_empty() {
+                return Some(url);
+            }
+        }
+        self.committed_address()
     }
 
     pub fn committed_address(&self) -> Option<&str> {
@@ -826,6 +851,7 @@ pub struct AutoscapeHost {
     /// 已登记 Todo 工程根（未登记 → None；目录/Todo 条目仍可出现）。
     todo_project: Option<PathBuf>,
     show_favorites_bar: bool,
+    favorites_bar_new_tab_only: bool,
     favorites_panel_open: bool,
     open_menu: Option<ShellMenu>,
     site_permission_panel: bool,
@@ -1173,6 +1199,7 @@ impl AutoscapeHost {
             preview_log: Vec::new(),
             todo_project: None,
             show_favorites_bar: true,
+            favorites_bar_new_tab_only: true,
             favorites_panel_open: false,
             open_menu: None,
             site_permission_panel: false,
@@ -1523,25 +1550,29 @@ impl AutoscapeHost {
         self.log("window", "", "close".to_string());
     }
 
-    /// 估算页签行左侧（全部页签 + `+` 按钮）占用的逻辑宽度（dip），用于无标题栏拖拽命中测试。
+    /// 估算页签行左侧（品牌图标 + 全部页签 + `+` 按钮）占用的逻辑宽度（dip），用于无标题栏拖拽命中测试。
     pub fn estimate_tab_strip_drag_left_dip(&self, narrow: bool) -> f32 {
-        let mut x = 8.0_f32; // px-2
+        // px-2 (8) + brand icon button (32) + gap-1 (4)
+        let mut x = 44.0_f32;
         for tab in &self.tabs {
             let title = tab.title();
-            let chars = if narrow {
-                title.chars().count().min(6) + if title.chars().count() > 6 { 1 } else { 0 }
+            let units: usize = if narrow {
+                let c = title.chars().count();
+                c.min(6) + if c > 6 { 1 } else { 0 }
             } else {
-                title.chars().count()
+                title
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+                    .sum::<usize>()
+                    .min(18)
             };
             let title_w: f32 = if narrow {
-                (chars as f32) * 11.0 + 16.0
+                (units as f32) * 11.0 + 16.0
             } else {
-                let cjk = title.chars().filter(|c| !c.is_ascii()).count() as f32;
-                let ascii = (chars as f32 - cjk).max(0.0);
-                cjk * 14.0 + ascii * 8.0 + 16.0
+                (units as f32) * 8.0 + 16.0
             };
             // px-1.5 (12) + gap-1 (4) + close (20) + border (2) + strip gap-1 (4)
-            x += title_w + 42.0;
+            x += title_w.min(172.0) + 42.0;
         }
         // `+` 按钮 (32) + 安全缓冲 (12)
         x + 44.0
@@ -1774,6 +1805,43 @@ impl AutoscapeHost {
 
     pub fn favorites_bar_visible(&self) -> bool {
         self.show_favorites_bar
+    }
+
+    pub fn favorites_bar_new_tab_only(&self) -> bool {
+        self.favorites_bar_new_tab_only
+    }
+
+    pub fn set_favorites_bar_new_tab_only(&mut self, only: bool) {
+        self.favorites_bar_new_tab_only = only;
+        self.settings.favorites_bar_new_tab_only = only;
+        let _ = self.settings_store.save(&self.settings);
+    }
+
+    pub fn toggle_favorites_bar_new_tab_only(&mut self) -> bool {
+        let next = !self.favorites_bar_new_tab_only;
+        self.set_favorites_bar_new_tab_only(next);
+        next
+    }
+
+    pub fn active_tab_is_new_tab(&self) -> bool {
+        let tab = self.active_tab();
+        if tab.pending.is_some() {
+            return false;
+        }
+        tab.committed.as_ref().is_none_or(|p| {
+            matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
+        })
+    }
+
+    pub fn effective_favorites_bar_visible(&self) -> bool {
+        self.show_favorites_bar && (!self.favorites_bar_new_tab_only || self.active_tab_is_new_tab())
+    }
+
+    /// PLAN-049：在新页签打开目标 URL 并立即切换过去（地址栏即时显示目标 URL，内容区显示加载中）。
+    pub fn new_tab_with_url(&mut self, url: &str) -> Result<usize, String> {
+        let new_id = self.new_tab();
+        self.navigate(url)?;
+        Ok(new_id)
     }
 
     pub fn favorites_panel_open(&self) -> bool {
@@ -6708,7 +6776,7 @@ impl AutoscapeHost {
             active_is_webview,
             permission_tab,
             narrow,
-            show_favorites_bar: self.show_favorites_bar && !self.fullscreen_active,
+            show_favorites_bar: self.effective_favorites_bar_visible() && !self.fullscreen_active,
             favorites_panel_open: self.favorites_panel_open && !self.fullscreen_active,
             open_menu: self.open_menu.is_some(),
             find_open: self.find_state.open,
@@ -6742,6 +6810,29 @@ impl AutoscapeHost {
                     generation,
                     url,
                 } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        let is_http = url.starts_with("http://") || url.starts_with("https://");
+                        if is_http {
+                            if let Some(pending) = tab.pending.as_mut() {
+                                if pending.is_webview && pending.generation == generation {
+                                    pending.target.canonical = url.clone();
+                                    if pending.target.display.trim().is_empty()
+                                        || pending.target.display.starts_with("http://")
+                                        || pending.target.display.starts_with("https://")
+                                    {
+                                        pending.target.display = url.clone();
+                                    }
+                                }
+                            } else if tab.nav_generation == generation {
+                                tab.webview_url = Some(url.clone());
+                                if let Some(committed) = tab.committed.as_mut() {
+                                    if matches!(committed.target.kind, ShellAppKind::WebView) {
+                                        committed.target.canonical = url.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.nav_log.push(NavEvent {
                         tick: self.tick_no,
                         tab: tab_id,
@@ -8014,6 +8105,7 @@ impl AutoscapeHost {
         apply_search_engine: bool,
     ) {
         self.privacy_shield.enabled = next.privacy_shield_enabled;
+        self.favorites_bar_new_tab_only = next.favorites_bar_new_tab_only;
         self.privacy_shield.https_only = if next.https_only {
             crate::privacy_shield::HttpsOnlyMode::UpgradeWithFallback
         } else {

@@ -195,6 +195,14 @@ struct SyncSnapshot {
     settings_ai: SettingsAiSyncRow,
     window_chrome: WindowChromeSyncRow,
     login_prompt: LoginPromptSyncRow,
+    loading_view: LoadingViewSyncRow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadingViewSyncRow {
+    visible: bool,
+    target_url: String,
+    label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -542,18 +550,58 @@ fn key_to_menu(key: &str) -> Option<ShellMenu> {
     }
 }
 
-fn truncate_tab_title(title: &str, pending: bool, narrow: bool) -> String {
-    let base = if narrow && title.chars().count() > 6 {
-        let prefix: String = title.chars().take(6).collect();
-        format!("{prefix}…")
+pub const MAX_TAB_TITLE_UNITS: usize = 18;
+
+/// Formats a tab title for display:
+/// - In narrow mode, preserves the legacy 6-char + `…` truncation contract.
+/// - In regular mode, limits visual width (CJK/non-ASCII = 2 units, ASCII = 1 unit)
+///   to `MAX_TAB_TITLE_UNITS`, appending literal `...` and attaching the full original
+///   title via AutoUI's `\u{EE03}<tooltip>` hint protocol when truncated.
+pub fn format_tab_display_title(title: &str, pending: bool, narrow: bool) -> String {
+    if narrow {
+        let base = if title.chars().count() > 6 {
+            let prefix: String = title.chars().take(6).collect();
+            format!("{prefix}…")
+        } else {
+            title.to_string()
+        };
+        return if pending {
+            format!("{base}…")
+        } else {
+            base
+        };
+    }
+
+    let units: usize = title
+        .chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum();
+    let suffix = if pending { "..." } else { "" };
+    let needs_trunc = units > MAX_TAB_TITLE_UNITS
+        || (pending && units + 3 > MAX_TAB_TITLE_UNITS);
+    if needs_trunc {
+        let budget = MAX_TAB_TITLE_UNITS.saturating_sub(3);
+        let mut used = 0usize;
+        let mut out = String::new();
+        for ch in title.chars() {
+            let w = if ch.is_ascii() { 1 } else { 2 };
+            if used + w > budget {
+                break;
+            }
+            out.push(ch);
+            used += w;
+        }
+        let trimmed = out.trim_end();
+        format!("{trimmed}...\u{EE03}{title}")
+    } else if !suffix.is_empty() {
+        format!("{title}{suffix}\u{EE03}{title}")
     } else {
         title.to_string()
-    };
-    if pending {
-        format!("{base}…")
-    } else {
-        base
     }
+}
+
+fn truncate_tab_title(title: &str, pending: bool, narrow: bool) -> String {
+    format_tab_display_title(title, pending, narrow)
 }
 
 fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
@@ -628,7 +676,12 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
     }
 
     let tab = host.active_tab();
-    let committed_addr = tab.committed_address().unwrap_or_default().to_string();
+    let display_addr = tab.display_address().unwrap_or_default().to_string();
+    let pending_from_empty_home = tab.pending.is_some()
+        && tab.committed.as_ref().is_none_or(|p| {
+            matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
+        });
+    let show_loading_page = pending_from_empty_home;
     let committed_is_guest = tab.committed.as_ref().is_some_and(|p| {
         matches!(p.target.kind, ShellAppKind::Node { .. })
     });
@@ -642,24 +695,31 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         .committed
         .as_ref()
         .is_some_and(|p| matches!(p.target.kind, ShellAppKind::ApeToolTab { .. }));
-    let show_outlet = has_web
-        || has_webview
-        || has_preview
-        || committed_is_guest
-        || has_ape_tool
-        || host.split_view().active;
-    let show_history = AutoscapeHost::tab_is_history(tab);
-    let show_settings = AutoscapeHost::tab_is_settings(tab);
-    let show_gallery = !show_outlet
+    let show_outlet = !show_loading_page
+        && (has_web
+            || has_webview
+            || has_preview
+            || committed_is_guest
+            || has_ape_tool
+            || host.split_view().active);
+    let show_history = !show_loading_page && AutoscapeHost::tab_is_history(tab);
+    let show_settings = !show_loading_page && AutoscapeHost::tab_is_settings(tab);
+    let show_gallery = !show_loading_page
+        && !show_outlet
         && !show_history
         && !show_settings
         && tab
             .committed
             .as_ref()
             .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Gallery));
-    let address_scheme = match tab.committed.as_ref().map(|p| &p.target.kind) {
+    let effective_kind = tab
+        .pending
+        .as_ref()
+        .map(|p| &p.target.kind)
+        .or_else(|| tab.committed.as_ref().map(|p| &p.target.kind));
+    let address_scheme = match effective_kind {
         Some(ShellAppKind::WebView) => {
-            if committed_addr.starts_with("http://") {
+            if display_addr.starts_with("http://") {
                 "http"
             } else {
                 "https"
@@ -679,7 +739,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
 
     let nav = NavSyncRow {
         active_tab: active as i32,
-        committed_addr: committed_addr.clone(),
+        committed_addr: display_addr.clone(),
         pending: tab.pending.is_some(),
         failure_text: tab
             .failure
@@ -695,7 +755,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
 
     let chrome = ChromeSyncRow {
         narrow,
-        show_bar: host.favorites_bar_visible(),
+        show_bar: host.effective_favorites_bar_visible(),
         panel_open: host.favorites_panel_open(),
         open_menu: menu_to_key(host.open_menu()),
         hover_hint: host.hover_hint().unwrap_or_default().to_string(),
@@ -708,7 +768,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         show_outlet,
         show_gallery,
         catalog_filter: filter,
-        address_fallback: committed_addr,
+        address_fallback: display_addr.clone(),
     };
 
     let recovery = match host.recovery_candidate() {
@@ -1014,6 +1074,20 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             origin: host.login_prompt_origin().to_string(),
             matched_count: host.login_prompt_matched_count() as i32,
             vault_locked: !host.vault().is_unlocked(),
+        },
+        loading_view: {
+            const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
+            let frame = SPINNER[(host.tick_no() / 2) % SPINNER.len()];
+            let dots = match (host.tick_no() / 4) % 3 {
+                0 => ".",
+                1 => "..",
+                _ => "...",
+            };
+            LoadingViewSyncRow {
+                visible: show_loading_page,
+                target_url: display_addr,
+                label: format!("{frame} 正在加载页面{dots}"),
+            }
         },
     }
 }
@@ -1719,6 +1793,18 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.login_prompt.origin.clone()),
                     AceStateValue::Int(snap.login_prompt.matched_count),
                     AceStateValue::Bool(snap.login_prompt.vault_locked),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.loading_view != snap.loading_view) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncLoadingView",
+                &[
+                    AceStateValue::Bool(snap.loading_view.visible),
+                    AceStateValue::Str(snap.loading_view.target_url.clone()),
+                    AceStateValue::Str(snap.loading_view.label.clone()),
                 ],
             )?;
         }

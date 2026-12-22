@@ -134,6 +134,8 @@ pub struct BrowserSettings {
     pub https_only: bool,
     #[serde(default = "default_true")]
     pub privacy_shield_enabled: bool,
+    #[serde(default = "default_true")]
+    pub favorites_bar_new_tab_only: bool,
     #[serde(default = "default_vault_timeout")]
     pub vault_auto_lock_secs: u64,
     #[serde(default = "default_bilingual_lang")]
@@ -175,6 +177,7 @@ impl Default for BrowserSettings {
             download_dir: String::new(),
             https_only: true,
             privacy_shield_enabled: true,
+            favorites_bar_new_tab_only: true,
             vault_auto_lock_secs: default_vault_timeout(),
             bilingual_target_lang: default_bilingual_lang(),
             notes_fp_url: default_notes_fp_url(),
@@ -195,6 +198,7 @@ pub struct RedactedBrowserSettings {
     pub download_dir: String,
     pub https_only: bool,
     pub privacy_shield_enabled: bool,
+    pub favorites_bar_new_tab_only: bool,
     pub vault_auto_lock_secs: u64,
     pub bilingual_target_lang: String,
     pub notes_fp_url: String,
@@ -230,6 +234,7 @@ impl BrowserSettings {
             download_dir: self.download_dir.clone(),
             https_only: self.https_only,
             privacy_shield_enabled: self.privacy_shield_enabled,
+            favorites_bar_new_tab_only: self.favorites_bar_new_tab_only,
             vault_auto_lock_secs: self.vault_auto_lock_secs,
             bilingual_target_lang: self.bilingual_target_lang.clone(),
             notes_fp_url: self.notes_fp_url.clone(),

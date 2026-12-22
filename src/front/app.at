@@ -205,7 +205,8 @@ widget App {
         SyncWindowChrome(bool, bool),
         LoginPromptFill,
         LoginPromptDismiss,
-        SyncLoginPrompt(bool, str, int, bool)
+        SyncLoginPrompt(bool, str, int, bool),
+        SyncLoadingView(bool, str, str)
     }
 
     bind {
@@ -377,22 +378,26 @@ widget App {
         var login_prompt_origin str = ""
         var login_prompt_matched int = 0
         var login_prompt_locked bool = true
+        var loading_view_visible bool = false
+        var loading_view_url str = ""
+        var loading_view_label str = "⠋ 正在加载页面..."
     }
 
     view {
         col (style: "relative w-full h-full rounded-lg border border-primary bg-muted text-foreground") {
             // ── Region 1: Tab strip (native title bar stays above) ──
             row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
+                button "compassAutoScape" { onclick: .OpenAddress("app://auto.gallery/"), style: "h-8 w-8 p-0 rounded-md bg-transparent text-primary hover:bg-background" }
                 for tab in .tabs {
                     if tab.active {
-                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md bg-indigo-100 dark:bg-indigo-900") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 px-1.5 rounded bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-50 dark:hover:bg-indigo-800" }
-                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-200 dark:hover:bg-indigo-800" }
+                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-indigo-100 dark:bg-indigo-900") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 max-w-[172px] px-1.5 truncate rounded bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50 hover:bg-indigo-50 dark:hover:bg-indigo-800" }
+                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-indigo-200 dark:hover:bg-indigo-800" }
                         }
                     } else {
-                        row (style: "h-8 px-1.5 gap-1 items-center rounded-md bg-transparent") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 px-1.5 rounded bg-transparent text-sm text-muted-foreground hover:bg-background hover:text-foreground" }
-                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
+                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-transparent") {
+                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-6 max-w-[172px] px-1.5 truncate rounded bg-transparent text-sm text-muted-foreground hover:bg-background hover:text-foreground" }
+                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
                         }
                     }
                 }
@@ -616,7 +621,7 @@ widget App {
                             button "重试" { onclick: .RetryFailed, style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-sm hover:bg-primary/90" }
                         }
                     }
-                    if .pending {
+                    if .pending && !.loading_view_visible {
                         row (style: "w-full px-3 py-2 items-center bg-background border-b") {
                             text "加载中…" { style: "text-sm text-muted-foreground" }
                         }
@@ -938,6 +943,12 @@ widget App {
                                     style: "w-full h-8 px-2 rounded border bg-background text-xs"
                                 }
                             }
+                        }
+                    } else if .loading_view_visible {
+                        col (style: "flex-1 w-full h-full items-center justify-center p-8 gap-3 bg-background") {
+                            text .loading_view_label { style: "text-base font-semibold text-primary" }
+                            text .loading_view_url { style: "text-sm text-muted-foreground break-all" }
+                            button "停止加载" { onclick: .Stop, style: "px-3 py-1.5 rounded-md border bg-card text-xs text-foreground hover:bg-accent" }
                         }
                     } else if .show_outlet {
                         outlet
@@ -2341,6 +2352,11 @@ widget App {
             .login_prompt_origin = origin
             .login_prompt_matched = matched
             .login_prompt_locked = locked
+        }
+        .SyncLoadingView(visible bool, target_url str, label str) -> {
+            .loading_view_visible = visible
+            .loading_view_url = target_url
+            .loading_view_label = label
         }
     }
 }

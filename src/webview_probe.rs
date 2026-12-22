@@ -862,7 +862,83 @@ unsafe extern "system" fn frameless_wndproc(
     }
 }
 
+const AUTOSCAPE_ICO_BYTES: &[u8] = include_bytes!("../assets/autoscape.ico");
+
+fn create_hicon_from_ico(ico: &[u8], desired_px: i32) -> *mut core::ffi::c_void {
+    if ico.len() < 6 {
+        return core::ptr::null_mut();
+    }
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+    if count == 0 || ico.len() < 6 + count * 16 {
+        return core::ptr::null_mut();
+    }
+    let mut best: Option<(i32, usize, usize)> = None;
+    for i in 0..count {
+        let base = 6 + i * 16;
+        let w = if ico[base] == 0 { 256 } else { ico[base] as i32 };
+        let size = u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]]) as usize;
+        let off = u32::from_le_bytes([ico[base + 12], ico[base + 13], ico[base + 14], ico[base + 15]]) as usize;
+        if off.saturating_add(size) > ico.len() || size == 0 {
+            continue;
+        }
+        let score = (w - desired_px).abs();
+        if best.is_none_or(|(bs, _, _)| score < bs) {
+            best = Some((score, off, size));
+        }
+    }
+    let Some((_, off, size)) = best else {
+        return core::ptr::null_mut();
+    };
+    extern "system" {
+        fn CreateIconFromResourceEx(
+            presbits: *const u8,
+            dw_res_size: u32,
+            f_icon: i32,
+            dw_ver: u32,
+            cx_desired: i32,
+            cy_desired: i32,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
+    }
+    unsafe {
+        CreateIconFromResourceEx(
+            ico.as_ptr().add(off),
+            size as u32,
+            1,
+            0x0003_0000,
+            desired_px,
+            desired_px,
+            0,
+        )
+    }
+}
+
+fn apply_window_icon(hwnd: HWND) {
+    extern "system" {
+        fn SendMessageW(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    let big = create_hicon_from_ico(AUTOSCAPE_ICO_BYTES, 32);
+    let small = create_hicon_from_ico(AUTOSCAPE_ICO_BYTES, 16);
+    unsafe {
+        if !big.is_null() {
+            SendMessageW(hwnd.0, WM_SETICON, ICON_BIG, big as isize);
+        }
+        if !small.is_null() {
+            SendMessageW(hwnd.0, WM_SETICON, ICON_SMALL, small as isize);
+        }
+    }
+}
+
 fn ensure_frameless_titlebar(hwnd: HWND, desktop_mode: bool) {
+    apply_window_icon(hwnd);
     if desktop_mode {
         return;
     }

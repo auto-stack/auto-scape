@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! AutoScape 原生浏览器应用：单真实宿主窗口
 //! （标题 AutoScape）承载七区 + guest AutoFrame。应用身份走冻结登记表
 //! （`app://auto.demo.counter/` / `app://auto.demo.clock/` /
@@ -41,7 +42,36 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    let wants_console = std::env::args().skip(1).any(|arg| {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(f, _)| f);
+        matches!(
+            flag,
+            "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "--mcp-port"
+                | "--remote-debugging-port"
+                | "--prep-only"
+                | "--evidence"
+        )
+    });
+    if wants_console {
+        extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
     if std::env::args().skip(1).any(|arg| arg == "--ape-ext-host") {
         if let Err(err) = auto_scape::ape_ext_host::run_ape_ext_host_stdio() {
             eprintln!("auto-scape --ape-ext-host: {err}");
