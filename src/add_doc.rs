@@ -145,6 +145,7 @@ impl AddDocWorker {
                         result,
                     });
                     worker_in_flight.store(0, Ordering::Release);
+                    auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
                 }
             })
             .expect("autoscape add-doc worker thread");

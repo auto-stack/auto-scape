@@ -16,7 +16,7 @@ use crate::browser_shell::{
 };
 use ace_av::age_component::LegacyWidgetAlias;
 use ace_av::age_package::{WidgetElement, WidgetEvent, WidgetViewItem};
-use ace_core::source::age_package::compile_age_package_widget_runtime;
+use ace_core::source::age_package::{compile_age_package_widget_runtime_lazy, WidgetLazyMode};
 use ace_core::source::packages::{PackageModuleInput, PACKAGES_CAPABILITY};
 use auto_ui_runtime::ui::ace_node_desktop::{
     current_session, selected_package_view, NodeDesktopMsg,
@@ -502,11 +502,17 @@ fn package_units() -> Vec<PackageModuleInput> {
 }
 
 fn extract_shortcuts(units: &[PackageModuleInput]) -> Result<BTreeMap<String, String>, String> {
-    let compiled = compile_age_package_widget_runtime(
+    // Shortcut metadata lives in `description`; lazy compilation yields the exact same
+    // bind/message tables without eagerly compiling every handler body.
+    let compiled = compile_age_package_widget_runtime_lazy(
         units,
         "app::main",
         LegacyWidgetAlias::Accept,
-        &[PACKAGES_CAPABILITY.into()],
+        &[
+            PACKAGES_CAPABILITY.into(),
+            "av.text.scan/1".to_string(),
+        ],
+        &WidgetLazyMode::LazyStartup,
     )
     .map_err(|diags| {
         diags
@@ -1177,10 +1183,9 @@ fn state_str(states: &[(String, AceStateValue)], name: &str) -> String {
 
 impl AutoShellRuntime {
     pub fn new() -> Result<Self, String> {
-        // Both `extract_shortcuts` and `PackageStateEngine::new` compile the same
-        // static embedded `.at` sources independently. Cache the extracted bind
-        // map once per process and overlap the first extraction with engine
-        // compilation so startup pays one compile pass instead of two serially.
+        // Both paths compile the static embedded `.at` sources in LazyStartup mode.
+        // Cache the extracted bind map once per process and overlap lazy metadata
+        // extraction with lazy engine construction to keep startup cheap.
         static SHORTCUTS_CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
         let units = package_units();
         let (shortcuts, engine_res) = if let Some(cached) = SHORTCUTS_CACHE.get() {
@@ -3267,7 +3272,11 @@ impl Component for AutoscapeAutoWindow {
     }
 
     fn tick_interval_ms(&self) -> Option<u32> {
-        Some(20)
+        let override_ms = auto_ui_runtime::ui::ace_node_desktop::tick_interval_override_ms();
+        Some(
+            with_shell_host(|host| host.shell_tick_interval_ms(override_ms))
+                .unwrap_or(crate::browser_shell::SHELL_TICK_IDLE_MS),
+        )
     }
 
     /// Requests for the desktop bus, such as "open AutoGet", leave through
@@ -3397,4 +3406,23 @@ pub fn collect_frame_texts(items: &[WidgetViewItem], out: &mut Vec<String>) {
 
 pub fn shell_input_id_for_test() -> String {
     address_input_id()
+}
+
+
+#[cfg(test)]
+mod shortcut_lazy_tests {
+    use super::*;
+
+    #[test]
+    fn p058_shortcuts_extracted_with_lazy_compile_match_bindings() {
+        let map = extract_shortcuts(&package_units()).expect("shortcut extraction");
+        assert!(map.len() >= 20, "expected shortcuts from app.at, got {}", map.len());
+        assert_eq!(map.get("Ctrl+L").map(String::as_str), Some("FocusAddress"));
+        assert_eq!(map.get("Ctrl+T").map(String::as_str), Some("NewTab"));
+        assert_eq!(map.get("Ctrl+N").map(String::as_str), Some("NewWindow"));
+        for (k, v) in &map {
+            assert!(!k.is_empty() && !k.contains(':'));
+            assert!(!v.is_empty());
+        }
+    }
 }

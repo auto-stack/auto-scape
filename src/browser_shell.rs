@@ -606,6 +606,10 @@ pub enum NavMode {
 }
 
 /// 进行中的导航（每页签至多一个；generation 不匹配即整票失效）。
+pub const SHELL_TICK_FAST_MS: u32 = 20;
+pub const SHELL_TICK_IDLE_MS: u32 = 200;
+pub const SHELL_TICK_CLOCK_MS: u32 = 100;
+
 pub struct PendingNav {
     pub generation: u64,
     pub target: ResolvedTarget,
@@ -1825,6 +1829,28 @@ impl AutoscapeHost {
     pub fn web_in_flight(&self) -> usize {
         self.web_worker.as_ref().map_or(0, |w| w.in_flight())
             + self.add_worker.as_ref().map_or(0, |w| w.in_flight())
+    }
+
+    pub fn shell_tick_interval_ms(&self, override_ms: Option<u32>) -> u32 {
+        if let Some(ms) = override_ms.filter(|ms| *ms > 0) {
+            return ms;
+        }
+        #[cfg(windows)]
+        let wv_busy = crate::webview_probe::webview_probe_has_pending_work();
+        #[cfg(not(windows))]
+        let wv_busy = false;
+        #[cfg(windows)]
+        let wv_cmd_busy = !self.webview_commands.is_empty();
+        #[cfg(not(windows))]
+        let wv_cmd_busy = false;
+        let nav_pending = self.tabs.iter().any(|t| t.pending.is_some());
+        if nav_pending || self.web_in_flight() > 0 || wv_cmd_busy || wv_busy || !self.script_done() {
+            return SHELL_TICK_FAST_MS;
+        }
+        if self.sessions.clock_wake().is_some() {
+            return SHELL_TICK_CLOCK_MS;
+        }
+        SHELL_TICK_IDLE_MS
     }
 
     // ----- 观察面 -----
@@ -6367,6 +6393,7 @@ impl AutoscapeHost {
     pub fn install_script(&mut self, script: Vec<(usize, ShellAction)>) {
         self.script = script;
         self.script_cursor_tick = 0;
+        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
     }
 
     fn wait_action_satisfied(&self, action: &ShellAction) -> bool {
@@ -8066,6 +8093,7 @@ impl AutoscapeHost {
     /// 请求脚本收口关窗（观察线程只置位；真实清理只在窗口 tick 主线程）。
     pub fn request_shutdown(&mut self) {
         self.shutdown_requested = true;
+        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
     }
 
     /// 收口清理是否已完成（观察线程据此写终态证据并退出）。
@@ -10033,5 +10061,75 @@ mod plan057_xthread_tests {
         let secs = started.elapsed().as_secs_f64();
         eprintln!("p057_v06_cross_thread_evidence_ondemand_and_close_clean_state elapsed: {secs:.3}s");
         assert!(secs <= 10.0);
+    }
+}
+
+
+#[cfg(test)]
+mod idle_tick_tests {
+    use super::*;
+
+    #[test]
+    fn p058_idle_tick_adaptive_interval_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = resolve_fixture_root().expect("fixture root");
+        let mut host = AutoscapeHost::with_roots(fixture, tmp.path().join("cfg"));
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+        assert_eq!(host.shell_tick_interval_ms(Some(55)), 55);
+        assert_eq!(host.shell_tick_interval_ms(Some(0)), SHELL_TICK_IDLE_MS);
+
+        host.install_script(vec![(50, ShellAction::SelectTab(0))]);
+        assert!(!host.script_done());
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_FAST_MS);
+        host.install_script(Vec::new());
+        assert!(host.script_done());
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+
+        let target = host.tabs[0].committed.as_ref().unwrap().target.clone();
+        host.tabs[0].pending = Some(PendingNav {
+            generation: 1,
+            target,
+            mode: NavMode::New,
+            target_cursor: None,
+            ticket: None,
+            web: None,
+            is_webview: true,
+            webview_streaming: false,
+            visit: false,
+        });
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_FAST_MS);
+        host.tabs[0].pending = None;
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+
+        #[cfg(windows)]
+        {
+            host.webview_commands.push(crate::webview_probe::WebViewCommand::CancelSitePermissions { tab_id: host.tabs[0].id });
+            assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_FAST_MS);
+            host.webview_commands.clear();
+            assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn p058_clock_active_and_hidden_tick_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fixture = resolve_fixture_root().expect("fixture root");
+        let mut host = AutoscapeHost::with_roots(fixture, tmp.path().join("cfg"));
+        host.navigate("app://auto.demo.clock/").expect("open clock");
+        for _ in 0..30 {
+            host.step();
+            if host.session_host().clock_wake().is_some() && !host.active_tab().pending.is_some() {
+                break;
+            }
+        }
+        assert!(host.session_host().clock_wake().is_some(), "clock should be active after open");
+        assert!(!host.tabs.iter().any(|t| t.pending.is_some()), "clock committed before interval check");
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_CLOCK_MS);
+
+        host.sessions.deselect().expect("deselect clock");
+        assert!(host.session_host().clock_wake().is_none());
+        assert_eq!(host.shell_tick_interval_ms(None), SHELL_TICK_IDLE_MS);
+        let _ = host.close_all();
     }
 }

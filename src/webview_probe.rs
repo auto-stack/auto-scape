@@ -902,6 +902,13 @@ thread_local! {
     static PROBE: RefCell<Option<ProbeState>> = const { RefCell::new(None) };
 }
 
+macro_rules! push_probe_outcome {
+    ($state:ident, $outcome:expr $(,)?) => {{
+        $state.outcomes.push_back($outcome);
+        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+    }};
+}
+
 fn with_probe<R>(f: impl FnOnce(&mut ProbeState) -> R) -> Option<R> {
     PROBE.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -1452,7 +1459,7 @@ fn fail_all_pending_tabs(state: &mut ProbeState, msg: &str, status_code: i32) {
             "web_error_status": status_code,
             "message": msg,
         }));
-        state.outcomes.push_back(WebViewOutcome::Failed {
+        push_probe_outcome!(state, WebViewOutcome::Failed {
             tab_id,
             generation,
             url,
@@ -1727,7 +1734,7 @@ fn handle_browser_process_exited(env_gen: u64, pid: u32, kind: i32, source: &str
             "kind": kind,
             "affected_tab_ids": affected_tab_ids,
         }));
-        state.outcomes.push_back(WebViewOutcome::BrowserProcessExited {
+        push_probe_outcome!(state, WebViewOutcome::BrowserProcessExited {
             env_generation: env_gen,
             affected_tab_ids,
             process_id: pid,
@@ -1978,7 +1985,7 @@ fn drive_pending_controllers() {
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     tab.controller_pending = false;
                     if let Some(url) = tab.pending_url.take() {
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation: tab.generation,
                             url,
@@ -2142,7 +2149,7 @@ fn on_controller_created(
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     tab.controller_pending = false;
                     if let Some(url) = tab.pending_url.take() {
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation: tab.generation,
                             url,
@@ -2169,7 +2176,7 @@ fn on_controller_created(
             with_probe(|state| {
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     if let Some(url) = tab.pending_url.take() {
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation: tab.generation,
                             url,
@@ -2209,7 +2216,7 @@ fn attach_ready_controller(
             with_probe(|state| {
                 if let Some(tab) = state.tabs.get_mut(&tab_id) {
                     if let Some(url) = tab.pending_url.take() {
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation: tab.generation,
                             url,
@@ -2279,7 +2286,7 @@ fn on_permission_profile_ready(
             failed_controller = state.com_tabs.remove(&tab_id);
             state.apply_cache.remove(tab_id);
             if let Some(url) = tab.pending_url.take() {
-                state.outcomes.push_back(WebViewOutcome::Failed {
+                push_probe_outcome!(state, WebViewOutcome::Failed {
                     tab_id,
                     generation: tab.generation,
                     url,
@@ -2309,7 +2316,7 @@ fn on_permission_profile_ready(
                     if let Some(tab) = state.tabs.get_mut(&tab_id) {
                         let generation = tab.generation;
                         tab.pending_url = None;
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation,
                             url,
@@ -2383,7 +2390,7 @@ unsafe fn configure_security_and_handlers(
                         "host_objects_allowed": false,
                         "web_message_enabled": false,
                     }));
-                    state.outcomes.push_back(WebViewOutcome::SchemeBlocked {
+                    push_probe_outcome!(state, WebViewOutcome::SchemeBlocked {
                         tab_id,
                         generation,
                         uri,
@@ -2456,7 +2463,7 @@ unsafe fn configure_security_and_handlers(
                     "generation": tab.generation,
                     "url": url,
                 }));
-                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                push_probe_outcome!(state, WebViewOutcome::StateUpdated {
                     tab_id,
                     url: Some(url),
                     title: None,
@@ -2493,7 +2500,7 @@ unsafe fn configure_security_and_handlers(
                     "generation": tab.generation,
                     "title": title,
                 }));
-                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                push_probe_outcome!(state, WebViewOutcome::StateUpdated {
                     tab_id,
                     url: None,
                     title: Some(title),
@@ -2535,7 +2542,7 @@ unsafe fn configure_security_and_handlers(
                     "can_go_back": can_go_back,
                     "can_go_forward": can_go_forward,
                 }));
-                state.outcomes.push_back(WebViewOutcome::StateUpdated {
+                push_probe_outcome!(state, WebViewOutcome::StateUpdated {
                     tab_id,
                     url: None,
                     title: None,
@@ -2570,7 +2577,7 @@ unsafe fn configure_security_and_handlers(
                     "tab_id": tab_id,
                     "fullscreen": fullscreen,
                 }));
-                state.outcomes.push_back(WebViewOutcome::FullScreenChanged {
+                push_probe_outcome!(state, WebViewOutcome::FullScreenChanged {
                     tab_id,
                     fullscreen,
                 });
@@ -2612,7 +2619,7 @@ unsafe fn configure_security_and_handlers(
                     "generation": generation,
                     "url": url,
                 }));
-                state.outcomes.push_back(WebViewOutcome::ContentLoading {
+                push_probe_outcome!(state, WebViewOutcome::ContentLoading {
                     tab_id,
                     generation,
                     url,
@@ -2786,7 +2793,7 @@ unsafe fn configure_security_and_handlers(
                                             "error": serde_json::Value::Null,
                                         }));
                                         stop_wv = wv_opt.clone();
-                                        state.outcomes.push_back(
+                                        push_probe_outcome!(state, 
                                             WebViewOutcome::AutoDownHandoff {
                                                 tab_id,
                                                 generation,
@@ -2822,7 +2829,7 @@ unsafe fn configure_security_and_handlers(
                                             "web_error_status": 0,
                                             "message": err_msg,
                                         }));
-                                        state.outcomes.push_back(WebViewOutcome::Failed {
+                                        push_probe_outcome!(state, WebViewOutcome::Failed {
                                             tab_id,
                                             generation,
                                             url: url_clone,
@@ -2938,7 +2945,7 @@ unsafe fn configure_security_and_handlers(
                         "can_go_back": can_go_back,
                         "can_go_forward": can_go_forward,
                     }));
-                    state.outcomes.push_back(WebViewOutcome::Committed {
+                    push_probe_outcome!(state, WebViewOutcome::Committed {
                         tab_id,
                         generation,
                         url,
@@ -2977,7 +2984,7 @@ unsafe fn configure_security_and_handlers(
                             "web_error_name": err_name,
                             "message": msg,
                         }));
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation,
                             url: failed_url,
@@ -3023,7 +3030,7 @@ unsafe fn configure_security_and_handlers(
                                     .unwrap_or(&fallback_origin)
                                     .to_string();
                                 with_probe(|state| {
-                                    state.outcomes.push_back(WebViewOutcome::LoginFormDetected {
+                                    push_probe_outcome!(state, WebViewOutcome::LoginFormDetected {
                                         tab_id,
                                         origin,
                                         password_inputs: pw,
@@ -3066,7 +3073,7 @@ unsafe fn configure_security_and_handlers(
                         "uri": uri,
                         "handled_as": "new_tab",
                     }));
-                    state.outcomes.push_back(WebViewOutcome::OpenNewTab {
+                    push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
                         opener_tab_id: tab_id,
                         url: uri,
                     });
@@ -3083,7 +3090,7 @@ unsafe fn configure_security_and_handlers(
                         "host_objects_allowed": false,
                         "web_message_enabled": false,
                     }));
-                    state.outcomes.push_back(WebViewOutcome::SchemeBlocked {
+                    push_probe_outcome!(state, WebViewOutcome::SchemeBlocked {
                         tab_id,
                         generation,
                         uri,
@@ -3173,7 +3180,7 @@ unsafe fn configure_security_and_handlers(
                                         "generation": generation,
                                         "uri": url,
                                     }));
-                                    state.outcomes.push_back(WebViewOutcome::OpenNewTab {
+                                    push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
                                         opener_tab_id: tab_id,
                                         url,
                                     });
@@ -3244,7 +3251,7 @@ unsafe fn configure_security_and_handlers(
                                             "action": action,
                                             "selection_len": sel.len(),
                                         }));
-                                        state.outcomes.push_back(
+                                        push_probe_outcome!(state, 
                                             WebViewOutcome::ContextSelectionAction {
                                                 tab_id,
                                                 action,
@@ -3517,7 +3524,7 @@ unsafe fn configure_security_and_handlers(
                     "kind": kind.0,
                     "environment_retired": env_retired,
                 }));
-                state.outcomes.push_back(WebViewOutcome::ProcessFailed {
+                push_probe_outcome!(state, WebViewOutcome::ProcessFailed {
                     tab_id,
                     env_generation: env_gen,
                     controller_generation: ctrl_gen,
@@ -3563,7 +3570,7 @@ unsafe fn configure_security_and_handlers(
                 let _ = wv.IsDocumentPlayingAudio(&mut playing);
                 let _ = wv.IsMuted(&mut muted);
                 with_probe(|state| {
-                    state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                    push_probe_outcome!(state, WebViewOutcome::AudioStateChanged {
                         tab_id,
                         playing_audio: playing.as_bool(),
                         muted: muted.as_bool(),
@@ -3583,7 +3590,7 @@ unsafe fn configure_security_and_handlers(
                 let _ = wv.IsDocumentPlayingAudio(&mut playing);
                 let _ = wv.IsMuted(&mut muted);
                 with_probe(|state| {
-                    state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                    push_probe_outcome!(state, WebViewOutcome::AudioStateChanged {
                         tab_id,
                         playing_audio: playing.as_bool(),
                         muted: muted.as_bool(),
@@ -4298,6 +4305,7 @@ fn drive_pending_evals() {
             with_probe(|st| {
                 st.report.script_results.insert(key_clone.clone(), res_val);
             });
+            auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
             Ok(())
         }));
         if let Err(err) = unsafe { wv.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler) }
@@ -4476,7 +4484,7 @@ pub fn sync_on_ui_thread(
                             "web_error_status": 0,
                             "message": msg,
                         }));
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation,
                             url,
@@ -4496,7 +4504,7 @@ pub fn sync_on_ui_thread(
                             "web_error_status": 0,
                             "message": msg,
                         }));
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation,
                             url,
@@ -4506,7 +4514,7 @@ pub fn sync_on_ui_thread(
                         continue;
                     }
 
-                    state.outcomes.push_back(WebViewOutcome::Started {
+                    push_probe_outcome!(state, WebViewOutcome::Started {
                         tab_id,
                         generation,
                         url: url.clone(),
@@ -4797,7 +4805,7 @@ pub fn sync_on_ui_thread(
                             webview: com.webview.clone(),
                         });
                     } else {
-                        state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                        push_probe_outcome!(state, WebViewOutcome::CdpResponse {
                             request_id,
                             tab_id,
                             ok: false,
@@ -4870,7 +4878,7 @@ pub fn sync_on_ui_thread(
                         if let Some(t) = state.tabs.get_mut(&tab_id) {
                             t.pending_url = None;
                         }
-                        state.outcomes.push_back(WebViewOutcome::Failed {
+                        push_probe_outcome!(state, WebViewOutcome::Failed {
                             tab_id,
                             generation,
                             url,
@@ -4955,7 +4963,7 @@ pub fn sync_on_ui_thread(
                             (0, false)
                         };
                         with_probe(|state| {
-                            state.outcomes.push_back(WebViewOutcome::FindResult {
+                            push_probe_outcome!(state, WebViewOutcome::FindResult {
                                 tab_id,
                                 query: fallback_query.clone(),
                                 total_matches,
@@ -4979,7 +4987,7 @@ pub fn sync_on_ui_thread(
                 }
                 let Ok(wv7) = webview.cast::<ICoreWebView2_7>() else {
                     with_probe(|state| {
-                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                        push_probe_outcome!(state, WebViewOutcome::PdfExported {
                             tab_id,
                             path: output_path,
                             ok: false,
@@ -5000,7 +5008,7 @@ pub fn sync_on_ui_thread(
                             .unwrap_or_else(|| "PrintToPdf returned false".to_string())
                     };
                     with_probe(|state| {
-                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                        push_probe_outcome!(state, WebViewOutcome::PdfExported {
                             tab_id,
                             path: path_cb.clone(),
                             ok,
@@ -5013,7 +5021,7 @@ pub fn sync_on_ui_thread(
                     wv7.PrintToPdf(PCWSTR::from_raw(hpath.as_ptr()), None, &handler)
                 } {
                     with_probe(|state| {
-                        state.outcomes.push_back(WebViewOutcome::PdfExported {
+                        push_probe_outcome!(state, WebViewOutcome::PdfExported {
                             tab_id,
                             path: output_path,
                             ok: false,
@@ -5032,7 +5040,7 @@ pub fn sync_on_ui_thread(
                     let mut playing = BOOL::default();
                     let _ = unsafe { wv8.IsDocumentPlayingAudio(&mut playing) };
                     with_probe(|state| {
-                        state.outcomes.push_back(WebViewOutcome::AudioStateChanged {
+                        push_probe_outcome!(state, WebViewOutcome::AudioStateChanged {
                             tab_id,
                             playing_audio: playing.as_bool(),
                             muted,
@@ -5063,7 +5071,7 @@ pub fn sync_on_ui_thread(
                                     .unwrap_or("")
                                     .to_string();
                                 with_probe(|state| {
-                                    state.outcomes.push_back(WebViewOutcome::ReaderExtracted {
+                                    push_probe_outcome!(state, WebViewOutcome::ReaderExtracted {
                                         tab_id,
                                         title,
                                         url,
@@ -5093,7 +5101,7 @@ pub fn sync_on_ui_thread(
                         let ok = err.is_ok();
                         let error = err.err().map(|e| e.to_string()).unwrap_or_default();
                         with_probe(|state| {
-                            state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                            push_probe_outcome!(state, WebViewOutcome::CdpResponse {
                                 request_id,
                                 tab_id,
                                 ok,
@@ -5112,7 +5120,7 @@ pub fn sync_on_ui_thread(
                     )
                 } {
                     with_probe(|state| {
-                        state.outcomes.push_back(WebViewOutcome::CdpResponse {
+                        push_probe_outcome!(state, WebViewOutcome::CdpResponse {
                             request_id,
                             tab_id,
                             ok: false,
@@ -5238,7 +5246,7 @@ pub fn sync_on_ui_thread(
             }
             None => {
                 with_probe(|state| {
-                state.outcomes.push_back(WebViewOutcome::BrowsingDataReport(
+                push_probe_outcome!(state, WebViewOutcome::BrowsingDataReport(
                     crate::browsing_data::ClearReport {
                         id: request.id,
                         scope: request.scope.clone(),
@@ -5265,10 +5273,10 @@ pub fn sync_on_ui_thread(
     with_probe(|state| {
         trim_report_logs(&mut state.report);
         if let Some(prompt) = state.permissions.project() {
-            state.outcomes.push_back(WebViewOutcome::SitePermissionPrompt(prompt));
+            push_probe_outcome!(state, WebViewOutcome::SitePermissionPrompt(prompt));
         }
         if let Some(report) = state.browsing_data.take_new_report() {
-            state.outcomes.push_back(WebViewOutcome::BrowsingDataReport(report));
+            push_probe_outcome!(state, WebViewOutcome::BrowsingDataReport(report));
         }
         let mut out = Vec::with_capacity(state.outcomes.len());
         while let Some(ev) = state.outcomes.pop_front() {
@@ -5363,6 +5371,20 @@ pub fn close_all_on_ui_thread() {
 #[cfg(test)]
 fn bump_probe_snapshot_builds_for_test() {
     PROBE_SNAPSHOT_BUILDS.with(|c| c.set(c.get() + 1));
+}
+
+pub fn webview_probe_has_pending_work() -> bool {
+    with_probe(|s| {
+        !s.outcomes.is_empty()
+            || s.env_creating
+            || s.spare_creating
+            || !s.pending_evals.is_empty()
+            || s.com_tabs.values().any(|c| !c.permissions_ready)
+            || s.tabs.values().any(|t| {
+                !t.closed && (t.controller_pending || t.pending_url.is_some())
+            })
+    })
+    .unwrap_or(false)
 }
 
 pub fn script_result_exists(key: &str) -> bool {
@@ -5555,6 +5577,23 @@ mod plan057_unit_tests {
         }
         assert_eq!(v[0]["idx"].as_u64(), Some((total - expected_len) as u64), "oldest kept idx");
         assert_eq!(v[v.len() - 1]["idx"].as_u64(), Some((total - 1) as u64), "newest idx");
+    }
+
+    #[test]
+    fn p058_webview_outcome_push_emits_backend_wake_and_pending_flag() {
+        ensure_probe(&WebViewProbeOptions::default());
+        with_probe(|s| s.outcomes.clear());
+        assert!(!webview_probe_has_pending_work(), "no outcomes/tabs/env pending initially in this unit state");
+        let before_wakes = auto_ui_runtime::ui::ace_node_desktop::backend_wake_count();
+        with_probe(|state| {
+            push_probe_outcome!(state, WebViewOutcome::FullScreenChanged { tab_id: 99, fullscreen: false });
+        });
+        let after_wakes = auto_ui_runtime::ui::ace_node_desktop::backend_wake_count();
+        assert_eq!(after_wakes, before_wakes + 1, "every outcome push must emit one backend completion wake");
+        assert!(webview_probe_has_pending_work(), "non-empty outcomes queue means pending work");
+        with_probe(|s| s.outcomes.clear());
+        assert!(!webview_probe_has_pending_work(), "drained queue clears pending flag");
+        PROBE.with(|cell| *cell.borrow_mut() = None);
     }
 
     #[test]
