@@ -1,6 +1,6 @@
 # AutoScape 扩展体系（APE 宿主）与双内核 DevTools 设计
 
-> **日期**：2026-12-04 · **状态**：设计基线（待 AutoScape 仓单独立项实施）
+> **日期**：2026-12-04 · **状态**：Phase 1–4 已交付（PLAN-021..PLAN-024 全部归档合入 main）；AV 断点与步进等后续增量见 [ASE 路线 §4.6](../strategy/ase-m0-delivery-roadmap.md#46-现有设计的剩余范围)
 > **ASE 关联**：[Design 31](../31-autoscape-autoweb.md) · [AutoScape 浏览器外壳](browser-shell.md) · [AutoWeb 访问协议](autoweb-service-protocol.md) · [ASE 实施路线](../strategy/ase-m0-delivery-roadmap.md) · [PLAN-020 代理可行性](../../plans/archived/020-browser-proxy-feasibility.md) · [PLAN-021 APE Phase 1](../../plans/archived/021-autoscape-ape-host-phase1.md) · [PLAN-007 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md)
 > **APE 上游指针**：[Design 70 · Auto Plugin Engine (APE)](../../../../auto-lang/docs/design/70-auto-plugin-engine.md) · [APE 交付路线图](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md) · [APE 宿主规范](../../../../auto-lang/docs/specs/ace-migration/ape-host.md) · [PLAN-1227 APE 产品级最后一公里闭环](../../../../auto-lang/docs/plans/archive/1227-ape-product-last-mile-e2e.md)
 

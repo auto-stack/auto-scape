@@ -1,6 +1,6 @@
 # 32 — AutoScape 日用浏览体验与 AI / Headless 演进设计
 
-> **日期**：2026-12-20 · **状态**：已立项实施（PLAN-025..PLAN-031）
+> **日期**：2026-12-20 · **状态**：已完成（PLAN-025..PLAN-031 全部交付、合入 main 并归档）
 > **关联**：[Design 31 · AutoScape / AutoWeb](../31-autoscape-autoweb.md) · [扩展体系与 DevTools 设计](extensions-and-devtools.md) · [浏览器外壳](browser-shell.md) · [AutoWeb 访问协议](autoweb-service-protocol.md) · [ASE 交付路线](../strategy/ase-m0-delivery-roadmap.md)
 
 ---

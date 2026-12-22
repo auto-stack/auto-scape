@@ -1,5 +1,6 @@
 # ASE M0：AutoScape 最小原型实施路线
 
+> 2026-12-22 · r37 · **PLAN-053 ~ PLAN-057 全部完成并归档，空闲 tick 与快捷键懒编译优化合入 `main`**：补登 053（状态栏溢出/失败 URL 保留/本地代理协议自动识别）、054（统一设置页 Chrome 化与默认 SOCKS5 `127.0.0.1:10808`）、055（页签整体 pill 悬停高亮）、056（WebView2 流式渐进加载：ContentLoading 即揭示、控制器预热与 `audit_profile` 缓存、精准 `WebResourceRequested` 过滤与主题背景色）、057（GUI 线程证据快照去每拍化、Bounds/Visibility 变化下发与 Zoom 去重）；另合入自适应 ShellTick（事件驱动唤醒 + 空闲降频）与快捷键提取懒编译（`417fead`、`2cfbdda`）。同步修正 §4.5 的 017/018、OS-082 身份核验过期状态与归档链接、1138/075 归档链接，并在 §4.9 登记未立项增量与新发现的性能/测试技术债。
 > 2026-12-22 · r36 · **PLAN-052 已完成并合入 `main`**：修复 WebView2 运行时切换代理的 `0x8007139F` 同 UDF 锁竞态与自动重载、SOCKS5 下补充 `--disable-quic` 与远端 DNS `--host-resolver-rules`、支持 `http://`/`socks5://` 前缀容错并自动同步 ZeroOmega `"proxy"` 端口。
 > 2026-12-22 · r35 · **Design 36（PLAN-049~051）全部完成并合入 `main`**：日用体验打磨（无黑框 GUI 子系统、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态）、内建极简代理（`https=socks5://host:port` + 总开关 + `proxy_manage`），以及基于 `ape.plugin/v2` + `browser.proxy` 的官方 **ZeroOmega APE 插件**（`plugins/zero-omega/`，7 类情景模式、6 类匹配条件、AutoProxy/Base64 RuleList、URL 匹配测试器、标准 `.bak` 导入导出、`zero_omega_manage` MCP 工具，总计 53 工具，0 warnings；顺手修复 `has_capability` 未校验 `is_authorized` 的撤权漏洞）。
 > 2026-12-22 · r34 · **PLAN-049 & PLAN-050 已完成并合入 `main`**：完成 GUI 子系统无黑框、多分辨率图标、页签截断 `...` + hint、收藏栏仅新标签页显示、实时 URL 与动态加载态（PLAN-049），以及完整内建代理（`ProtocolMap` `https=socks5://host:port`、总开关记忆与状态栏快捷切换、`reqwest` 代理 URL 导出、`proxy_manage` MCP 工具，总计 52 工具，0 warnings）。
@@ -9,7 +10,7 @@
 > 2026-12-21 · r30 · **PLAN-046 已完成并合入 `main`**：统一设置页（`app://auto.settings/`、`Ctrl+,`、状态栏 `⚙`）、`settings.json` 持久化（脱敏视图零 API Key 泄漏）、真实 OpenAI 兼容模型接入 Copilot 与双语翻译（失败平滑回退离线）、命令行 URL 启动参数（`--startup-url` / 位置 URL）与 `settings_manage` MCP 工具（总计 49 工具，0 warnings）。
 > 2026-12-21 · r29 · **PLAN-045 已完成并合入 `main`**：Chrome 风格首页常用网站（frecency Top Sites + 置顶/隐藏/恢复持久化）、收藏快捷区、浏览历史按日期分组与按时间段清除（1 小时/24 小时/7 天/全部），新增 `history_query` / `top_sites_manage` MCP 工具（总计 48 工具，0 warnings）。
 > 2026-12-20 · r28 · **Design 35（PLAN-041~044）已完成并合入 `main`**：凭据自动填充 UI 与严格同源 WebView2 注入、真双栏分屏渲染与混合 WebView2 几何裁剪、离线剪藏批注与 AutoNotes FeaturePack (`notes.fpack/1`) 桥接、AutoLens 区域/结构采集与混合 BM25 + 向量 RRF 记忆引擎（46 MCP 工具，0 warnings）。
-> 2026-12-04 · r23 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖) 与 [扩展体系与双内核 DevTools](#47-扩展体系ape-宿主与双内核-devtools-路线)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.7。
+> 2026-12-04 · r23 · [Windows 独立窗口浏览 MVP](#44-windows-独立窗口浏览-mvp)及交互补齐已交付，接续 [Windows 日用浏览](#45-windows-日用浏览与并行依赖) 与 [扩展体系与双内核 DevTools](#47-扩展体系ape-宿主与双内核-devtools-路线)。路线正文维护在 AutoScape 仓。[AutoScape 001](../../plans/archived/001-autoscape-auto-shell.md) 已交付 `.at` 七区浏览器外壳与独立/AutoOS 双入口，规范见 [Auto 外壳规范](../../specs/auto-shell.md)。[AutoLang 1138](../../../../auto-lang/docs/plans/archive/1138-autoscape-independent-app-migration.md) 已完成应用源码推送，公开冷构建待固定依赖可获取。[AutoOS 077](../../../../auto-os/docs/plans/077-autoscape-native-app.md) 已验证本地原生应用接入。[AGE 1099](../../../../auto-lang/docs/plans/archive/1099-age-av-mixed-showcase.md) 已归档，混合 Gallery 按其已验边界和实际 SDK 版本另行验接入。实施顺序见 §4.2–§4.7。
 > 上位：[Design31](../31-autoscape-autoweb.md)、[原生 Gallery 设计](autoscape-native-gallery.md)、[扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md)、[APE 交付路线](../../../../auto-lang/docs/design/strategy/ape-delivery-roadmap.md)。各 Plan §5–8 为任务/验收权威，本路线只组织依赖与完成边界。
 
 ## 1. 命名与范围
@@ -56,7 +57,7 @@ M0 不切换现有 Gallery 默认入口，不启动专用 HTTP 服务，不修�
 | [1118：本地浏览器七区外壳](../../../../auto-lang/docs/plans/archive/1118-autoscape-native-browser-shell.md) | Windows 真窗用 Counter、Clock、Gallery 验地址栏、历史、收藏及导航生命周期 | 已归档 8/8（2026-11-22） | [本地浏览器外壳规范](../../../../auto-lang/docs/specs/ase/local-browser-shell.md)记录公共导航、取消和视口；真窗自动面已验，物理输入和真人走查按原收据 |
 | [1119：HTTPS 只读访问](../../../../auto-lang/docs/plans/archive/1119-autoweb-https-readonly-navigation.md) | 真实 HTTPS 与 `autoweb://`、部署描述、原生 AutoDown 文档、条件缓存及取消 | 已归档 8/8（2026-11-23） | [HTTPS 只读导航规范](../../../../auto-lang/docs/specs/ase/autoweb-https-readonly.md)记录 Windows TLS、只读准入、`304` 复验和取消边界。远程制品与业务服务按后继合同 |
 | [1128：AutoScape 原生 Gallery 首批整合](../../../../auto-lang/docs/plans/archive/1128-autoscape-native-gallery-first-integration.md) | 七区同窗打开原 013 Todo、按需装载、持久化和真实教程/源码版本核验 | 已归档 8/8（2026-11-25） | [原生 Gallery 整合规范](../../../../auto-lang/docs/specs/ase/native-gallery-integration.md)记录三项冻结登记、懒准备计量、包视图输入、显式根跨进程重启与修订核验负控。全目录与混合样例按后继合同 |
-| [1138：AutoScape 独立应用迁移](../../../../auto-lang/docs/plans/1138-autoscape-independent-app-migration.md) | 独立仓承接启动入口与七区产品界面，锁定现有 ACE/AGE 依赖并复验 Gallery 与 HTTPS | 已推送远端 `main`，7/8（2026-11-25） | AutoLang、AutoUI、AutoWeb 固定版本上 GitHub 后复验全新检出构建并归档。旧入口保留作过渡参照 |
+| [1138：AutoScape 独立应用迁移](../../../../auto-lang/docs/plans/archive/1138-autoscape-independent-app-migration.md) | 独立仓承接启动入口与七区产品界面，锁定现有 ACE/AGE 依赖并复验 Gallery 与 HTTPS | 已归档（status: archived / delivered） | 独立仓迁移已交付并归档；旧入口保留作过渡参照 |
 | [AutoScape 001：外壳 Auto 化](../../plans/archived/001-autoscape-auto-shell.md) | `.at` 七区浏览器外壳、ACE/AV 派发、`<outlet>` 视口挂载与独立/AutoOS 双入口 | 已交付归档 6/6（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md)记录 `.at`/ASE/宿主所有权、输入/聚焦/快捷键接缝与双模式入口；公开冷构建与 AutoOS pin 刷新待上游发布 |
 | [AutoScape 002：浏览器顶部布局](../../plans/archived/002-browser-toolbar-layout.md) | 窗口内容首行页签，第二行导航与三点菜单 | 已归档 4/4（2026-11-26） | Windows 浅深主题、窄窗和 AutoOS 桌面协议已验 |
 | [AutoScape 003：原生界面视觉适配](../../plans/archived/003-native-shell-visual-design.md) | 按生成参考图调整主题页签、工具栏、菜单、收藏/状态带及 Gallery 外观 | 已归档 5/5（2026-11-26） | [Auto 外壳规范](../../specs/auto-shell.md#2-七区与交互合同)记录页签/图标/菜单/收藏/状态带的视觉合同；浅深主题与窄窗真窗已验 |
@@ -129,7 +130,7 @@ flowchart TD
 | 计划 | 已归档结论 | 后继 |
 |---|---|---|
 | [004 · Windows 系统 WebView](../../plans/archived/004-system-webview-feasibility.md) | 独立窗 WebView2 Evergreen 已通过网页、输入、导航和退出探针。普通网页仍需探针开关，网页子 HWND 会遮挡重叠的菜单。 | 008 推进默认路径，解决普通 URL、菜单和混合历史。 |
-| [005 · AutoOS 虚拟桌面合成](../../plans/archived/005-autoos-webview-composition-feasibility.md) | 已通过代理表面探针。真实网页同窗在当前 AutoOS/AutoUI 公共接口上受阻，缺外部表面、层级裁剪、输入和收口接缝。 | 按归档 G-01–G-04 与 [AutoOS 075](../../../../auto-os/docs/plans/075-ace-age-single-window-desktop-composition.md) 的实际交付明确共享合成接口。在 AutoOS/AutoUI 分线并行推进。 |
+| [005 · AutoOS 虚拟桌面合成](../../plans/archived/005-autoos-webview-composition-feasibility.md) | 已通过代理表面探针。真实网页同窗在当前 AutoOS/AutoUI 公共接口上受阻，缺外部表面、层级裁剪、输入和收口接缝。 | 按归档 G-01–G-04 与 [AutoOS 075](../../../../auto-os/docs/plans/archive/075-ace-age-single-window-desktop-composition.md) 的实际交付明确共享合成接口。在 AutoOS/AutoUI 分线并行推进。 |
 | [006 · ADD 直读 AutoDown](../../plans/archived/006-add-autodown-document-feasibility.md) | `add://` 一次 HTTPS 请求后原生渲染，WebView2 探针能将普通 HTTPS 的同一次 AutoDown 响应交原生视图，旧收藏兼容已验。 | 008 将单响应转交、直接文档及旧收藏接入默认浏览和混合历史。 |
 | [007 · 远程应用包](../../plans/archived/007-remote-app-package-feasibility.md) | 受信回环 TLS 的源码包可打开真实交互会话。ACE 字节码下载与验证已验，装载 AGE 会话仍受阻。 | 源码分发、ACE/AGE 字节码装载和公网准入各按其接口推进。 |
 
@@ -150,13 +151,13 @@ flowchart TD
 
 [014 · Windows 浏览历史](../../plans/archived/014-browsing-history.md) 已归档，交付独立于会话快照的全局访问记录与原生历史页（`app://auto.history/`），覆盖三点菜单与 `Ctrl+H` 入口、查询、按原路由重开、删除与确认清空及跨重启持久化。
 
-[AutoScape 015](../../plans/archived/015-browser-download-handoff.md) 与 [GET-007](../../../../auto-get/docs/plans/archived/007-browser-download-handoff.md) 已归档，交付 WebView2 下载候选、用户确认、幂等交接、继续浏览器下载与交接恢复。生产托管与受管身份基础见 [GET-004](../../../../auto-get/docs/plans/archived/004-desktop-hosting-provider.md)、[OS-082](../../../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) 和 [OS-083](../../../../auto-os/docs/plans/archived/083-autoscape-autosget-handoff-consumer.md)。当前 `pac.at` 已声明 AutoGet 服务依赖。生产启用仍等 [OS082-DAEMON-IDENTITY](../../../../auto-os/docs/plans/DEBTS.md#os-082-下载服务身份核验open) 的安全核验；真实桌面整链与部分异常分支仍待验。
+[AutoScape 015](../../plans/archived/015-browser-download-handoff.md) 与 [GET-007](../../../../auto-get/docs/plans/archived/007-browser-download-handoff.md) 已归档，交付 WebView2 下载候选、用户确认、幂等交接、继续浏览器下载与交接恢复。生产托管与受管身份基础见 [GET-004](../../../../auto-get/docs/plans/archived/004-desktop-hosting-provider.md)、[OS-082](../../../../auto-os/docs/plans/archive/082-auto-get-explorer-desktop-integration.md) 和 [OS-083](../../../../auto-os/docs/plans/archived/083-autoscape-autosget-handoff-consumer.md)。当前 `pac.at` 已声明 AutoGet 服务依赖。前置安全核验 `OS082-DAEMON-IDENTITY` 已于 2026-12-02 关闭（AutoUI PLAN-141，见 [DEBTS · OS-082](../../../../auto-os/docs/plans/DEBTS.md) 关闭实证 V-01–V-04，含真实 `auto-scape.exe` 交接下载验证）；下游生产托管消费的剩余条件是使用包含该修复的 AutoUI/AutoOS 及刷新至 `auto-get >= c3ff7e2` 的 `downloads-service.exe` 发布件，并复核 `fp-policy.json` 三主体配置。真实桌面外壳（`ui-desktop.exe`）物理鼠标聚焦/点击整链复核仍待可交互桌面会话。
 
 | 后续计划 | 状态与实施顺序 |
 |---|---|
 | [016 · Windows 网页站点权限](../../plans/archived/016-site-permissions.md) | 已归档。交付独立窗 WebView2 权限提示、按站点管理和失效请求收口。 |
-| [017 · AutoGet 下载交接的界面与生产验收](../../plans/017-download-product-integration.md) | T-01/T-02 已交付原生提示、凭据只发担保进程与隔离验证；正式桌面联验等 AutoUI / AutoOS 的服务身份绑定。 |
-| [018 · Windows 可安装预览版](../../plans/018-windows-installable-preview.md) | 载荷可离开源码运行并已核对；安装器与干净 Windows 验收按用户决定待释放。 |
+| [017 · AutoGet 下载交接的界面与生产验收](../../plans/archived/017-download-product-integration.md) | 已归档（2026-12-03 r2）。交付下载快速面板原生浮层、凭据只发担保进程、提交/打开桌面协议与回退浏览器下载，V-01–V-07 复跑通过；前置服务身份核验后续已由 AutoUI PLAN-141 关闭。外部边界：真实桌面物理鼠标点击整链待可交互桌面会话复核。 |
+| [018 · Windows 可安装预览版](../../plans/archived/018-windows-installable-preview.md) | 已归档（2026-12-03）。交付 Inno Setup 每用户安装器、载荷清单与真实安装/升级/卸载验收（按用户批准的变通方案在本机完成并剥离工具链 PATH 验证）。遗留发布前边界：裸机缺 VC++/WebView2 的在线下载与 UAC 提权分支未实测、安装包未代码签名。 |
 | [019 · Windows 浏览数据与隐私管理](../../plans/archived/019-browsing-data-privacy.md) | 已归档。交付按站点清除 Cookies 与站点存储、按 profile 清除网页缓存的原生面板；Cookie 按主机、存储按来源（含端口）、缓存按 profile，各有实测边界。 |
 | [020 · Windows 内建代理与自动切换可行性](../../plans/archived/020-browser-proxy-feasibility.md) | 已归档（2026-12-08）。WebView2 `158.0.4370.61` 实证直连/SOCKS5/HTTP/PAC、PAC 不可达静默回退直连风险、`0x8007139F` 同 UDF 冲突与 `BrowserProcessExited`（6.55s）重建后 Cookie 保留及下载归属；确定 Phase 2 宿主托管代理 + 重建方案。 |
 
@@ -165,7 +166,7 @@ flowchart TD
 | 设计项 | 现状与进入条件 |
 |---|---|
 | AutoOS 虚拟桌面内的普通网页 | [005](../../plans/archived/005-autoos-webview-composition-feasibility.md) 已定位外部表面、裁剪、输入与收口接缝。AutoOS/AutoUI 可并行立接口任务，真实同窗等待可消费接口，随后复验遮挡、IME、焦点与关闭。 |
-| 远程 `app://` | [007](../../plans/archived/007-remote-app-package-feasibility.md) 已证实受信源码包路径。ACE 字节码真实会话、AGE 视图装载、发布者认证、网络执行隔离、缓存与更新、公网上线仍需各自交付。远程服务绑定及可写服务沿 [访问设计](../autoscape/autoweb-service-protocol.md) 增量推进。 |
+| 远程 `app://` | [007](../../plans/archived/007-remote-app-package-feasibility.md) 证实受信源码包路径；[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md) 已交付 ACE→AGE 纯 ABC 零源码编译远程挂载接缝与 Tier 2 扩展宿主进程隔离；[030](../../plans/archived/030-public-app-sandbox-and-remote-services.md) 已交付安全沙箱、Ed25519 发布者验签、网络执行隔离、`AppCacheManager` 缓存配额/更新检测与 `RemoteServiceBinding` 租约原语。剩余未立项项为公网生产托管/上线、可写远程服务绑定的生产接入与公网真网验收，沿 [访问设计](../autoscape/autoweb-service-protocol.md) 增量推进。 |
 | 原生 Gallery 扩面 | 首批 Counter、Clock、Todo 已验。完整目录、混合样例的组合与输入证据、各 demo 教程/源码版本对应及旧默认入口切换按 [Gallery 设计](autoscape-native-gallery.md) 分批验收。 |
 | 更多浏览器用法与发行 | 多窗口与会话范围、站点数据管理、地址栏建议、其他系统端的具体产品范围和优先级仍需后续确定。站点数据首批见 019；扩展体系（APE 宿主）与双内核 DevTools 架构及分期路线见 §4.7 与 [扩展体系与 DevTools 设计](../autoscape/extensions-and-devtools.md)。Windows 预览版先有 018 的独立安装合同。 |
 
@@ -180,13 +181,30 @@ flowchart TD
 | **Phase 3 · ADP 协议与双内核 DevTools 插件** | [023](../../plans/archived/023-adp-and-dual-kernel-devtools.md) 已归档（2026-12-08）。交付 `adp/v1` 六大原生诊断域（Elements/Console/State/Network/Profiler/Application）、`"browser.devtools"` 权限门控、双内核分流路由及 WebView2 `OpenDevToolsWindow()` 实测验证。 | 已归档（[023](../../plans/archived/023-adp-and-dual-kernel-devtools.md)）。 |
 | **Phase 4 · 硬崩溃进程隔离与纯 ABC 远程应用** | [024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md) 已归档（2026-12-08）。交付 Tier 2 独立扩展宿主进程（`auto-scape --ape-ext-host`、跨进程故障保留 `last_good_view` 并递增 `epoch` 重启恢复），并跨仓打通 [007](../../plans/archived/007-remote-app-package-feasibility.md) 的 ACE→AGE 纯 ABC 零源码编译远程 `app://` 挂载接缝。 | 已归档（[024](../../plans/archived/024-tier2-ext-host-and-pure-abc-remote-app.md)）；Phase 1–4 全部闭环。 |
 
-### 4.8 日用打磨与 ZeroOmega 代理体系（Design 36 / PLAN-049 ~ PLAN-051）
+### 4.8 日用打磨、ZeroOmega 代理与 WebView2 性能演进（PLAN-049 ~ PLAN-057）
 
 | 计划 | 目标与范围 | 状态 |
 |---|---|---|
 | **PLAN-049 · GUI 子系统、图标、页签与加载体验** | `#![windows_subsystem = "windows"]` + CLI `AttachConsole`、多分辨率 `.ico`（PE + `WM_SETICON` + 标题栏 Logo）、页签视觉宽度截断（`...` + `\u{EE03}` hint）且固定 `×`、收藏栏默认仅新标签页/首页显示、实时 pending URL 与动态“加载中”主视图。 | 已归档 |
 | **PLAN-050 · 完整内建代理与 HTTPS→SOCKS5 开关** | `ProxyConfig::ProtocolMap`（支持 `https=socks5://host:port`）、总开关记忆上次策略、WebView2 与 `reqwest` 同策略联动、工具栏代理徽章与快捷开关。 | 已归档 |
 | **PLAN-051 · ZeroOmega APE 插件完全复刻** | 官方插件 `plugins/zero-omega/`（`ape.plugin/v2` + `browser.proxy`）：Direct/System/Fixed/PAC/Switch/RuleList/Virtual 全情景模式、AutoProxy 列表解析、URL 匹配测试器、一键添加条件、标准 ZeroOmega `.bak` JSON 导入导出与撤权回退。 | 已归档 |
+| **PLAN-052 · WebView2 在线代理切换修复** | 修复 `0x8007139F` 同 UDF 锁竞态与自动重载、SOCKS5 下 `--disable-quic` 与远端 DNS `--host-resolver-rules`、代理协议前缀容错与 ZeroOmega 端口同步。见 [052](../../plans/archive/052-fix-webview2-live-proxy-rebuild-and-socks5.md)。 | 已归档 |
+| **PLAN-053 · 状态栏布局、失败 URL 保留与代理协议自识别** | 状态栏文本宽度约束与按钮不再被挤出、导航失败保留待编辑 URL、本地代理协议自动检测。见 [053](../../plans/archive/053-status-bar-layout-and-proxy-protocol-autodetect.md)。 | 已归档 |
+| **PLAN-054 · 统一设置页与默认 SOCKS5 代理** | 代理/扩展/浏览数据/站点权限改为统一设置页签（Chrome 风格，消除全屏遮罩遮挡网页），默认代理收敛为 `socks5://127.0.0.1:10808`。见 [054](../../plans/archive/054-unified-settings-tab-and-default-socks5-proxy.md)。 | 已归档 |
+| **PLAN-055 · 页签整体悬停高亮** | 页签标题去掉内层嵌套小框，整颗 pill（含 `×`）统一 hover 高亮。见 [055](../../plans/archive/055-tab-whole-pill-hover-highlight.md)。 | 已归档 |
+| **PLAN-056 · WebView2 流式渐进加载** | `ContentLoading` 即揭示 WebView2（保留 AutoDown/错误/加载前视图合同）、预热 1 个备用控制器并按 `env_generation` 缓存 `audit_profile`、精准 `WebResourceRequested` 过滤与跳过非顶层响应处理、默认背景色跟随主题。见 [056](../../plans/archive/056-webview2-progressive-streaming-load.md)。 | 已归档 |
+| **PLAN-057 · 切页卡顿与 GUI 线程证据去每拍化** | 证据快照改为消费者按需拉取并跨线程缓存、诊断数组有界化、`SetBounds`/`SetIsVisible` 变化下发、`SetZoomFactor` 去重。见 [057](../../plans/archived/057-webview2-ui-thread-evidence-and-switch-lag.md)。 | 已归档 |
+| **PLAN-057 后续直接合入优化** | 事件驱动唤醒 + 自适应/空闲 ShellTick（消除空闲 20ms tick 固定 CPU 地板及多窗口线性叠加）与快捷键提取懒编译（`417fead`、`2cfbdda`）。 | 已合入 `main` |
+
+### 4.9 未立项增量与性能/测试技术债（2026-12-22 盘点登记）
+
+| 项目 | 现状与关闭方向 | 状态 |
+|---|---|---|
+| 启动期 `sync_from_host` 逐个懒编译 `Sync*` 处理器 | 窗口启动时首次 `sync_from_host` 触发约 45 个 `Sync*` 处理器逐个懒编译（实测 Debug 约 12–14s、Release 约 7s），根因在 auto-ui / auto-lang ACE 同步与编译路径。关闭方向：批处理/预热编译或消除同步路径重复编译，复测冷启动至首帧与交互耗时。 | 处理中（本轮技术债治理） |
+| 桌面合成与非默认窗口残留固定 20ms tick | 自适应/空闲降频已覆盖主 Shell 路径，但桌面合成模式（外部 WebView 表面未接通）与非默认 `AutoscapeWindow` 路径仍保留固定 20ms tick 分支，启用后会重新带回固定 CPU 地板。关闭方向：接入同一事件驱动/空闲降频策略或明确休眠停 tick。 | 处理中（本轮技术债治理） |
+| 测试基线与并行稳定性 | `p025_v01/v02` 基线失败、`p014_v01` `<10s` 硬编码断言在基线超时下失败；测试内 `push_event` 并行串话、多窗口 WebView 测试并行互抢窗口焦点（目前仅靠串行绕过）。关闭方向：修正基线断言/根因并隔离测试事件与窗口焦点资源。 | 处理中（本轮技术债治理） |
+| DevTools `Sources` 与 AV 断点/步进 | `extensions-and-devtools.md` 中 Sources 维度写明“后续补 AV 断点与步进”；Phase 1–4 已交付六大诊断域基础，AV 断点/步进与 Sources 深度视图未单独立项。 | 未立项（后续候选） |
+| AutoLens 外部 OCR / 视觉端点 | `src/autolens.rs` 当前 `live_ocr` 恒为 `false`（无外部 OCR/视觉端点配置），Design 35 仅要求诚实报告。接入真实 OCR/视觉服务为可选增量。 | 未立项（可选增量） |
 
 ## 5. 接口准入与研究截止点
 

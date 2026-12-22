@@ -1,7 +1,7 @@
 # Design 36: Daily-Driver UX Polish & ZeroOmega Proxy Ecosystem
 
-> 状态：Proposed / Phase 1 Executing (`PLAN-049`)  
-> 关联路线图：[ase-m0-delivery-roadmap.md](../../strategy/ase-m0-delivery-roadmap.md) (`r33 §4.8`)  
+> 状态：已完成（`PLAN-049` ~ `PLAN-051` 全部交付、合入 main 并归档）  
+> 关联路线图：[ase-m0-delivery-roadmap.md](../strategy/ase-m0-delivery-roadmap.md) (§4.8)  
 > 拆分计划：`PLAN-049`（GUI 子系统 / 图标 / 标签截断 / 收藏栏策略 / 加载态与地址实时同步）、`PLAN-050`（内建极简代理与 HTTPS→SOCKS5 一键开关）、`PLAN-051`（APE 插件完全复刻 ZeroOmega）
 
 ---

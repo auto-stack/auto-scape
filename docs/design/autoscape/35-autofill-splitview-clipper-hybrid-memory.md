@@ -1,6 +1,6 @@
 # Design 35 — 凭据自动填充 UI、真双栏分屏、离线剪藏批注（AutoNotes FeaturePack）与 AutoLens 混合向量记忆
 
-> 状态：active · 创建：2026-12-20 · 对应计划：`PLAN-041` ~ `PLAN-044`
+> 状态：已完成（PLAN-041 ~ PLAN-044 全部交付、合入 main 并归档） · 创建：2026-12-20
 
 ## 1. 目标与边界
 

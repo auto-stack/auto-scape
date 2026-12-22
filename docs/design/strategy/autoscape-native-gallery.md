@@ -1,6 +1,6 @@
 # ASE / AutoScape：基于 ACE / AGE 的原生 UI Gallery
 
-> 2026-11-12 · proposed r3 · 设计补充，未实施、未做性能实测；r2 补实施时序与接口依赖策略（§8.1–8.4），r3 确认 ASE 框架命名并关联 M0 路线/首批计划。
+> 2026-12-22 状态更新：部分实施——首批 Counter / Clock / Todo 及轻量目录（AutoLang PLAN-1128）已交付并接入 AutoScape；完整目录与混合样例扩面仍待分批立项（见 [ASE M0 实施路线](ase-m0-delivery-roadmap.md) §4.6）。以下为 2026-11-12 原 r3 设计基线（时序与接口描述以路线及各归档 Plan 为准）。
 > 用户授权制定路线与首批草案，见 [ASE M0 实施路线](ase-m0-delivery-roadmap.md)及 PLAN-1020–1023；不切默认入口，不宣称现有应用已迁移。
 > 归属：Design31 的跨运行时专题；浏览器/Gallery 产品实现位置在立项时按仓界确定，桌面产品合同由 auto-os 持有。
 
@@ -30,8 +30,8 @@
 | 面 | 读取依据 | 已知机制与边界 |
 |---|---|---|
 | Vue 视口 | [AppViewport.vue](../../../../auto-os/ui-gallery/src/gallery/AppViewport.vue) | `demo.load()` 后 `createApp` 或 entry mount；切换先卸载旧实例。这里本身不证明每个 demo 启动独立 HTTP listener |
-| 旧 VM 视口 | [AppViewport.vm.at](../../../../auto-os/ui-gallery/src/gallery/AppViewport.vm.at) | 生成文件静态引用多个 demo 子组件；不是每 demo 一个独立 AppSession |
-| 后端 proxy | [back_proxy.rs](../../../../auto-ui/crates/auto-ui-runtime/src/back_proxy.rs) | 统一 listener，支持 `lazy_sessions`：首请求装载应用后端会话；已有移除机制。不能把本方案的收益全部归于首次引入懒加载 |
+| 旧 VM 视口 | [AppViewport.native.at](../../../../auto-os/ui-gallery/src/gallery/AppViewport.native.at) | 生成文件静态引用多个 demo 子组件（原 `AppViewport.vm.at`）；不是每 demo 一个独立 AppSession |
+| 后端 proxy | [native_proxy.rs](../../../../auto-ui/crates/auto-ui-runtime/src/native_proxy.rs) | 统一 listener，支持 `lazy_sessions`：首请求装载应用后端会话（原 `back_proxy.rs`）；已有移除机制。不能把本方案的收益全部归于首次引入懒加载 |
 | 目录/资料 | [demos-registry.ts](../../../../auto-os/ui-gallery/src/demos-registry.ts)、[registry.at](../../../../auto-os/ui-gallery/src/front/registry.at) | 可见生成注册表与内嵌源码/文档形态；需测生成链及实际消费产物的体积和启动成本 |
 | AGE 区域 | [活区域与生命周期](../../../../auto-ui/docs/specs/auto-graphics/node-mixed-regions-lifecycle.md) | 有混合区域挂卸、代次拒绝和资源计量基础；组件区域不等于独立应用容器 |
 | RQ | [载荷与资源规范](../../../../auto-ui/docs/specs/runtime/rq-render-packets-and-resources.md) | 存在版本化呈现通路及保真边界；不能从已有 2D 载荷推断所有 3D/媒体均可承载 |
