@@ -8025,6 +8025,12 @@ impl AutoscapeHost {
                         "go_home" => {
                             let _ = self.go_home();
                         }
+                        "open_gallery" => {
+                            let _ = self.navigate("app://auto.gallery/");
+                        }
+                        "open_settings_shortcuts" => {
+                            self.open_settings_section("shortcuts");
+                        }
                         "toggle_fullscreen" => {
                             let _ = self.toggle_fullscreen();
                         }

@@ -61,10 +61,11 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, FrameRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, HFONT, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
+    InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HFONT,
+    HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -85,8 +86,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_ENDSESSION,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_QUERYENDSESSION, WNDCLASSW, WNDPROC,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_PAINT, WM_QUERYENDSESSION, WNDCLASSW, WNDCLASS_STYLES, WNDPROC,
     WS_BORDER, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -791,6 +792,22 @@ struct MenuPopupState {
     hwnd: HWND,
     scale: f64,
     hovered_row: Option<usize>,
+    visible: bool,
+    last_screen_rect: (i32, i32, i32, i32),
+    last_dark: bool,
+}
+
+fn menu_popup_needs_update(
+    prev: Option<(bool, (i32, i32, i32, i32), bool)>,
+    next_rect: (i32, i32, i32, i32),
+    dark: bool,
+) -> (bool, bool) {
+    let Some((prev_visible, prev_rect, prev_dark)) = prev else {
+        return (true, true);
+    };
+    let needs_pos = !prev_visible || prev_rect != next_rect;
+    let needs_repaint = needs_pos || prev_dark != dark;
+    (needs_pos, needs_repaint)
 }
 
 struct ProbeState {
@@ -3427,9 +3444,10 @@ unsafe fn configure_security_and_handlers(
                         "event": event,
                         "tab_id": tab_id,
                     }));
-                    state
-                        .outcomes
-                        .push_back(WebViewOutcome::MenuCommand(cmd.to_string()));
+                    push_probe_outcome!(
+                        state,
+                        WebViewOutcome::MenuCommand(cmd.to_string())
+                    );
                 });
             };
 
@@ -3869,6 +3887,10 @@ const MENU_ROWS: &[MenuRowSpec] = &[
     MenuRowSpec::Item { label: "缩小", cmd: "zoom_out" },
     MenuRowSpec::Item { label: "重置缩放", cmd: "zoom_reset" },
     MenuRowSpec::Separator,
+    MenuRowSpec::Item { label: "启动页 (about:start)", cmd: "go_home" },
+    MenuRowSpec::Item { label: "Gallery 本地应用", cmd: "open_gallery" },
+    MenuRowSpec::Item { label: "快捷键速查", cmd: "open_settings_shortcuts" },
+    MenuRowSpec::Separator,
     MenuRowSpec::Item { label: "浏览历史", cmd: "open_history" },
     MenuRowSpec::Item { label: "站点权限", cmd: "open_site_permissions" },
     MenuRowSpec::Item { label: "浏览数据与隐私", cmd: "open_browsing_data" },
@@ -3884,8 +3906,8 @@ const MENU_ROWS: &[MenuRowSpec] = &[
 
 const MENU_WIDTH_DIP: f64 = 192.0;
 const MENU_PAD_DIP: f64 = 4.0;
-const MENU_ITEM_H_DIP: f64 = 30.0;
-const MENU_SEP_H_DIP: f64 = 9.0;
+const MENU_ITEM_H_DIP: f64 = 25.0;
+const MENU_SEP_H_DIP: f64 = 7.0;
 
 fn menu_total_height_dip() -> f64 {
     let body: f64 = MENU_ROWS
@@ -3942,6 +3964,7 @@ unsafe extern "system" fn menu_popup_wnd_proc(
     match msg {
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEMOVE => {
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let mut tme = TRACKMOUSEEVENT {
@@ -3996,9 +4019,10 @@ unsafe extern "system" fn menu_popup_wnd_proc(
                     if let Some(obs) = state.report.menu_overlay_observation.as_mut() {
                         obs["last_clicked_command"] = json!(cmd);
                     }
-                    state
-                        .outcomes
-                        .push_back(WebViewOutcome::MenuCommand(cmd.to_string()));
+                    push_probe_outcome!(
+                        state,
+                        WebViewOutcome::MenuCommand(cmd.to_string())
+                    );
                     Some(cmd.to_string())
                 } else {
                     None
@@ -4015,6 +4039,29 @@ unsafe extern "system" fn menu_popup_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+
+            let mem_dc = if w > 0 && h > 0 {
+                let dc = CreateCompatibleDC(Some(hdc));
+                if !dc.is_invalid() { Some(dc) } else { None }
+            } else {
+                None
+            };
+            let mem_bmp = mem_dc.and_then(|_| {
+                let bmp = CreateCompatibleBitmap(hdc, w, h);
+                if !bmp.is_invalid() { Some(bmp) } else { None }
+            });
+            let (target_dc, old_bmp) = match (mem_dc, mem_bmp) {
+                (Some(dc), Some(bmp)) => (dc, Some(SelectObject(dc, HGDIOBJ(bmp.0)))),
+                (Some(dc), None) => {
+                    let _ = DeleteDC(dc);
+                    (hdc, None)
+                }
+                _ => (hdc, None),
+            };
+            let double_buffered = old_bmp.is_some();
+
             let dark = auto_ui_runtime::ui::style::theme::dark_mode();
             let (bg_rgb, fg_rgb, hover_rgb, sep_rgb, border_rgb) = if dark {
                 (0x00251f1c_u32, 0x00f4f1ee_u32, 0x003a312d_u32, 0x00423834_u32, 0x004a403b_u32)
@@ -4025,8 +4072,8 @@ unsafe extern "system" fn menu_popup_wnd_proc(
             let hover_brush = CreateSolidBrush(COLORREF(hover_rgb));
             let sep_brush = CreateSolidBrush(COLORREF(sep_rgb));
             let border_brush = CreateSolidBrush(COLORREF(border_rgb));
-            FillRect(hdc, &rc, bg_brush);
-            FrameRect(hdc, &rc, border_brush);
+            FillRect(target_dc, &rc, bg_brush);
+            FrameRect(target_dc, &rc, border_brush);
 
             let (scale, hovered) = with_probe(|state| {
                 state
@@ -4035,8 +4082,8 @@ unsafe extern "system" fn menu_popup_wnd_proc(
             })
             .unwrap_or((1.0, None));
 
-            let font_h = -((14.0 * scale).round() as i32).max(11);
-            let face = HSTRING::from("Segoe UI");
+            let font_h = -((13.0 * scale).round() as i32).max(11);
+            let face = HSTRING::from("Microsoft YaHei UI");
             let font: HFONT = CreateFontW(
                 font_h,
                 0,
@@ -4046,16 +4093,16 @@ unsafe extern "system" fn menu_popup_wnd_proc(
                 0,
                 0,
                 0,
-                FONT_CHARSET(0),
+                FONT_CHARSET(1), // DEFAULT_CHARSET
                 FONT_OUTPUT_PRECISION(0),
                 FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(0),
+                FONT_QUALITY(5), // CLEARTYPE_QUALITY
                 0,
                 PCWSTR::from_raw(face.as_ptr()),
             );
-            let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, COLORREF(fg_rgb));
+            let old_font = SelectObject(target_dc, HGDIOBJ(font.0));
+            let _ = SetBkMode(target_dc, TRANSPARENT);
+            let _ = SetTextColor(target_dc, COLORREF(fg_rgb));
 
             let text_pad = (12.0 * scale).round() as i32;
             for (idx, row) in MENU_ROWS.iter().enumerate() {
@@ -4069,7 +4116,7 @@ unsafe extern "system" fn menu_popup_wnd_proc(
                             bottom,
                         };
                         if hovered == Some(idx) {
-                            FillRect(hdc, &item_rc, hover_brush);
+                            FillRect(target_dc, &item_rc, hover_brush);
                         }
                         let mut text_rc = RECT {
                             left: left + text_pad,
@@ -4079,7 +4126,7 @@ unsafe extern "system" fn menu_popup_wnd_proc(
                         };
                         let mut wide: Vec<u16> = label.encode_utf16().collect();
                         let _ = DrawTextW(
-                            hdc,
+                            target_dc,
                             &mut wide,
                             &mut text_rc,
                             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -4093,17 +4140,28 @@ unsafe extern "system" fn menu_popup_wnd_proc(
                             right: right - (4.0 * scale).round() as i32,
                             bottom: mid + 1,
                         };
-                        FillRect(hdc, &sep_rc, sep_brush);
+                        FillRect(target_dc, &sep_rc, sep_brush);
                     }
                 }
             }
 
-            let _ = SelectObject(hdc, old_font);
+            let _ = SelectObject(target_dc, old_font);
             let _ = DeleteObject(HGDIOBJ(font.0));
             let _ = DeleteObject(HGDIOBJ(bg_brush.0));
             let _ = DeleteObject(HGDIOBJ(hover_brush.0));
             let _ = DeleteObject(HGDIOBJ(sep_brush.0));
             let _ = DeleteObject(HGDIOBJ(border_brush.0));
+
+            if double_buffered {
+                let _ = BitBlt(hdc, 0, 0, w, h, Some(target_dc), 0, 0, SRCCOPY);
+                if let Some(prev_bmp) = old_bmp {
+                    let _ = SelectObject(target_dc, prev_bmp);
+                }
+                if let Some(bmp) = mem_bmp {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+                let _ = DeleteDC(target_dc);
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -4126,7 +4184,7 @@ fn create_owned_popup(
     let class_name = HSTRING::from(class);
     registration.call_once(|| {
         let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(wnd_proc),
             hInstance: HINSTANCE::default(),
             hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
@@ -4184,7 +4242,13 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
     if !show {
         let popup_hwnd = with_probe(|state| {
             state.menu_clicked_dismissed = false;
-            state.menu_popup.map(|p| p.hwnd)
+            if let Some(p) = state.menu_popup.as_mut() {
+                p.visible = false;
+                p.hovered_row = None;
+                Some(p.hwnd)
+            } else {
+                None
+            }
         })
         .flatten();
         if let Some(p_hwnd) = popup_hwnd {
@@ -4213,31 +4277,58 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
         let _ = ClientToScreen(hwnd, &mut pt);
     }
 
-    let existing = with_probe(|state| {
-        state
+    let (existing, prev_state) = with_probe(|state| {
+        let existing = state
             .menu_popup
             .filter(|p| unsafe { IsWindow(Some(p.hwnd)).as_bool() })
-            .map(|p| p.hwnd)
+            .map(|p| p.hwnd);
+        let prev = state
+            .menu_popup
+            .filter(|p| existing == Some(p.hwnd))
+            .map(|p| (p.visible, p.last_screen_rect, p.last_dark));
+        (existing, prev)
     })
-    .flatten();
+    .unwrap_or((None, None));
 
     let popup_hwnd = match existing.or_else(|| ensure_menu_popup_hwnd(hwnd)) {
         Some(h) => h,
         None => return,
     };
 
+    let next_rect = (pt.x, pt.y, menu_w_px, menu_h_px);
+    let dark = auto_ui_runtime::ui::style::theme::dark_mode();
+    let (needs_pos, needs_repaint) = menu_popup_needs_update(prev_state, next_rect, dark);
+
+    // Update MenuPopupState BEFORE SetWindowPos/ShowWindow so the synchronous first
+    // WM_PAINT on HiDPI displays already reads the real DPI scale instead of 1.0.
+    with_probe(|state| {
+        let prev_hover = state.menu_popup.and_then(|p| p.hovered_row);
+        state.menu_popup = Some(MenuPopupState {
+            hwnd: popup_hwnd,
+            scale,
+            hovered_row: prev_hover,
+            visible: true,
+            last_screen_rect: next_rect,
+            last_dark: dark,
+        });
+    });
+
     unsafe {
-        let _ = SetWindowPos(
-            popup_hwnd,
-            Some(HWND_TOP),
-            pt.x,
-            pt.y,
-            menu_w_px,
-            menu_h_px,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
-        let _ = InvalidateRect(Some(popup_hwnd), None, false);
+        if needs_pos {
+            let _ = SetWindowPos(
+                popup_hwnd,
+                Some(HWND_TOP),
+                pt.x,
+                pt.y,
+                menu_w_px,
+                menu_h_px,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(popup_hwnd, SW_SHOWNOACTIVATE);
+        }
+        if needs_repaint {
+            let _ = InvalidateRect(Some(popup_hwnd), None, false);
+        }
     }
 
     let screen_rect = [pt.x, pt.y, pt.x + menu_w_px, pt.y + menu_h_px];
@@ -4266,12 +4357,6 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
         && menu_left_dip < wv_right_dip;
 
     with_probe(|state| {
-        let prev_hover = state.menu_popup.and_then(|p| p.hovered_row);
-        state.menu_popup = Some(MenuPopupState {
-            hwnd: popup_hwnd,
-            scale,
-            hovered_row: prev_hover,
-        });
         state.report.menu_overlay_observation = Some(json!({
             "mechanism": "win32_owned_popup_hwnd",
             "popup_hwnd_visible": unsafe { IsWindowVisible(popup_hwnd).as_bool() },
@@ -5854,5 +5939,35 @@ mod plan057_unit_tests {
         assert_newest_kept(&exact.bounds_history, REPORT_CAP_BOUNDS_HISTORY, REPORT_CAP_BOUNDS_HISTORY);
         assert_eq!(exact.bounds_history[0]["idx"].as_u64(), Some(0));
         eprintln!("p057_v03 case total elapsed: {:.3}s", t0.elapsed().as_secs_f64());
+    }
+
+    #[test]
+    fn p060_menu_popup_dirty_check_and_synced_rows() {
+        let r1 = (100, 89, 192, 700);
+        let r2 = (120, 89, 192, 700);
+        assert_eq!(menu_popup_needs_update(None, r1, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((false, r1, false)), r1, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, false), (false, false));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r2, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, true), (false, true));
+
+        let cmds: Vec<&str> = MENU_ROWS
+            .iter()
+            .filter_map(|r| match r {
+                MenuRowSpec::Item { cmd, .. } => Some(*cmd),
+                MenuRowSpec::Separator => None,
+            })
+            .collect();
+        for expected in [
+            "go_home",
+            "open_gallery",
+            "open_settings_shortcuts",
+            "open_history",
+            "new_tab",
+        ] {
+            assert!(cmds.contains(&expected), "MENU_ROWS missing {expected}");
+        }
+        let h = menu_total_height_dip();
+        assert!(h < 760.0, "expected compact menu height < 760 DIP, got {h}");
     }
 }
