@@ -3342,6 +3342,12 @@ fn render_single_tab_content(
         }
     }
 
+    #[cfg(windows)]
+    if host.is_desktop_webview_tab(tab) {
+        let key = crate::webview_probe::desktop_surface_key(tab.id);
+        return View::image_styled(format!("live-surface://{key}"), "w-full h-full");
+    }
+
     if let Some(committed) = tab.committed.as_ref() {
         return View::col()
             .spacing(4)
@@ -3588,6 +3594,33 @@ impl Component for AutoscapeAutoWindow {
             host.take_focus_request()
         })
         .flatten()
+    }
+
+    fn on_desktop_visibility(&mut self, visible: bool) -> bool {
+        with_shell_host(|host| host.on_desktop_visibility(visible)).unwrap_or(false)
+    }
+
+    fn on_desktop_scale(&mut self, scale: f32) -> bool {
+        with_shell_host(|host| host.on_desktop_scale(scale)).unwrap_or(false)
+    }
+
+    fn on_desktop_viewport_size(&mut self, width: f32, height: f32) -> bool {
+        with_shell_host(|host| host.on_desktop_viewport_size(width, height)).unwrap_or(false)
+    }
+
+    fn on_desktop_raw_input(
+        &mut self,
+        input: &auto_ui_runtime::ui::desktop_protocol::message::InputMsg,
+    ) -> bool {
+        let narrow = auto_ui_runtime::ui::style::theme::window_width() < NARROW_WINDOW_PX;
+        with_shell_host(|host| host.handle_desktop_raw_input(input, narrow)).unwrap_or(false)
+    }
+
+    fn desktop_ime_request(
+        &self,
+    ) -> Option<auto_ui_runtime::ui::desktop_protocol::message::ImeReq> {
+        let narrow = auto_ui_runtime::ui::style::theme::window_width() < NARROW_WINDOW_PX;
+        with_shell_host(|host| host.desktop_ime_request(narrow)).flatten()
     }
 
     fn view(&self) -> View<ShellAutoMsg> {

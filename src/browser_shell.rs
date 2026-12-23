@@ -1121,6 +1121,14 @@ pub struct AutoscapeHost {
     login_prompt_password_inputs: usize,
     login_prompt_otp_inputs: usize,
     login_prompt_matched_count: usize,
+    /// PLAN-062：虚拟桌面离屏 WebView2 合成状态。
+    desktop_viewport: (f32, f32),
+    desktop_scale: f32,
+    desktop_visible: bool,
+    desktop_webview_focused: bool,
+    desktop_cursor_xy: (f32, f32),
+    desktop_webview_ime_rect: Option<[f32; 4]>,
+    desktop_surface_frames: std::collections::HashMap<usize, u64>,
 }
 
 impl AutoscapeHost {
@@ -1450,6 +1458,13 @@ impl AutoscapeHost {
             login_prompt_password_inputs: 0,
             login_prompt_otp_inputs: 0,
             login_prompt_matched_count: 0,
+            desktop_viewport: (1180.0, 760.0),
+            desktop_scale: 1.0,
+            desktop_visible: true,
+            desktop_webview_focused: false,
+            desktop_cursor_xy: (0.0, 0.0),
+            desktop_webview_ime_rect: None,
+            desktop_surface_frames: std::collections::HashMap::new(),
         };
         let has_settings_file = shell.settings_store.path().exists();
         shell.apply_settings_runtime(&settings, has_settings_file);
@@ -1883,6 +1898,16 @@ impl AutoscapeHost {
         #[cfg(not(windows))]
         let wv_cmd_busy = false;
         let nav_pending = self.tabs.iter().any(|t| t.pending.is_some());
+        #[cfg(windows)]
+        let desktop_wv_streaming = self.is_desktop_mode()
+            && self.desktop_visible
+            && (self.tab_is_webview_visible(self.active_tab())
+                || self.tabs.iter().any(|t| t.pending.as_ref().is_some_and(|p| p.is_webview)));
+        #[cfg(not(windows))]
+        let desktop_wv_streaming = false;
+        if desktop_wv_streaming {
+            return 16;
+        }
         if nav_pending || self.web_in_flight() > 0 || wv_cmd_busy || wv_busy || !self.script_done() {
             return SHELL_TICK_FAST_MS;
         }
@@ -7334,6 +7359,413 @@ impl AutoscapeHost {
             && !self.site_permission_panel()
     }
 
+    /// PLAN-062: True when running inside the AutoOS virtual desktop compositor.
+    pub fn is_desktop_mode(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.webview_options
+                .as_ref()
+                .is_some_and(|o| o.enabled && o.desktop_mode)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// PLAN-062: True when `tab` should render via `live-surface://` in desktop mode.
+    pub fn is_desktop_webview_tab(&self, tab: &ShellTab) -> bool {
+        self.is_desktop_mode() && self.tab_is_webview_visible(tab)
+    }
+
+    fn has_desktop_blocking_overlay(&self) -> bool {
+        self.open_menu.is_some()
+            || self.tab_search_open
+            || self.palette_open
+            || self.task_manager_open
+            || self.devtools_panel_open
+            || self.downloads_panel().open
+            || self.site_permission_panel()
+            || self.favorites_panel_open
+            || self.find_state.open
+            || self.login_prompt_visible
+            || self.clipper_panel_open
+            || self.vault_panel_open
+            || self.copilot_open
+            || Self::tab_is_settings(self.active_tab())
+    }
+
+    /// PLAN-062: Logical DIP bounds `[left, top, right, bottom]` of the desktop WebView area.
+    pub fn desktop_webview_content_rect(&self, narrow: bool) -> [f32; 4] {
+        #[cfg(windows)]
+        {
+            let active_tab = self.active_tab();
+            let active_is_webview = self.tab_is_webview_visible(active_tab);
+            let right_sidebar_dip: f32 = if self.clipper_panel_open {
+                388.0
+            } else if self.vault_panel_open {
+                368.0
+            } else if self.copilot_open {
+                328.0
+            } else if self.favorites_panel_open {
+                224.0
+            } else {
+                0.0
+            };
+            let layout = crate::webview_probe::WebViewLayout {
+                active_tab_id: active_tab.id,
+                active_is_webview,
+                permission_tab: None,
+                narrow,
+                show_favorites_bar: self.effective_favorites_bar_visible()
+                    && !self.fullscreen_active,
+                favorites_panel_open: self.favorites_panel_open && !self.fullscreen_active,
+                open_menu: self.open_menu.is_some(),
+                find_open: self.find_state.open,
+                has_failure_banner: active_tab.failure.is_some() && !self.fullscreen_active,
+                has_pending_banner: active_tab.pending.is_some()
+                    && !active_is_webview
+                    && !self.fullscreen_active,
+                tab_strip_drag_left_dip: self.estimate_tab_strip_drag_left_dip(narrow),
+                split_active: false,
+                split_primary_tab_id: None,
+                split_secondary_tab_id: None,
+                split_primary_is_webview: false,
+                split_secondary_is_webview: false,
+                split_ratio: self.split_view.ratio,
+                fullscreen_active: self.fullscreen_active,
+                right_sidebar_dip,
+                modal_overlay_open: self.tab_search_open
+                    || self.palette_open
+                    || self.task_manager_open
+                    || self.devtools_panel_open,
+            };
+            let r = crate::webview_probe::compute_bounds_from_client(
+                self.desktop_viewport.0.round().max(64.0) as i32,
+                self.desktop_viewport.1.round().max(64.0) as i32,
+                1.0,
+                &layout,
+            );
+            [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = narrow;
+            [0.0, 0.0, self.desktop_viewport.0, self.desktop_viewport.1]
+        }
+    }
+
+    pub fn on_desktop_visibility(&mut self, visible: bool) -> bool {
+        if self.desktop_visible == visible {
+            return false;
+        }
+        self.desktop_visible = visible;
+        if !visible {
+            self.desktop_webview_focused = false;
+            self.desktop_webview_ime_rect = None;
+        }
+        #[cfg(windows)]
+        if self.is_desktop_mode() {
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SetDesktopVisible { visible });
+        }
+        true
+    }
+
+    pub fn on_desktop_scale(&mut self, scale: f32) -> bool {
+        if !scale.is_finite() || scale <= 0.0 || (self.desktop_scale - scale).abs() < 0.001 {
+            return false;
+        }
+        self.desktop_scale = scale;
+        #[cfg(windows)]
+        if self.is_desktop_mode() {
+            self.webview_commands.push(
+                crate::webview_probe::WebViewCommand::SetDesktopViewport {
+                    width: self.desktop_viewport.0,
+                    height: self.desktop_viewport.1,
+                    scale,
+                },
+            );
+        }
+        true
+    }
+
+    pub fn on_desktop_viewport_size(&mut self, width: f32, height: f32) -> bool {
+        if !width.is_finite() || !height.is_finite() || width < 64.0 || height < 64.0 {
+            return false;
+        }
+        let changed = (self.desktop_viewport.0 - width).abs() > 0.5
+            || (self.desktop_viewport.1 - height).abs() > 0.5;
+        if !changed {
+            return false;
+        }
+        self.desktop_viewport = (width, height);
+        #[cfg(windows)]
+        if self.is_desktop_mode() {
+            self.webview_commands.push(
+                crate::webview_probe::WebViewCommand::SetDesktopViewport {
+                    width,
+                    height,
+                    scale: self.desktop_scale,
+                },
+            );
+        }
+        true
+    }
+
+    pub fn desktop_ime_request(
+        &self,
+        narrow: bool,
+    ) -> Option<auto_ui_runtime::ui::desktop_protocol::message::ImeReq> {
+        if !self.is_desktop_mode()
+            || !self.desktop_webview_focused
+            || !self.desktop_visible
+            || self.has_desktop_blocking_overlay()
+            || !self.tab_is_webview_visible(self.active_tab())
+        {
+            return None;
+        }
+        let r = self.desktop_webview_ime_rect?;
+        let cr = self.desktop_webview_content_rect(narrow);
+        Some(auto_ui_runtime::ui::desktop_protocol::message::ImeReq {
+            cursor: auto_ui_runtime::ui::desktop_protocol::message::WRect::new(
+                cr[0] + r[0],
+                cr[1] + r[1],
+                r[2],
+                r[3],
+            ),
+            purpose: 0,
+        })
+    }
+
+    fn is_desktop_chrome_shortcut(vk: u32, modifiers: u8) -> bool {
+        let ctrl = modifiers & 2 != 0;
+        let alt = modifiers & 4 != 0;
+        let shift = modifiers & 1 != 0;
+        if ctrl && !alt {
+            // Keep Ctrl+A/C/V/X/Z/Y inside the webpage.
+            if matches!(
+                vk,
+                0x4C // L
+                    | 0x54 // T
+                    | 0x57 // W
+                    | 0x48 // H
+                    | 0x4A // J
+                    | 0x46 // F
+                    | 0x52 // R
+                    | 0x4E // N
+                    | 0x09 // Tab
+                    | 0x73 // F4
+                    | 0x74 // F5
+                    | 0x31..=0x39 // 1..9
+            ) {
+                return true;
+            }
+            if shift && matches!(vk, 0x41 | 0x42 | 0x49 | 0x52) {
+                return true;
+            }
+        }
+        if alt && !ctrl && matches!(vk, 0x25 | 0x27 | 0x24 | 0x44) {
+            return true;
+        }
+        matches!(vk, 0x74 | 0x75 | 0x7A | 0x7B) // F5, F6, F11, F12
+    }
+
+    pub fn handle_desktop_raw_input(
+        &mut self,
+        input: &auto_ui_runtime::ui::desktop_protocol::message::InputMsg,
+        narrow: bool,
+    ) -> bool {
+        #[cfg(not(windows))]
+        {
+            let _ = (input, narrow);
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            use auto_ui_runtime::ui::desktop_protocol::message::{InputMsg, MouseButton};
+            use crate::webview_probe::{DesktopWebInput, WebViewCommand};
+            if !self.is_desktop_mode() || !self.desktop_visible {
+                return false;
+            }
+            let active_tab_id = self.active_tab().id;
+            let active_is_wv = self.tab_is_webview_visible(self.active_tab());
+            if !active_is_wv || self.has_desktop_blocking_overlay() {
+                if matches!(input, InputMsg::PointerPressed { .. }) {
+                    self.desktop_webview_focused = false;
+                    self.desktop_webview_ime_rect = None;
+                }
+                return false;
+            }
+            let rect = self.desktop_webview_content_rect(narrow);
+            let inside = |x: f32, y: f32| {
+                x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3]
+            };
+            let btn_name = |b: &MouseButton| match b {
+                MouseButton::Right => "right",
+                MouseButton::Middle => "middle",
+                _ => "left",
+            };
+            match input {
+                InputMsg::PointerMoved { x, y, .. } => {
+                    self.desktop_cursor_xy = (*x, *y);
+                    if inside(*x, *y) {
+                        self.webview_commands.push(WebViewCommand::DesktopInput {
+                            tab_id: active_tab_id,
+                            event: DesktopWebInput::MouseMove {
+                                x: (*x - rect[0]) as f64,
+                                y: (*y - rect[1]) as f64,
+                                modifiers: 0,
+                            },
+                        });
+                        return true;
+                    }
+                    false
+                }
+                InputMsg::PointerPressed {
+                    x,
+                    y,
+                    button,
+                    modifiers,
+                    ..
+                } => {
+                    self.desktop_cursor_xy = (*x, *y);
+                    if inside(*x, *y) {
+                        self.desktop_webview_focused = true;
+                        self.focus_address = false;
+                        self.webview_commands.push(WebViewCommand::DesktopInput {
+                            tab_id: active_tab_id,
+                            event: DesktopWebInput::MouseDown {
+                                x: (*x - rect[0]) as f64,
+                                y: (*y - rect[1]) as f64,
+                                button: btn_name(button),
+                                click_count: 1,
+                                modifiers: *modifiers,
+                            },
+                        });
+                        return true;
+                    }
+                    self.desktop_webview_focused = false;
+                    self.desktop_webview_ime_rect = None;
+                    false
+                }
+                InputMsg::PointerReleased {
+                    x,
+                    y,
+                    button,
+                    modifiers,
+                    ..
+                } => {
+                    self.desktop_cursor_xy = (*x, *y);
+                    if inside(*x, *y) || self.desktop_webview_focused {
+                        self.webview_commands.push(WebViewCommand::DesktopInput {
+                            tab_id: active_tab_id,
+                            event: DesktopWebInput::MouseUp {
+                                x: (*x - rect[0]) as f64,
+                                y: (*y - rect[1]) as f64,
+                                button: btn_name(button),
+                                click_count: 1,
+                                modifiers: *modifiers,
+                            },
+                        });
+                        return inside(*x, *y);
+                    }
+                    false
+                }
+                InputMsg::Scroll { dx, dy, .. } => {
+                    let (cx, cy) = self.desktop_cursor_xy;
+                    if inside(cx, cy) {
+                        self.webview_commands.push(WebViewCommand::DesktopInput {
+                            tab_id: active_tab_id,
+                            event: DesktopWebInput::Wheel {
+                                x: (cx - rect[0]) as f64,
+                                y: (cy - rect[1]) as f64,
+                                dx: -(*dx as f64),
+                                dy: -(*dy as f64),
+                                modifiers: 0,
+                            },
+                        });
+                        return true;
+                    }
+                    false
+                }
+                InputMsg::KeyPressed { key, modifiers, .. } => {
+                    if !self.desktop_webview_focused
+                        || Self::is_desktop_chrome_shortcut(*key, *modifiers)
+                    {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::KeyDown {
+                            vk: *key,
+                            modifiers: *modifiers,
+                        },
+                    });
+                    true
+                }
+                InputMsg::KeyReleased { key, modifiers, .. } => {
+                    if !self.desktop_webview_focused
+                        || Self::is_desktop_chrome_shortcut(*key, *modifiers)
+                    {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::KeyUp {
+                            vk: *key,
+                            modifiers: *modifiers,
+                        },
+                    });
+                    true
+                }
+                InputMsg::CharTyped { ch, .. } => {
+                    if !self.desktop_webview_focused {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::InsertText {
+                            text: ch.to_string(),
+                        },
+                    });
+                    true
+                }
+                InputMsg::ImeCommit { text, .. } => {
+                    if !self.desktop_webview_focused {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::InsertText { text: text.clone() },
+                    });
+                    true
+                }
+                InputMsg::ImePreedit { text, .. } => {
+                    if !self.desktop_webview_focused {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::ImePreedit { text: text.clone() },
+                    });
+                    true
+                }
+                InputMsg::ImeCancelled { .. } => {
+                    if !self.desktop_webview_focused {
+                        return false;
+                    }
+                    self.webview_commands.push(WebViewCommand::DesktopInput {
+                        tab_id: active_tab_id,
+                        event: DesktopWebInput::ImeCancel,
+                    });
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
     #[cfg(windows)]
     fn sync_webview_probe(&mut self, narrow: bool) {
         let Some(opts) = self.webview_options.clone() else {
@@ -8267,6 +8699,15 @@ impl AutoscapeHost {
                 crate::webview_probe::WebViewOutcome::DownloadOpenCenter => {
                     self.set_downloads_panel(false);
                     self.open_download_center();
+                }
+                crate::webview_probe::WebViewOutcome::DesktopFrameReady { tab_id, .. } => {
+                    let count = self.desktop_surface_frames.entry(tab_id).or_insert(0);
+                    *count += 1;
+                }
+                crate::webview_probe::WebViewOutcome::DesktopImeState { tab_id, rect } => {
+                    if self.active_tab().id == tab_id {
+                        self.desktop_webview_ime_rect = rect;
+                    }
                 }
                 other @ (crate::webview_probe::WebViewOutcome::ProcessFailed { .. }
                 | crate::webview_probe::WebViewOutcome::BrowserProcessExited { .. }) => {

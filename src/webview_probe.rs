@@ -18,13 +18,14 @@ mod downloads_popup;
 use crate::site_permissions::{PermissionAnswer, PermissionPrompt};
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2Environment,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2Environment,
     ICoreWebView2Environment5, ICoreWebView2Environment8, ICoreWebView2Environment9,
     ICoreWebView2EnvironmentOptions, ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2_7,
     ICoreWebView2_8, ICoreWebView2NavigationStartingEventArgs3,
@@ -47,7 +48,8 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    CustomItemSelectedEventHandler, DOMContentLoadedEventHandler,
+    CustomItemSelectedEventHandler, DevToolsProtocolEventReceivedEventHandler,
+    DOMContentLoadedEventHandler,
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
     HistoryChangedEventHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
@@ -77,14 +79,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClientRect,
-    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP,
-    IDC_ARROW, MA_NOACTIVATE, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
-    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, GetClientRect, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
+    PeekMessageW, PostMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+    HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
+    MA_NOACTIVATE, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_ENDSESSION,
     WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST,
     WM_PAINT, WM_QUERYENDSESSION, WNDCLASSW, WNDCLASS_STYLES, WNDPROC,
@@ -220,6 +223,161 @@ pub enum WebViewCommand {
     SetPrivacyShield {
         enabled: bool,
     },
+    /// PLAN-062: Update logical viewport & DPI scale for offscreen desktop WebView2.
+    SetDesktopViewport {
+        width: f32,
+        height: f32,
+        scale: f32,
+    },
+    /// PLAN-062: Notify offscreen desktop WebView2 of virtual window visibility.
+    SetDesktopVisible {
+        visible: bool,
+    },
+    /// PLAN-062: Synthesized pointer/wheel/keyboard/IME input forwarded via CDP.
+    DesktopInput {
+        tab_id: usize,
+        event: DesktopWebInput,
+    },
+}
+
+/// PLAN-062: Pure desktop surface key for `live-surface://<key>` and `media_poster`.
+pub fn desktop_surface_key(tab_id: usize) -> String {
+    format!("live:autoscape-wv-{tab_id}")
+}
+
+/// PLAN-062: Synthesized input events forwarded to an offscreen WebView2 tab over CDP.
+#[derive(Clone, Debug)]
+pub enum DesktopWebInput {
+    MouseMove {
+        x: f64,
+        y: f64,
+        modifiers: u8,
+    },
+    MouseDown {
+        x: f64,
+        y: f64,
+        button: &'static str,
+        click_count: i32,
+        modifiers: u8,
+    },
+    MouseUp {
+        x: f64,
+        y: f64,
+        button: &'static str,
+        click_count: i32,
+        modifiers: u8,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        modifiers: u8,
+    },
+    KeyDown {
+        vk: u32,
+        modifiers: u8,
+    },
+    KeyUp {
+        vk: u32,
+        modifiers: u8,
+    },
+    InsertText {
+        text: String,
+    },
+    ImePreedit {
+        text: String,
+    },
+    ImeCancel,
+}
+
+/// PLAN-062: Convert AutoUI wire modifier bits (Shift=1, Ctrl=2, Alt=4, Meta=8)
+/// to CDP modifier bits (Alt=1, Ctrl=2, Meta=4, Shift=8).
+pub fn wire_modifiers_to_cdp(wire_mods: u8) -> u8 {
+    let mut cdp = 0u8;
+    if wire_mods & 1 != 0 {
+        cdp |= 8; // Shift
+    }
+    if wire_mods & 2 != 0 {
+        cdp |= 2; // Ctrl
+    }
+    if wire_mods & 4 != 0 {
+        cdp |= 1; // Alt
+    }
+    if wire_mods & 8 != 0 {
+        cdp |= 4; // Meta
+    }
+    cdp
+}
+
+/// PLAN-062: Map Windows virtual-key code to CDP `(key, code)` strings.
+pub fn vk_to_cdp_key(vk: u32) -> (&'static str, &'static str) {
+    match vk {
+        0x08 => ("Backspace", "Backspace"),
+        0x09 => ("Tab", "Tab"),
+        0x0D => ("Enter", "Enter"),
+        0x1B => ("Escape", "Escape"),
+        0x20 => (" ", "Space"),
+        0x21 => ("PageUp", "PageUp"),
+        0x22 => ("PageDown", "PageDown"),
+        0x23 => ("End", "End"),
+        0x24 => ("Home", "Home"),
+        0x25 => ("ArrowLeft", "ArrowLeft"),
+        0x26 => ("ArrowUp", "ArrowUp"),
+        0x27 => ("ArrowRight", "ArrowRight"),
+        0x28 => ("ArrowDown", "ArrowDown"),
+        0x2D => ("Insert", "Insert"),
+        0x2E => ("Delete", "Delete"),
+        0x30 => ("0", "Digit0"),
+        0x31 => ("1", "Digit1"),
+        0x32 => ("2", "Digit2"),
+        0x33 => ("3", "Digit3"),
+        0x34 => ("4", "Digit4"),
+        0x35 => ("5", "Digit5"),
+        0x36 => ("6", "Digit6"),
+        0x37 => ("7", "Digit7"),
+        0x38 => ("8", "Digit8"),
+        0x39 => ("9", "Digit9"),
+        0x41 => ("a", "KeyA"),
+        0x42 => ("b", "KeyB"),
+        0x43 => ("c", "KeyC"),
+        0x44 => ("d", "KeyD"),
+        0x45 => ("e", "KeyE"),
+        0x46 => ("f", "KeyF"),
+        0x47 => ("g", "KeyG"),
+        0x48 => ("h", "KeyH"),
+        0x49 => ("i", "KeyI"),
+        0x4A => ("j", "KeyJ"),
+        0x4B => ("k", "KeyK"),
+        0x4C => ("l", "KeyL"),
+        0x4D => ("m", "KeyM"),
+        0x4E => ("n", "KeyN"),
+        0x4F => ("o", "KeyO"),
+        0x50 => ("p", "KeyP"),
+        0x51 => ("q", "KeyQ"),
+        0x52 => ("r", "KeyR"),
+        0x53 => ("s", "KeyS"),
+        0x54 => ("t", "KeyT"),
+        0x55 => ("u", "KeyU"),
+        0x56 => ("v", "KeyV"),
+        0x57 => ("w", "KeyW"),
+        0x58 => ("x", "KeyX"),
+        0x59 => ("y", "KeyY"),
+        0x5A => ("z", "KeyZ"),
+        0x70 => ("F1", "F1"),
+        0x71 => ("F2", "F2"),
+        0x72 => ("F3", "F3"),
+        0x73 => ("F4", "F4"),
+        0x74 => ("F5", "F5"),
+        0x75 => ("F6", "F6"),
+        0x76 => ("F7", "F7"),
+        0x77 => ("F8", "F8"),
+        0x78 => ("F9", "F9"),
+        0x79 => ("F10", "F10"),
+        0x7A => ("F11", "F11"),
+        0x7B => ("F12", "F12"),
+        _ => ("Unidentified", ""),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -359,6 +517,17 @@ pub enum WebViewOutcome {
         process_id: u32,
         kind: i32,
         reason: String,
+    },
+    /// PLAN-062: A fresh offscreen WebView2 frame was published to `media_poster`.
+    DesktopFrameReady {
+        tab_id: usize,
+        width: u32,
+        height: u32,
+    },
+    /// PLAN-062: Active editable element caret/rect inside the offscreen WebView2 tab.
+    DesktopImeState {
+        tab_id: usize,
+        rect: Option<[f32; 4]>,
     },
 }
 
@@ -558,6 +727,8 @@ struct TabComHandle {
     webview: ICoreWebView2,
     permissions_ready: bool,
     applied_filters: Vec<(String, i32)>,
+    screencast_receiver: Option<ICoreWebView2DevToolsProtocolEventReceiver>,
+    screencast_token: i64,
 }
 
 #[derive(Clone)]
@@ -856,6 +1027,13 @@ struct ProbeState {
     apply_cache: WebViewApplyCache,
     /// PLAN-058: throttle thumbnail capture per URL (at most once every 120s).
     thumbnail_captured_at: HashMap<String, Instant>,
+    /// PLAN-062: offscreen virtual desktop WebView2 state.
+    desktop_viewport: (f32, f32),
+    desktop_scale: f32,
+    desktop_visible: bool,
+    desktop_screencast_active: HashSet<usize>,
+    desktop_last_frame_at: HashMap<usize, Instant>,
+    desktop_screenshot_inflight: HashSet<usize>,
     report: ProbeReport,
 }
 
@@ -914,6 +1092,12 @@ impl ProbeState {
             spare_creating: false,
             apply_cache: WebViewApplyCache::default(),
             thumbnail_captured_at: HashMap::new(),
+            desktop_viewport: (1180.0, 760.0),
+            desktop_scale: 1.0,
+            desktop_visible: true,
+            desktop_screencast_active: HashSet::new(),
+            desktop_last_frame_at: HashMap::new(),
+            desktop_screenshot_inflight: HashSet::new(),
             report: ProbeReport {
                 desktop_mode,
                 init_phase: "idle_before_first_web_tab".to_string(),
@@ -1910,6 +2094,184 @@ fn ensure_webview_host_hwnd(owner: HWND) -> Option<HWND> {
     .ok()
 }
 
+/// PLAN-062: Hidden offscreen host HWND for virtual-desktop WebView2 tabs.
+/// Uses `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + `WS_POPUP` without `WS_VISIBLE`,
+/// and is never passed to `ShowWindow` / `SWP_SHOWWINDOW` (zero visible top-level HWNDs).
+fn ensure_desktop_offscreen_host_hwnd(width_px: i32, height_px: i32) -> Option<HWND> {
+    static CLASS_INIT: std::sync::Once = std::sync::Once::new();
+    let class_name = HSTRING::from("AutoScapeOffscreenWebViewHostClass");
+    CLASS_INIT.call_once(|| {
+        let wc = WNDCLASSW {
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(webview_host_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+    let title = HSTRING::from("AutoScapeOffscreenWebViewHost");
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            width_px.max(64),
+            height_px.max(64),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()
+}
+
+/// PLAN-062: Drain queued Win32/COM messages on the RQ client thread (non-blocking).
+fn pump_win32_messages_nonblocking() {
+    let mut msg = MSG::default();
+    for _ in 0..64 {
+        let has = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() };
+        if !has {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn publish_desktop_encoded_frame(tab_id: usize, b64: &str) {
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return;
+    };
+    if bytes.len() < 32 {
+        return;
+    }
+    let key = desktop_surface_key(tab_id);
+    if let Some((w, h)) = auto_ui_runtime::ui::media_poster::publish_encoded(&key, &bytes) {
+        with_probe(|state| {
+            if state.closing_all || state.tabs.get(&tab_id).is_none_or(|t| t.closed) {
+                auto_ui_runtime::ui::media_poster::clear(&key);
+                return;
+            }
+            state.desktop_last_frame_at.insert(tab_id, Instant::now());
+            push_probe_outcome!(
+                state,
+                WebViewOutcome::DesktopFrameReady {
+                    tab_id,
+                    width: w,
+                    height: h,
+                }
+            );
+        });
+    }
+}
+
+fn request_desktop_screenshot_kick(tab_id: usize, wv: &ICoreWebView2) {
+    let allowed = with_probe(|state| {
+        if !state.options.desktop_mode || state.closing_all || !state.desktop_visible {
+            return false;
+        }
+        if state.tabs.get(&tab_id).is_none_or(|t| t.closed) {
+            return false;
+        }
+        state.desktop_screenshot_inflight.insert(tab_id)
+    })
+    .unwrap_or(false);
+    if !allowed {
+        return;
+    }
+    let method = HSTRING::from("Page.captureScreenshot");
+    let params = HSTRING::from(r#"{"format":"jpeg","quality":82,"optimizeForSpeed":true}"#);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+        move |err, result_json| {
+            with_probe(|state| {
+                state.desktop_screenshot_inflight.remove(&tab_id);
+            });
+            if err.is_ok() {
+                if let Some(b64) = serde_json::from_str::<serde_json::Value>(&result_json)
+                    .ok()
+                    .and_then(|v| v.get("data").and_then(|d| d.as_str()).map(str::to_string))
+                {
+                    publish_desktop_encoded_frame(tab_id, &b64);
+                }
+            }
+            Ok(())
+        },
+    ));
+    let call = unsafe {
+        wv.CallDevToolsProtocolMethod(
+            PCWSTR::from_raw(method.as_ptr()),
+            PCWSTR::from_raw(params.as_ptr()),
+            &handler,
+        )
+    };
+    if call.is_err() {
+        with_probe(|state| {
+            state.desktop_screenshot_inflight.remove(&tab_id);
+        });
+    }
+}
+
+fn send_cdp_fire_and_forget(wv: &ICoreWebView2, method: &str, params_json: &str) {
+    let hmethod = HSTRING::from(method);
+    let hparams = HSTRING::from(params_json);
+    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe {
+        wv.CallDevToolsProtocolMethod(
+            PCWSTR::from_raw(hmethod.as_ptr()),
+            PCWSTR::from_raw(hparams.as_ptr()),
+            &handler,
+        )
+    };
+}
+
+fn probe_desktop_active_editable_rect(tab_id: usize, wv: &ICoreWebView2) {
+    let script = HSTRING::from(
+        r#"(() => {
+  const el = document.activeElement;
+  if (!el) return null;
+  const tag = (el.tagName || '').toUpperCase();
+  const editable = tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+  if (!editable) return null;
+  const r = el.getBoundingClientRect();
+  return [r.x, r.y, Math.max(1, r.width), Math.max(16, r.height)];
+})()"#,
+    );
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |err, result_json| {
+        if err.is_err() {
+            return Ok(());
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(&result_json).ok();
+        let rect = parsed.and_then(|v| {
+            let arr = v.as_array()?;
+            if arr.len() != 4 {
+                return None;
+            }
+            Some([
+                arr[0].as_f64()? as f32,
+                arr[1].as_f64()? as f32,
+                arr[2].as_f64()? as f32,
+                arr[3].as_f64()? as f32,
+            ])
+        });
+        with_probe(|state| {
+            push_probe_outcome!(state, WebViewOutcome::DesktopImeState { tab_id, rect });
+        });
+        Ok(())
+    }));
+    let _ = unsafe { wv.ExecuteScript(PCWSTR::from_raw(script.as_ptr()), &handler) };
+}
+
 fn drive_pending_controllers() {
     let work = with_probe(|state| {
         // An external process can share this profile and keep the browser
@@ -1920,7 +2282,16 @@ fn drive_pending_controllers() {
             return None;
         }
         let env = state.env.clone()?;
-        let hwnd = resolve_host_hwnd(state)?;
+        let desktop_mode = state.options.desktop_mode;
+        let desktop_px = (
+            (state.desktop_viewport.0 * state.desktop_scale.max(1.0)).round() as i32,
+            (state.desktop_viewport.1 * state.desktop_scale.max(1.0)).round() as i32,
+        );
+        let hwnd = if desktop_mode {
+            None
+        } else {
+            Some(resolve_host_hwnd(state)?)
+        };
         let existing_wv_host = state
             .webview_host_hwnd
             .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
@@ -1947,15 +2318,21 @@ fn drive_pending_controllers() {
                 tab.controller_pending = true;
             }
         }
-        Some((env, hwnd, existing_wv_host, waiting))
+        Some((env, hwnd, desktop_mode, desktop_px, existing_wv_host, waiting))
     })
     .flatten();
 
-    let Some((env, hwnd, existing_wv_host, waiting)) = work else {
+    let Some((env, hwnd, desktop_mode, desktop_px, existing_wv_host, waiting)) = work else {
         return;
     };
 
-    let wv_host = match existing_wv_host.or_else(|| ensure_webview_host_hwnd(hwnd)) {
+    let wv_host = match existing_wv_host.or_else(|| {
+        if desktop_mode {
+            ensure_desktop_offscreen_host_hwnd(desktop_px.0, desktop_px.1)
+        } else {
+            hwnd.and_then(ensure_webview_host_hwnd)
+        }
+    }) {
         Some(h) => {
             with_probe(|state| {
                 state.webview_host_hwnd = Some(h);
@@ -2256,6 +2633,45 @@ fn attach_ready_controller(
         }
     };
 
+    let desktop_mode = with_probe(|state| state.options.desktop_mode).unwrap_or(false);
+    let mut screencast_receiver: Option<ICoreWebView2DevToolsProtocolEventReceiver> = None;
+    let mut screencast_token = 0i64;
+    if desktop_mode {
+        let ev_name = HSTRING::from("Page.screencastFrame");
+        if let Ok(receiver) = unsafe {
+            webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_name.as_ptr()))
+        } {
+            let wv_ack = webview.clone();
+            let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+                move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let mut raw = PWSTR::null();
+                    if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+                        return Ok(());
+                    }
+                    let json_str = take_pwstr(raw);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
+                        if let Some(sid) = v.get("sessionId").and_then(|s| s.as_i64()) {
+                            let ack = format!(r#"{{"sessionId":{sid}}}"#);
+                            send_cdp_fire_and_forget(&wv_ack, "Page.screencastFrameAck", &ack);
+                        }
+                        if let Some(b64) = v.get("data").and_then(|d| d.as_str()) {
+                            publish_desktop_encoded_frame(tab_id, b64);
+                        }
+                    }
+                    Ok(())
+                },
+            ));
+            if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut screencast_token) }
+                .is_ok()
+            {
+                screencast_receiver = Some(receiver);
+            }
+        }
+    }
+
     let already_audited = with_probe(|state| {
         state.last_controller_closed_at = None;
         state.last_dark_mode = Some(dark);
@@ -2272,6 +2688,8 @@ fn attach_ready_controller(
                 webview: webview.clone(),
                 permissions_ready: audited,
                 applied_filters,
+                screencast_receiver,
+                screencast_token,
             },
         );
         audited
@@ -3033,9 +3451,11 @@ unsafe fn configure_security_and_handlers(
             });
             // PLAN-048: asynchronously probe for visible password/OTP inputs (values never read).
             if let (Some(probe_url), Some(wv)) = (committed_probe_url, sender) {
+                // PLAN-062: trigger an immediate first-frame screenshot kick in desktop mode.
+                request_desktop_screenshot_kick(tab_id, &wv);
                 // PLAN-058: capture a throttled JPEG thumbnail for the `about:start` Top Sites card grid.
                 let should_capture_thumb = with_probe(|state| {
-                    if state.options.probe_mode || state.closing_all {
+                    if state.options.probe_mode || state.options.desktop_mode || state.closing_all {
                         return false;
                     }
                     let is_visible_active = state
@@ -4383,6 +4803,150 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
 }
 
 fn apply_layout_outside_borrow(layout: WebViewLayout) {
+    let is_desktop = with_probe(|state| state.options.desktop_mode).unwrap_or(false);
+    if is_desktop {
+        let snap = with_probe(|state| {
+            state.last_layout = Some(layout);
+            let scale = state.desktop_scale.max(1.0);
+            let client_w = (state.desktop_viewport.0 * scale).round().max(64.0) as i32;
+            let client_h = (state.desktop_viewport.1 * scale).round().max(64.0) as i32;
+            let rect_arr = compute_bounds_from_client(client_w, client_h, scale as f64, &layout);
+            let divider_px = (40.0 * scale as f64).round() as i32;
+            let (popup_rect_opt, pane_local_rects) =
+                compute_webview_pane_rects(rect_arr, &layout, divider_px);
+            let eff_rect = popup_rect_opt.unwrap_or(rect_arr);
+            let eff_w = (eff_rect[2] - eff_rect[0]).max(64);
+            let eff_h = (eff_rect[3] - eff_rect[1]).max(64);
+            let wv_host = state
+                .webview_host_hwnd
+                .filter(|&h| unsafe { IsWindow(Some(h)).as_bool() });
+            let dark_now = auto_ui_runtime::ui::style::theme::dark_mode();
+            let theme_changed =
+                if state.last_dark_mode != Some(dark_now) && !state.com_tabs.is_empty() {
+                    state.last_dark_mode = Some(dark_now);
+                    Some(dark_now)
+                } else {
+                    None
+                };
+
+            let mut updates = Vec::new();
+            let mut screencast_ops = Vec::new();
+            let mut kick_targets = Vec::new();
+            for (&tab_id, com) in &state.com_tabs {
+                let ctrl_gen = state
+                    .tabs
+                    .get(&tab_id)
+                    .map(|t| t.controller_generation)
+                    .unwrap_or(0);
+                let pane_opt = pane_local_rects.iter().find(|(id, _)| *id == tab_id);
+                let tab_visible = pane_opt.is_some() && state.desktop_visible;
+                let target_rect = match pane_opt {
+                    Some((_, r)) => RECT {
+                        left: r[0],
+                        top: r[1],
+                        right: r[2],
+                        bottom: r[3],
+                    },
+                    None => RECT {
+                        left: 0,
+                        top: 0,
+                        right: eff_w,
+                        bottom: eff_h,
+                    },
+                };
+                let rect_arr = [
+                    target_rect.left,
+                    target_rect.top,
+                    target_rect.right,
+                    target_rect.bottom,
+                ];
+                let bounds_dirty = state.apply_cache.should_apply_bounds(tab_id, ctrl_gen, rect_arr);
+                let vis_dirty =
+                    state.apply_cache.should_apply_visible(tab_id, ctrl_gen, tab_visible);
+                if bounds_dirty || vis_dirty || theme_changed.is_some() {
+                    updates.push((
+                        com.controller.clone(),
+                        target_rect,
+                        tab_visible,
+                        bounds_dirty,
+                        vis_dirty,
+                        theme_changed,
+                    ));
+                }
+                let active_cast = state.desktop_screencast_active.contains(&tab_id);
+                if tab_visible && com.permissions_ready && !active_cast {
+                    screencast_ops.push((tab_id, com.webview.clone(), true));
+                } else if !tab_visible && active_cast {
+                    screencast_ops.push((tab_id, com.webview.clone(), false));
+                }
+                if tab_visible && com.permissions_ready {
+                    let stale = state
+                        .desktop_last_frame_at
+                        .get(&tab_id)
+                        .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+                    if stale {
+                        kick_targets.push((tab_id, com.webview.clone()));
+                    }
+                }
+            }
+            (wv_host, eff_w, eff_h, updates, screencast_ops, kick_targets)
+        });
+        let Some((wv_host, eff_w, eff_h, updates, screencast_ops, kick_targets)) = snap else {
+            return;
+        };
+        if let Some(host_hwnd) = wv_host {
+            unsafe {
+                let _ = SetWindowPos(
+                    host_hwnd,
+                    None,
+                    0,
+                    0,
+                    eff_w,
+                    eff_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+        for (controller, target_rect, visible, bounds_dirty, vis_dirty, theme_dark) in updates {
+            unsafe {
+                if let Some(dark) = theme_dark {
+                    apply_controller_background(&controller, dark);
+                }
+                if bounds_dirty {
+                    let _ = controller.SetBounds(target_rect);
+                }
+                if vis_dirty {
+                    let _ = controller.SetIsVisible(visible);
+                }
+            }
+        }
+        for (tab_id, wv, start) in screencast_ops {
+            if start {
+                let params = json!({
+                    "format": "jpeg",
+                    "quality": 82,
+                    "everyNthFrame": 1,
+                    "maxWidth": eff_w,
+                    "maxHeight": eff_h,
+                })
+                .to_string();
+                send_cdp_fire_and_forget(&wv, "Page.startScreencast", &params);
+                with_probe(|state| {
+                    state.desktop_screencast_active.insert(tab_id);
+                });
+            } else {
+                send_cdp_fire_and_forget(&wv, "Page.stopScreencast", "{}");
+                with_probe(|state| {
+                    state.desktop_screencast_active.remove(&tab_id);
+                });
+            }
+        }
+        for (tab_id, wv) in kick_targets {
+            request_desktop_screenshot_kick(tab_id, &wv);
+        }
+        return;
+    }
+
     let snapshot = with_probe(|state| {
         state.last_layout = Some(layout);
         let hwnd = resolve_host_hwnd(state)?;
@@ -4670,6 +5234,15 @@ enum DeferredComAction {
     CrashRenderer(Option<ICoreWebView2Environment>),
     CrashGpu(Option<ICoreWebView2Environment>),
     CrashBrowser(Option<ICoreWebView2Environment>),
+    DesktopInput {
+        tab_id: usize,
+        event: DesktopWebInput,
+        webview: ICoreWebView2,
+    },
+    DesktopKickScreenshot {
+        tab_id: usize,
+        webview: ICoreWebView2,
+    },
 }
 
 /// UI 线程 tick 驱动：执行宿主发出的 WebView2 命令、同步视口几何与菜单叠加观测，并
@@ -4683,6 +5256,9 @@ pub fn sync_on_ui_thread(
         return Vec::new();
     }
     ensure_probe(options);
+    if options.desktop_mode {
+        pump_win32_messages_nonblocking();
+    }
 
     let (inactive, expired) = with_probe(|state| {
         let inactive = state.permissions.set_active(layout.permission_tab);
@@ -4730,7 +5306,6 @@ pub fn sync_on_ui_thread(
                     entry.handoff_pending_gen = None;
 
                     if state.options.desktop_mode {
-                        let hwnd = resolve_host_hwnd(state);
                         if state.report.runtime_version.is_none()
                             && state.report.runtime_error.is_none()
                         {
@@ -4739,38 +5314,19 @@ pub fn sync_on_ui_thread(
                                 Err(err) => state.report.runtime_error = Some(err),
                             }
                         }
-                        if let Some(entry) = state.tabs.get_mut(&tab_id) {
-                            entry.pending_url = None;
-                        }
-                        let msg = "desktop_composition_seam_missing: AutoOS desktop broker has no external WebView surface seam (use independent window fallback)".to_string();
                         state.report.desktop_mode = true;
-                        state.report.init_phase = "desktop_composition_seam_missing".to_string();
                         state.report.composition_gap = Some(json!({
-                            "mode": "desktop-broker-headless",
-                            "host_hwnd_available": hwnd.is_some(),
-                            "external_surface_protocol": false,
+                            "mode": "desktop-offscreen-bm-shm",
+                            "host_hwnd_available": false,
+                            "visible_top_level_hwnd": false,
+                            "external_surface_protocol": true,
                             "dcomp_target_available": false,
                             "dxgi_shared_texture_import": false,
-                            "visibility_notification_protocol": false,
-                            "dpi_scale_protocol": false,
-                            "ime_request_forwarded_by_desktop_broker": false,
+                            "visibility_notification_protocol": true,
+                            "dpi_scale_protocol": true,
+                            "ime_request_forwarded_by_desktop_broker": true,
                             "fallback": "independent_window",
                         }));
-                        state.report.failures.push(json!({
-                            "tab_id": tab_id,
-                            "generation": generation,
-                            "url": url,
-                            "web_error_status": 0,
-                            "message": msg,
-                        }));
-                        push_probe_outcome!(state, WebViewOutcome::Failed {
-                            tab_id,
-                            generation,
-                            url,
-                            message: msg,
-                            web_error_status: 0,
-                        });
-                        continue;
                     }
 
                     if let Some(err) = &state.env_failed {
@@ -4868,6 +5424,10 @@ pub fn sync_on_ui_thread(
                     }
                     if let Some(com) = state.com_tabs.remove(&tab_id) {
                         state.apply_cache.remove(tab_id);
+                        state.desktop_screencast_active.remove(&tab_id);
+                        state.desktop_last_frame_at.remove(&tab_id);
+                        state.desktop_screenshot_inflight.remove(&tab_id);
+                        auto_ui_runtime::ui::media_poster::clear(&desktop_surface_key(tab_id));
                         // The tab's undecided downloads end with its WebView.
                         crate::downloads::platform::forget_tab(tab_id);
                         if state.com_tabs.is_empty()
@@ -5132,6 +5692,46 @@ pub fn sync_on_ui_thread(
                         }
                     }
                 }
+                WebViewCommand::SetDesktopViewport {
+                    width,
+                    height,
+                    scale,
+                } => {
+                    if width.is_finite() && height.is_finite() && width >= 64.0 && height >= 64.0 {
+                        state.desktop_viewport = (width, height);
+                    }
+                    if scale.is_finite() && scale > 0.0 {
+                        state.desktop_scale = scale;
+                    }
+                    if state.options.desktop_mode {
+                        if let Some(com) = state.com_tabs.get(&layout.active_tab_id) {
+                            actions.push(DeferredComAction::DesktopKickScreenshot {
+                                tab_id: layout.active_tab_id,
+                                webview: com.webview.clone(),
+                            });
+                        }
+                    }
+                }
+                WebViewCommand::SetDesktopVisible { visible } => {
+                    state.desktop_visible = visible;
+                    if visible && state.options.desktop_mode {
+                        if let Some(com) = state.com_tabs.get(&layout.active_tab_id) {
+                            actions.push(DeferredComAction::DesktopKickScreenshot {
+                                tab_id: layout.active_tab_id,
+                                webview: com.webview.clone(),
+                            });
+                        }
+                    }
+                }
+                WebViewCommand::DesktopInput { tab_id, event } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::DesktopInput {
+                            tab_id,
+                            event,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -5208,6 +5808,11 @@ pub fn sync_on_ui_thread(
                 let _ = unsafe { wv.Stop() };
             }
             DeferredComAction::CloseTab(com) => {
+                if let Some(receiver) = &com.screencast_receiver {
+                    let _ = unsafe {
+                        receiver.remove_DevToolsProtocolEventReceived(com.screencast_token)
+                    };
+                }
                 let _ = unsafe { com.webview.Stop() };
                 let _ = unsafe { com.controller.Close() };
             }
@@ -5527,6 +6132,153 @@ pub fn sync_on_ui_thread(
                     );
                 }
             }
+            DeferredComAction::DesktopInput {
+                tab_id,
+                event,
+                webview,
+            } => {
+                let mut kick = false;
+                let mut probe_ime = false;
+                match event {
+                    DesktopWebInput::MouseMove { x, y, modifiers } => {
+                        let params = json!({
+                            "type": "mouseMoved",
+                            "x": x,
+                            "y": y,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchMouseEvent", &params);
+                    }
+                    DesktopWebInput::MouseDown {
+                        x,
+                        y,
+                        button,
+                        click_count,
+                        modifiers,
+                    } => {
+                        let params = json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": button,
+                            "clickCount": click_count,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchMouseEvent", &params);
+                    }
+                    DesktopWebInput::MouseUp {
+                        x,
+                        y,
+                        button,
+                        click_count,
+                        modifiers,
+                    } => {
+                        let params = json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": button,
+                            "clickCount": click_count,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchMouseEvent", &params);
+                        kick = true;
+                        probe_ime = true;
+                    }
+                    DesktopWebInput::Wheel {
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        modifiers,
+                    } => {
+                        let params = json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": dx,
+                            "deltaY": dy,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchMouseEvent", &params);
+                        kick = true;
+                    }
+                    DesktopWebInput::KeyDown { vk, modifiers } => {
+                        let (key, code) = vk_to_cdp_key(vk);
+                        let params = json!({
+                            "type": "rawKeyDown",
+                            "windowsVirtualKeyCode": vk,
+                            "key": key,
+                            "code": code,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchKeyEvent", &params);
+                        if vk == 0x09 {
+                            probe_ime = true;
+                        }
+                        kick = true;
+                    }
+                    DesktopWebInput::KeyUp { vk, modifiers } => {
+                        let (key, code) = vk_to_cdp_key(vk);
+                        let params = json!({
+                            "type": "keyUp",
+                            "windowsVirtualKeyCode": vk,
+                            "key": key,
+                            "code": code,
+                            "modifiers": wire_modifiers_to_cdp(modifiers),
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.dispatchKeyEvent", &params);
+                    }
+                    DesktopWebInput::InsertText { text } => {
+                        let params = json!({ "text": text }).to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.insertText", &params);
+                        kick = true;
+                    }
+                    DesktopWebInput::ImePreedit { text } => {
+                        let len = text.encode_utf16().count();
+                        let params = json!({
+                            "text": text,
+                            "selectionStart": len,
+                            "selectionEnd": len,
+                        })
+                        .to_string();
+                        send_cdp_fire_and_forget(&webview, "Input.imeSetComposition", &params);
+                        kick = true;
+                    }
+                    DesktopWebInput::ImeCancel => {
+                        send_cdp_fire_and_forget(
+                            &webview,
+                            "Input.imeSetComposition",
+                            r#"{"text":"","selectionStart":0,"selectionEnd":0}"#,
+                        );
+                        kick = true;
+                    }
+                }
+                if probe_ime {
+                    probe_desktop_active_editable_rect(tab_id, &webview);
+                }
+                if kick {
+                    let needs_kick = with_probe(|state| {
+                        state
+                            .desktop_last_frame_at
+                            .get(&tab_id)
+                            .is_none_or(|t| t.elapsed() > Duration::from_millis(80))
+                    })
+                    .unwrap_or(false);
+                    if needs_kick {
+                        request_desktop_screenshot_kick(tab_id, &webview);
+                    }
+                }
+            }
+            DeferredComAction::DesktopKickScreenshot { tab_id, webview } => {
+                request_desktop_screenshot_kick(tab_id, &webview);
+            }
         }
     }
 
@@ -5576,6 +6328,9 @@ pub fn sync_on_ui_thread(
     apply_layout_outside_borrow(layout);
     drive_pending_evals();
     crate::downloads::platform::on_tick();
+    if options.desktop_mode {
+        pump_win32_messages_nonblocking();
+    }
 
     with_probe(|state| {
         trim_report_logs(&mut state.report);
@@ -5600,7 +6355,13 @@ pub fn close_all_on_ui_thread() {
     let taken = with_probe(|state| {
         state.closing_all = true;
         state.apply_cache.clear();
+        state.desktop_screencast_active.clear();
+        state.desktop_last_frame_at.clear();
+        state.desktop_screenshot_inflight.clear();
         let coms = std::mem::take(&mut state.com_tabs);
+        for &tab_id in coms.keys() {
+            auto_ui_runtime::ui::media_poster::clear(&desktop_surface_key(tab_id));
+        }
         let spare = state.spare_controller.take();
         state.spare_creating = false;
         state.profile_audited_env_gen = 0;
@@ -5657,9 +6418,13 @@ pub fn close_all_on_ui_thread() {
         let _ = unsafe { sp.controller.Close() };
     }
     for (_, com) in coms {
+        if let Some(receiver) = &com.screencast_receiver {
+            let _ = unsafe { receiver.remove_DevToolsProtocolEventReceived(com.screencast_token) };
+        }
         let _ = unsafe { com.webview.Stop() };
         let _ = unsafe { com.controller.Close() };
     }
+    pump_win32_messages_nonblocking();
     if let Some(h_hwnd) = wv_host {
         if unsafe { IsWindow(Some(h_hwnd)).as_bool() } {
             let _ = unsafe { DestroyWindow(h_hwnd) };
@@ -5969,5 +6734,21 @@ mod plan057_unit_tests {
         }
         let h = menu_total_height_dip();
         assert!(h < 760.0, "expected compact menu height < 760 DIP, got {h}");
+    }
+
+    #[test]
+    fn p062_desktop_helpers_map_modifiers_keys_and_surface_key() {
+        assert_eq!(desktop_surface_key(7), "live:autoscape-wv-7");
+        assert_eq!(wire_modifiers_to_cdp(0), 0);
+        assert_eq!(wire_modifiers_to_cdp(1), 8); // Shift
+        assert_eq!(wire_modifiers_to_cdp(2), 2); // Ctrl
+        assert_eq!(wire_modifiers_to_cdp(4), 1); // Alt
+        assert_eq!(wire_modifiers_to_cdp(8), 4); // Meta
+        assert_eq!(wire_modifiers_to_cdp(1 | 2), 10);
+        assert_eq!(vk_to_cdp_key(0x0D), ("Enter", "Enter"));
+        assert_eq!(vk_to_cdp_key(0x09), ("Tab", "Tab"));
+        assert_eq!(vk_to_cdp_key(0x41), ("a", "KeyA"));
+        assert_eq!(vk_to_cdp_key(0x35), ("5", "Digit5"));
+        assert_eq!(vk_to_cdp_key(0x74), ("F5", "F5"));
     }
 }

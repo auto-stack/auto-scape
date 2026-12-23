@@ -265,7 +265,13 @@ fn main() {
         (true, Some(endpoint)) if !endpoint.trim().is_empty() => Some(endpoint),
         (true, _) => invalid_launch("desktop mode requires --desktop-endpoint"),
         (false, Some(_)) => invalid_launch("--desktop-endpoint requires desktop mode"),
-        (false, None) => None,
+        (false, None) => match std::env::var("AUTO_OS_RQ_ENDPOINT") {
+            Ok(env_endpoint) if !env_endpoint.trim().is_empty() => {
+                desktop = true;
+                Some(env_endpoint)
+            }
+            _ => None,
+        },
     };
     if desktop && exit_on_script {
         invalid_launch("desktop mode closes through the AutoOS window lifecycle");
@@ -327,7 +333,7 @@ fn main() {
         host = host.with_autoweb_options(options);
     }
     #[cfg(windows)]
-    if !desktop || webview_probe {
+    if !headless {
         let profile_dir = webview_profile.unwrap_or_else(|| config_root.join("webview2-profile"));
         let proxy_args = host.proxy_manager().webview2_proxy_args();
         host = host.with_webview_probe(auto_scape::webview_probe::WebViewProbeOptions {
@@ -339,6 +345,10 @@ fn main() {
             spki_pin: if webview_probe { webview_spki_pin } else { None },
             proxy_args,
         });
+        if desktop {
+            let (w, h) = vm_window_size();
+            host.on_desktop_viewport_size(w, h);
+        }
     }
     let todo_project = todo_project.unwrap_or_else(|| {
         resources
@@ -556,11 +566,19 @@ fn main() {
     let window_result = match (shell_kind, desktop_endpoint) {
         (ShellKind::Auto, Some(endpoint)) => {
             let (width, height) = vm_window_size();
+            let adopt_name = std::env::var("AUTO_OS_RQ_ROUTE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto-scape".to_string());
+            let hello_app_name = std::env::var("AUTO_OS_RQ_APP")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto-scape".to_string());
             auto_scape::app_link::mark_desktop();
             run_native_client(
                 AutoscapeAutoWindow::default(),
                 ClientOpts {
-                    app_name: "auto-scape".into(),
+                    app_name: hello_app_name,
                     title: "AutoScape".into(),
                     width,
                     height,
@@ -570,7 +588,7 @@ fn main() {
                 },
                 ClientTarget::Desktop {
                     endpoint,
-                    app_name: "auto-scape".into(),
+                    app_name: adopt_name,
                 },
             )
         }
@@ -580,10 +598,18 @@ fn main() {
         }
         (ShellKind::Rust, Some(endpoint)) => {
             let (width, height) = vm_window_size();
+            let adopt_name = std::env::var("AUTO_OS_RQ_ROUTE")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto-scape".to_string());
+            let hello_app_name = std::env::var("AUTO_OS_RQ_APP")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "auto-scape".to_string());
             run_native_client(
                 AutoscapeWindow::default(),
                 ClientOpts {
-                    app_name: "auto-scape".into(),
+                    app_name: hello_app_name,
                     title: "AutoScape".into(),
                     width,
                     height,
@@ -593,7 +619,7 @@ fn main() {
                 },
                 ClientTarget::Desktop {
                     endpoint,
-                    app_name: "auto-scape".into(),
+                    app_name: adopt_name,
                 },
             )
         }

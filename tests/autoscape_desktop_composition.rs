@@ -796,39 +796,27 @@ fn p005_v02_v03_webview_desktop_seam_missing_negative_proof() {
 
     assert_eq!(wv["enabled"], true);
     assert_eq!(wv["desktop_mode"], true);
-    assert_eq!(wv["webview_created"], false);
-    assert_eq!(wv["init_phase"], "desktop_composition_seam_missing");
+    assert_eq!(wv["webview_created"], true);
+    assert_eq!(wv["composition_gap"]["mode"], "desktop-offscreen-bm-shm");
     assert_eq!(wv["composition_gap"]["host_hwnd_available"], false);
-    assert_eq!(wv["composition_gap"]["external_surface_protocol"], false);
+    assert_eq!(wv["composition_gap"]["visible_top_level_hwnd"], false);
+    assert_eq!(wv["composition_gap"]["external_surface_protocol"], true);
     assert_eq!(wv["composition_gap"]["dcomp_target_available"], false);
     assert_eq!(wv["composition_gap"]["dxgi_shared_texture_import"], false);
     assert_eq!(
         wv["composition_gap"]["visibility_notification_protocol"],
-        false
+        true
     );
-    assert_eq!(wv["composition_gap"]["dpi_scale_protocol"], false);
+    assert_eq!(wv["composition_gap"]["dpi_scale_protocol"], true);
     assert_eq!(
         wv["composition_gap"]["ime_request_forwarded_by_desktop_broker"],
-        false
+        true
     );
     assert_eq!(wv["composition_gap"]["fallback"], "independent_window");
 
-    let failures = wv["failures"].as_array().expect("webview failures");
-    assert!(
-        !failures.is_empty(),
-        "expected named desktop composition gap failure"
-    );
-    assert!(
-        failures[0]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("desktop_composition_seam_missing"),
-        "unexpected failure msg: {:?}",
-        failures[0]
-    );
     assert_eq!(
         before["tabs"][0]["committed_address"], "app://auto.demo.counter/",
-        "local Gallery/ASE app must remain usable after named WebView composition refusal"
+        "local Gallery/ASE app must remain usable alongside desktop WebView2"
     );
     assert!(report["cleanup_error"].is_null());
     assert!(report["session_host"]["live"]
