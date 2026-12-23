@@ -8,6 +8,9 @@
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TopSiteVisuals {
@@ -275,6 +278,116 @@ fn existing_nonempty_file(path: &Path, min_bytes: u64) -> Option<String> {
     }
 }
 
+const ICON_EXTS: &[&str] = &["png", "ico", "jpg", "webp", "gif"];
+const MAX_FAVICON_BYTES: usize = 256 * 1024;
+
+/// Detects image format from magic bytes, rejecting HTML error pages or invalid data.
+pub fn detect_icon_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("ico");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
+}
+
+fn find_cached_favicon(config_root: &Path, address: &str) -> Option<String> {
+    let i_dir = icons_dir(config_root);
+    let icon_key = origin_key(address);
+    for ext in ICON_EXTS {
+        if let Some(found) = existing_nonempty_file(&i_dir.join(format!("{icon_key}.{ext}")), 16) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+pub fn has_cached_favicon(config_root: &Path, address: &str) -> bool {
+    find_cached_favicon(config_root, address).is_some()
+}
+
+/// Validates and atomically caches a site favicon under `<config_root>/site-cache/icons/`.
+pub fn save_favicon_bytes(
+    config_root: &Path,
+    address: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if bytes.len() < 16 {
+        return Err("favicon bytes too small".to_string());
+    }
+    if bytes.len() > MAX_FAVICON_BYTES {
+        return Err("favicon exceeds 256 KiB limit".to_string());
+    }
+    let ext = detect_icon_extension(bytes)
+        .ok_or_else(|| "unsupported or invalid favicon format".to_string())?;
+    let path = icons_dir(config_root).join(format!("{}.{ext}", origin_key(address)));
+    atomic_write_bytes(&path, bytes)?;
+    Ok(path)
+}
+
+fn favicon_url_for(page_url: &str) -> Option<String> {
+    let trimmed = page_url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}/favicon.ico"))
+}
+
+/// Spawns a lightweight background fetch for `<origin>/favicon.ico`, honoring the active proxy.
+pub fn spawn_favicon_fetch(
+    config_root: PathBuf,
+    page_url: String,
+    proxy_url: Option<String>,
+    visual_epoch: Arc<AtomicU64>,
+) {
+    let Some(icon_url) = favicon_url_for(&page_url) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("autoscape-favicon".to_string())
+        .spawn(move || {
+            let mut builder = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::limited(4));
+            if let Some(p) = proxy_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Ok(proxy) = reqwest::Proxy::all(p) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+            let Ok(client) = builder.build() else {
+                return;
+            };
+            let Ok(resp) = client.get(&icon_url).send() else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let Ok(bytes) = resp.bytes() else {
+                return;
+            };
+            if save_favicon_bytes(&config_root, &page_url, &bytes).is_ok() {
+                visual_epoch.fetch_add(1, Ordering::Relaxed);
+                auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+            }
+        });
+}
+
 /// Resolves display domain, thumbnail `preview_src`, and favicon `icon_src` for a Top Site card.
 pub fn resolve_visuals(config_root: &Path, title: &str, address: &str) -> TopSiteVisuals {
     let domain = extract_domain(address);
@@ -290,10 +403,7 @@ pub fn resolve_visuals(config_root: &Path, title: &str, address: &str) -> TopSit
         })
         .unwrap_or_else(|| fallback_preview_svg(title, &domain));
 
-    let i_dir = icons_dir(config_root);
-    let icon_key = origin_key(address);
-    let icon_src = existing_nonempty_file(&i_dir.join(format!("{icon_key}.png")), 16)
-        .or_else(|| existing_nonempty_file(&i_dir.join(format!("{icon_key}.jpg")), 16))
+    let icon_src = find_cached_favicon(config_root, address)
         .unwrap_or_else(|| fallback_icon_svg(title, &domain));
 
     TopSiteVisuals {
@@ -372,5 +482,24 @@ mod tests {
 
         let hit = resolve_visuals(dir.path(), "知乎", addr);
         assert_eq!(hit.preview_src, saved.to_string_lossy().to_string());
+    }
+
+    #[test]
+    fn favicon_magic_bytes_validation_and_cache_switch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr = "https://github.com/auto-stack/auto-scape";
+
+        assert_eq!(detect_icon_extension(b"\x89PNG\r\n\x1a\n0123456789"), Some("png"));
+        assert_eq!(detect_icon_extension(&[0x00, 0x00, 0x01, 0x00, 1, 0, 16, 16]), Some("ico"));
+        assert_eq!(detect_icon_extension(b"<html>404</html>"), None);
+        assert!(save_favicon_bytes(dir.path(), addr, b"<html>not an icon</html>").is_err());
+
+        let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fake_png.extend_from_slice(&[0u8; 32]);
+        let saved = save_favicon_bytes(dir.path(), addr, &fake_png).expect("save png favicon");
+        assert!(saved.exists());
+        assert!(has_cached_favicon(dir.path(), addr));
+        let vis = resolve_visuals(dir.path(), "GitHub", addr);
+        assert_eq!(vis.icon_src, saved.to_string_lossy().to_string());
     }
 }

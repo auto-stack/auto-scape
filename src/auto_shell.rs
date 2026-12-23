@@ -489,6 +489,9 @@ pub struct AutoShellRuntime {
     pending_setting_notes_url: Option<String>,
     pending_setting_download_dir: Option<String>,
     pending_start_query: String,
+    pending_top_site_origin: Option<String>,
+    pending_top_site_title: String,
+    pending_top_site_url: String,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -1317,6 +1320,9 @@ impl AutoShellRuntime {
             pending_setting_notes_url: None,
             pending_setting_download_dir: None,
             pending_start_query: String::new(),
+            pending_top_site_origin: None,
+            pending_top_site_title: String::new(),
+            pending_top_site_url: String::new(),
         })
     }
 
@@ -2637,6 +2643,50 @@ impl AutoShellRuntime {
             }
             "top_site_restore_hidden" => {
                 let _ = host.restore_dismissed_top_sites();
+                Ok(())
+            }
+            "top_site_start_add" => {
+                self.pending_top_site_origin = None;
+                self.pending_top_site_title.clear();
+                self.pending_top_site_url.clear();
+                Ok(())
+            }
+            "top_site_start_edit" => {
+                let (title, addr) = match arg.split_once('\n') {
+                    Some((t, a)) => (t, a),
+                    None => ("", arg),
+                };
+                self.pending_top_site_origin = Some(addr.to_string());
+                self.pending_top_site_title = title.to_string();
+                self.pending_top_site_url = addr.to_string();
+                Ok(())
+            }
+            "top_site_cancel_edit" => {
+                self.pending_top_site_origin = None;
+                self.pending_top_site_title.clear();
+                self.pending_top_site_url.clear();
+                Ok(())
+            }
+            "edit_top_site_title" => {
+                self.pending_top_site_title = arg.to_string();
+                Ok(())
+            }
+            "edit_top_site_url" => {
+                self.pending_top_site_url = arg.to_string();
+                Ok(())
+            }
+            "top_site_save_edit" => {
+                let old = self.pending_top_site_origin.take();
+                let title = std::mem::take(&mut self.pending_top_site_title);
+                let url = std::mem::take(&mut self.pending_top_site_url);
+                host.save_top_site_shortcut(old.as_deref(), &title, &url)
+            }
+            "top_site_move_left" => {
+                let _ = host.move_top_site(arg, -1);
+                Ok(())
+            }
+            "top_site_move_right" => {
+                let _ = host.move_top_site(arg, 1);
                 Ok(())
             }
             "history_clear_range" => {

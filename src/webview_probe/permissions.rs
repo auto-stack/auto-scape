@@ -629,6 +629,8 @@ pub(super) struct Popup {
     lines: Vec<String>,
     scale: f64,
     size: [i32; 2],
+    pos: [i32; 2],
+    last_dark: bool,
     pressed: Option<usize>,
 }
 
@@ -657,6 +659,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let accepted = with_probe(|state| {
                 let popup = state
@@ -676,6 +679,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         id: popup.prompt_id,
                         answer: ACTIONS[row].0,
                     });
+                auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
                 Some(())
             })
             .flatten()
@@ -694,6 +698,27 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let Some(popup) = state.permission_popup.as_ref().filter(|p| p.hwnd == hwnd) else {
                     return;
                 };
+                let w = popup.size[0];
+                let h = popup.size[1];
+                let mem_dc = if w > 0 && h > 0 {
+                    let dc = CreateCompatibleDC(Some(hdc));
+                    if !dc.is_invalid() { Some(dc) } else { None }
+                } else {
+                    None
+                };
+                let mem_bmp = mem_dc.and_then(|_| {
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !bmp.is_invalid() { Some(bmp) } else { None }
+                });
+                let (target_dc, old_bmp) = match (mem_dc, mem_bmp) {
+                    (Some(dc), Some(bmp)) => (dc, Some(SelectObject(dc, HGDIOBJ(bmp.0)))),
+                    (Some(dc), None) => {
+                        let _ = DeleteDC(dc);
+                        (hdc, None)
+                    }
+                    _ => (hdc, None),
+                };
+
                 let dark = auto_ui_runtime::ui::style::theme::dark_mode();
                 let (bg, fg, action_bg) = if dark {
                     (0x00251f1c, 0x00f4f1ee, 0x003a312d)
@@ -708,9 +733,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     right: popup.size[0],
                     bottom: popup.size[1],
                 };
-                FillRect(hdc, &rect, bg);
+                FillRect(target_dc, &rect, bg);
                 let font = CreateFontW(
-                    -((14.0 * popup.scale).round() as i32).max(11),
+                    -((13.0 * popup.scale).round() as i32).max(11),
                     0,
                     0,
                     0,
@@ -718,21 +743,21 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     0,
                     0,
                     0,
-                    FONT_CHARSET(0),
+                    FONT_CHARSET(1), // DEFAULT_CHARSET
                     FONT_OUTPUT_PRECISION(0),
                     FONT_CLIP_PRECISION(0),
-                    FONT_QUALITY(0),
+                    FONT_QUALITY(5), // CLEARTYPE_QUALITY
                     0,
-                    windows::core::w!("Segoe UI"),
+                    windows::core::w!("Microsoft YaHei UI"),
                 );
-                let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-                let _ = SetBkMode(hdc, TRANSPARENT);
-                let _ = SetTextColor(hdc, COLORREF(fg));
+                let old_font = SelectObject(target_dc, HGDIOBJ(font.0));
+                let _ = SetBkMode(target_dc, TRANSPARENT);
+                let _ = SetTextColor(target_dc, COLORREF(fg));
                 let draw = |label: &str, mut rect: RECT| {
                     let mut label: Vec<u16> = label.encode_utf16().collect();
                     use windows::Win32::Graphics::Gdi::DT_NOPREFIX;
                     let _ = DrawTextW(
-                        hdc,
+                        target_dc,
                         &mut label,
                         &mut rect,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
@@ -755,14 +780,23 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 for (row, (_, label)) in ACTIONS.iter().enumerate() {
                     let mut row_rect = popup.action_rect(row);
                     row_rect.bottom -= 2;
-                    FillRect(hdc, &row_rect, action_bg);
+                    FillRect(target_dc, &row_rect, action_bg);
                     row_rect.left = side_pad;
                     draw(label, row_rect);
                 }
-                let _ = SelectObject(hdc, old_font);
+                let _ = SelectObject(target_dc, old_font);
                 let _ = DeleteObject(HGDIOBJ(font.0));
                 let _ = DeleteObject(HGDIOBJ(bg.0));
                 let _ = DeleteObject(HGDIOBJ(action_bg.0));
+
+                if let Some(prev_bmp) = old_bmp {
+                    let _ = BitBlt(hdc, 0, 0, w, h, Some(target_dc), 0, 0, SRCCOPY);
+                    let _ = SelectObject(target_dc, prev_bmp);
+                    if let Some(bmp) = mem_bmp {
+                        let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    }
+                    let _ = DeleteDC(target_dc);
+                }
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -827,7 +861,19 @@ pub(super) fn sync_popup(
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pos);
     }
-    with_probe(|state| {
+    let already_visible = unsafe { IsWindowVisible(popup).as_bool() };
+    let dark = auto_ui_runtime::ui::style::theme::dark_mode();
+    let needs_update = with_probe(|state| {
+        let unchanged = already_visible
+            && state.permission_popup.as_ref().is_some_and(|p| {
+                p.hwnd == popup
+                    && p.prompt_id == prompt.id
+                    && p.lines == lines
+                    && p.size == [width, height]
+                    && p.pos == [pos.x, pos.y]
+                    && p.last_dark == dark
+                    && (p.scale - scale).abs() < 0.001
+            });
         let pressed = state
             .permission_popup
             .as_ref()
@@ -839,19 +885,25 @@ pub(super) fn sync_popup(
             lines,
             scale,
             size: [width, height],
+            pos: [pos.x, pos.y],
+            last_dark: dark,
             pressed,
         });
-    });
-    unsafe {
-        let _ = SetWindowPos(
-            popup,
-            Some(HWND_TOP),
-            pos.x,
-            pos.y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        let _ = InvalidateRect(Some(popup), None, false);
+        !unchanged
+    })
+    .unwrap_or(true);
+    if needs_update {
+        unsafe {
+            let _ = SetWindowPos(
+                popup,
+                Some(HWND_TOP),
+                pos.x,
+                pos.y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(popup), None, false);
+        }
     }
 }

@@ -68,6 +68,7 @@ pub(super) struct Popup {
     size: [i32; 2],
     pos: [i32; 2],
     narrow: bool,
+    last_dark: bool,
     hovered: Option<HitTarget>,
     pressed: Option<HitTarget>,
     geom: Geometry,
@@ -254,6 +255,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     match msg {
         WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -320,10 +322,12 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                             task_id,
                             action: action.to_owned(),
                         });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
                         Some(false)
                     }
                     HitTarget::OpenCenter => {
                         state.outcomes.push_back(WebViewOutcome::DownloadOpenCenter);
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
                         Some(true)
                     }
                 }
@@ -344,7 +348,35 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let Some(popup) = state.downloads_popup.as_ref().filter(|p| p.hwnd == hwnd) else {
                     return;
                 };
-                paint_popup(hdc, popup);
+                let w = popup.size[0];
+                let h = popup.size[1];
+                let mem_dc = if w > 0 && h > 0 {
+                    let dc = CreateCompatibleDC(Some(hdc));
+                    if !dc.is_invalid() { Some(dc) } else { None }
+                } else {
+                    None
+                };
+                let mem_bmp = mem_dc.and_then(|_| {
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !bmp.is_invalid() { Some(bmp) } else { None }
+                });
+                let (target_dc, old_bmp) = match (mem_dc, mem_bmp) {
+                    (Some(dc), Some(bmp)) => (dc, Some(SelectObject(dc, HGDIOBJ(bmp.0)))),
+                    (Some(dc), None) => {
+                        let _ = DeleteDC(dc);
+                        (hdc, None)
+                    }
+                    _ => (hdc, None),
+                };
+                paint_popup(target_dc, popup);
+                if let Some(prev_bmp) = old_bmp {
+                    let _ = BitBlt(hdc, 0, 0, w, h, Some(target_dc), 0, 0, SRCCOPY);
+                    let _ = SelectObject(target_dc, prev_bmp);
+                    if let Some(bmp) = mem_bmp {
+                        let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    }
+                    let _ = DeleteDC(target_dc);
+                }
             });
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -364,12 +396,12 @@ unsafe fn make_font(size_dip: f64, scale: f64, bold: bool) -> HFONT {
         0,
         0,
         0,
-        FONT_CHARSET(0),
+        FONT_CHARSET(1), // DEFAULT_CHARSET
         FONT_OUTPUT_PRECISION(0),
         FONT_CLIP_PRECISION(0),
-        FONT_QUALITY(0),
+        FONT_QUALITY(5), // CLEARTYPE_QUALITY
         0,
-        windows::core::w!("Segoe UI"),
+        windows::core::w!("Microsoft YaHei UI"),
     )
 }
 
@@ -592,6 +624,7 @@ pub(super) fn sync_popup(
     };
 
     let already_visible = unsafe { IsWindowVisible(popup_hwnd).as_bool() };
+    let dark = auto_ui_runtime::ui::style::theme::dark_mode();
     let needs_update = with_probe(|state| {
         let unchanged = already_visible
             && state.downloads_popup.as_ref().is_some_and(|p| {
@@ -600,6 +633,7 @@ pub(super) fn sync_popup(
                     && p.size == [width, height]
                     && p.pos == [pos.x, pos.y]
                     && p.narrow == layout.narrow
+                    && p.last_dark == dark
                     && (p.scale - scale).abs() < 0.001
             });
         let (hovered, pressed) = state
@@ -614,6 +648,7 @@ pub(super) fn sync_popup(
             size: [width, height],
             pos: [pos.x, pos.y],
             narrow: layout.narrow,
+            last_dark: dark,
             hovered,
             pressed,
             geom,

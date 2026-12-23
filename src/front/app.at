@@ -176,6 +176,14 @@ widget App {
         TopSiteUnpin(str),
         TopSiteDismiss(str),
         TopSiteRestoreHidden,
+        TopSiteStartAdd,
+        TopSiteStartEdit(str, str),
+        TopSiteCancelEdit,
+        EditTopSiteTitle(str),
+        EditTopSiteUrl(str),
+        TopSiteSaveEdit,
+        TopSiteMoveLeft(str),
+        TopSiteMoveRight(str),
         HistoryClearRange(str),
         SyncTopSitesMeta(int),
         SyncStartPage(bool),
@@ -418,6 +426,10 @@ widget App {
         var clips List<ClipItem> = []
         var top_sites List<TopSiteItem> = []
         var top_sites_hidden_count int = 0
+        var top_site_editor_open bool = false
+        var top_site_edit_origin str = ""
+        var top_site_edit_title str = ""
+        var top_site_edit_url str = ""
         var show_settings bool = false
         var setting_theme str = "system"
         var setting_search_engine str = "duckduckgo"
@@ -1221,8 +1233,30 @@ widget App {
                             col (style: "w-full max-w-[1040px] gap-3") {
                                 row (style: "w-full items-center justify-between") {
                                     text "常用网站" { style: "text-sm font-semibold text-foreground" }
-                                    if .top_sites_hidden_count > 0 {
-                                        button f"恢复隐藏 (${.top_sites_hidden_count})" { onclick: .TopSiteRestoreHidden, style: "px-2 py-0.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                    row (style: "gap-2 items-center") {
+                                        button "+ 添加快捷方式" { onclick: .TopSiteStartAdd, style: "px-2 py-0.5 rounded border bg-card text-xs text-foreground hover:bg-accent" }
+                                        if .top_sites_hidden_count > 0 {
+                                            button f"恢复隐藏 (${.top_sites_hidden_count})" { onclick: .TopSiteRestoreHidden, style: "px-2 py-0.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                        }
+                                    }
+                                }
+                                if .top_site_editor_open {
+                                    row (style: "w-full p-2.5 gap-2 items-center rounded-xl border bg-card shadow-sm") {
+                                        input {
+                                            value: .top_site_edit_title
+                                            placeholder: "名称（如 知乎）"
+                                            oninput: .EditTopSiteTitle
+                                            style: "w-44 h-8 px-2.5 rounded-md border bg-background text-xs text-foreground"
+                                        }
+                                        input {
+                                            value: .top_site_edit_url
+                                            placeholder: "网址（如 https://www.zhihu.com）"
+                                            oninput: .EditTopSiteUrl
+                                            onenter: .TopSiteSaveEdit
+                                            style: "flex-1 h-8 px-2.5 rounded-md border bg-background text-xs text-foreground"
+                                        }
+                                        button "保存" { onclick: .TopSiteSaveEdit, style: "h-8 px-3 rounded-md bg-primary text-primary-foreground text-xs" }
+                                        button "取消" { onclick: .TopSiteCancelEdit, style: "h-8 px-2.5 rounded-md border bg-transparent text-xs hover:bg-accent" }
                                     }
                                 }
                                 if .top_sites.len() == 0 {
@@ -1255,6 +1289,9 @@ widget App {
                                                         }
                                                     }
                                                     row (style: "gap-0.5 items-center") {
+                                                        button "←" { onclick: .TopSiteMoveLeft(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                        button "→" { onclick: .TopSiteMoveRight(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                        button "✎" { onclick: .TopSiteStartEdit(site.title, site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                                                         if site.pinned {
                                                             button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-6 px-1 rounded bg-primary/10 text-xs text-primary hover:bg-accent" }
                                                         } else {
@@ -1292,6 +1329,9 @@ widget App {
                                                         }
                                                     }
                                                     row (style: "gap-0.5 items-center") {
+                                                        button "←" { onclick: .TopSiteMoveLeft(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                        button "→" { onclick: .TopSiteMoveRight(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                        button "✎" { onclick: .TopSiteStartEdit(site.title, site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                                                         if site.pinned {
                                                             button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-6 px-1 rounded bg-primary/10 text-xs text-primary hover:bg-accent" }
                                                         } else {
@@ -2705,6 +2745,58 @@ widget App {
         .TopSiteRestoreHidden -> {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "top_site_restore_hidden"
+        }
+        .TopSiteStartAdd -> {
+            .top_site_editor_open = true
+            .top_site_edit_origin = ""
+            .top_site_edit_title = ""
+            .top_site_edit_url = ""
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_start_add"
+        }
+        .TopSiteStartEdit(title str, address str) -> {
+            .top_site_editor_open = true
+            .top_site_edit_origin = address
+            .top_site_edit_title = title
+            .top_site_edit_url = address
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_start_edit"
+            .cmd_arg = f"${title}\n${address}"
+        }
+        .TopSiteCancelEdit -> {
+            .top_site_editor_open = false
+            .top_site_edit_origin = ""
+            .top_site_edit_title = ""
+            .top_site_edit_url = ""
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_cancel_edit"
+        }
+        .EditTopSiteTitle(v str) -> {
+            .top_site_edit_title = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_top_site_title"
+            .cmd_arg = v
+        }
+        .EditTopSiteUrl(v str) -> {
+            .top_site_edit_url = v
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_top_site_url"
+            .cmd_arg = v
+        }
+        .TopSiteSaveEdit -> {
+            .top_site_editor_open = false
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_save_edit"
+        }
+        .TopSiteMoveLeft(address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_move_left"
+            .cmd_arg = address
+        }
+        .TopSiteMoveRight(address str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "top_site_move_right"
+            .cmd_arg = address
         }
         .HistoryClearRange(range str) -> {
             .cmd_seq = .cmd_seq + 1

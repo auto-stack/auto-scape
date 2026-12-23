@@ -1020,7 +1020,8 @@ pub struct AutoscapeHost {
     settings_status: String,
     top_sites_store: crate::history_store::TopSitesStore,
     top_sites_prefs: crate::history_store::TopSitesPrefs,
-    top_sites_visual_epoch: u64,
+    top_sites_visual_epoch: Arc<AtomicU64>,
+    favicon_fetch_attempted: std::collections::HashSet<String>,
     history_dirty: bool,
     history_dirty_since: Option<std::time::Instant>,
     history_load_state: String,
@@ -1363,7 +1364,8 @@ impl AutoscapeHost {
             settings_status: "已加载".into(),
             top_sites_store,
             top_sites_prefs,
-            top_sites_visual_epoch: 0,
+            top_sites_visual_epoch: Arc::new(AtomicU64::new(0)),
+            favicon_fetch_attempted: std::collections::HashSet::new(),
             history_dirty: false,
             history_dirty_since: None,
             history_load_state,
@@ -7585,6 +7587,24 @@ impl AutoscapeHost {
                                 &record_address,
                             );
                         }
+                        if !self.in_private
+                            && !self.webview_options.as_ref().is_some_and(|o| o.probe_mode)
+                            && (url.starts_with("http://") || url.starts_with("https://"))
+                            && !crate::top_site_visuals::has_cached_favicon(
+                                self.store.root(),
+                                &url,
+                            )
+                        {
+                            let dom = crate::top_site_visuals::extract_domain(&url);
+                            if !dom.is_empty() && self.favicon_fetch_attempted.insert(dom) {
+                                crate::top_site_visuals::spawn_favicon_fetch(
+                                    self.store.root().to_path_buf(),
+                                    url.clone(),
+                                    self.proxy_manager.reqwest_proxy_url(),
+                                    Arc::clone(&self.top_sites_visual_epoch),
+                                );
+                            }
+                        }
                         let committed_origin =
                             crate::credential_vault::normalize_exact_origin(&url).ok();
                         self.nav_log.push(NavEvent {
@@ -7648,6 +7668,24 @@ impl AutoscapeHost {
                                 &record_title,
                                 &record_address,
                             );
+                        }
+                        if !self.in_private
+                            && !self.webview_options.as_ref().is_some_and(|o| o.probe_mode)
+                            && (url.starts_with("http://") || url.starts_with("https://"))
+                            && !crate::top_site_visuals::has_cached_favicon(
+                                self.store.root(),
+                                &url,
+                            )
+                        {
+                            let dom = crate::top_site_visuals::extract_domain(&url);
+                            if !dom.is_empty() && self.favicon_fetch_attempted.insert(dom) {
+                                crate::top_site_visuals::spawn_favicon_fetch(
+                                    self.store.root().to_path_buf(),
+                                    url.clone(),
+                                    self.proxy_manager.reqwest_proxy_url(),
+                                    Arc::clone(&self.top_sites_visual_epoch),
+                                );
+                            }
                         }
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
@@ -8162,8 +8200,7 @@ impl AutoscapeHost {
                     )
                     .is_ok()
                     {
-                        self.top_sites_visual_epoch =
-                            self.top_sites_visual_epoch.wrapping_add(1);
+                        self.top_sites_visual_epoch.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 crate::webview_probe::WebViewOutcome::CdpResponse {
@@ -8587,7 +8624,182 @@ impl AutoscapeHost {
     }
 
     pub fn top_sites_visual_epoch(&self) -> u64 {
-        self.top_sites_visual_epoch
+        self.top_sites_visual_epoch.load(Ordering::Relaxed)
+    }
+
+    /// PLAN-061: Adds a new shortcut or edits an existing shortcut's title/URL in-place.
+    pub fn save_top_site_shortcut(
+        &mut self,
+        old_address: Option<&str>,
+        title: &str,
+        address: &str,
+    ) -> Result<(), String> {
+        let mut clean_addr = address.trim().to_string();
+        if clean_addr.is_empty() {
+            return Err("shortcut address must not be empty".into());
+        }
+        if !clean_addr.contains("://")
+            && !clean_addr.starts_with("about:")
+            && !clean_addr.starts_with("app:")
+        {
+            clean_addr = format!("https://{clean_addr}");
+        }
+        let lower_new = clean_addr.to_ascii_lowercase();
+        let clean_title = if title.trim().is_empty() {
+            let dom = crate::top_site_visuals::extract_domain(&clean_addr);
+            if dom.is_empty() {
+                clean_addr.clone()
+            } else {
+                dom
+            }
+        } else {
+            title.trim().to_string()
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+
+        self.top_sites_prefs
+            .dismissed_addresses
+            .retain(|d| d.trim().to_ascii_lowercase() != lower_new);
+
+        let target_lower = old_address
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(old_lower) = target_lower {
+            if let Some(existing) = self
+                .top_sites_prefs
+                .pinned
+                .iter_mut()
+                .find(|p| p.address.trim().to_ascii_lowercase() == old_lower)
+            {
+                existing.title = clean_title;
+                existing.address = clean_addr;
+            } else {
+                // Materialize current visible order up to the edited entry so its slot stays stable.
+                let current = self.top_sites(8);
+                if let Some(pos) = current
+                    .iter()
+                    .position(|s| s.address.trim().to_ascii_lowercase() == old_lower)
+                {
+                    let mut seen: std::collections::HashSet<String> = self
+                        .top_sites_prefs
+                        .pinned
+                        .iter()
+                        .map(|p| p.address.trim().to_ascii_lowercase())
+                        .collect();
+                    for (i, s) in current.into_iter().take(pos + 1).enumerate() {
+                        let k = s.address.trim().to_ascii_lowercase();
+                        if seen.insert(k) {
+                            self.top_sites_prefs.pinned.push(
+                                crate::history_store::PinnedShortcut {
+                                    title: if i == pos {
+                                        clean_title.clone()
+                                    } else {
+                                        s.title
+                                    },
+                                    address: if i == pos {
+                                        clean_addr.clone()
+                                    } else {
+                                        s.address
+                                    },
+                                    pinned_at_ms: now_ms,
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    self.top_sites_prefs
+                        .pinned
+                        .push(crate::history_store::PinnedShortcut {
+                            title: clean_title,
+                            address: clean_addr,
+                            pinned_at_ms: now_ms,
+                        });
+                }
+            }
+        } else if let Some(existing) = self
+            .top_sites_prefs
+            .pinned
+            .iter_mut()
+            .find(|p| p.address.trim().to_ascii_lowercase() == lower_new)
+        {
+            existing.title = clean_title;
+            existing.address = clean_addr;
+        } else {
+            self.top_sites_prefs
+                .pinned
+                .push(crate::history_store::PinnedShortcut {
+                    title: clean_title,
+                    address: clean_addr,
+                    pinned_at_ms: now_ms,
+                });
+        }
+        let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        self.top_sites_visual_epoch.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// PLAN-061: Reorders a Top Site card left (`delta < 0`) or right (`delta > 0`),
+    /// pinning the visible prefix when needed so the new order persists across restarts.
+    pub fn move_top_site(&mut self, address: &str, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let lower = address.trim().to_ascii_lowercase();
+        let current = self.top_sites(8);
+        let Some(pos) = current
+            .iter()
+            .position(|s| s.address.trim().to_ascii_lowercase() == lower)
+        else {
+            return false;
+        };
+        let target = pos as isize + delta;
+        if target < 0 || target >= current.len() as isize {
+            return false;
+        }
+        let target_idx = target as usize;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut seen: std::collections::HashSet<String> = self
+            .top_sites_prefs
+            .pinned
+            .iter()
+            .map(|p| p.address.trim().to_ascii_lowercase())
+            .collect();
+        let needed = pos.max(target_idx) + 1;
+        for s in current.into_iter().take(needed) {
+            let k = s.address.trim().to_ascii_lowercase();
+            if seen.insert(k) {
+                self.top_sites_prefs
+                    .pinned
+                    .push(crate::history_store::PinnedShortcut {
+                        title: s.title,
+                        address: s.address,
+                        pinned_at_ms: now_ms,
+                    });
+            }
+        }
+        let Some(p_pos) = self
+            .top_sites_prefs
+            .pinned
+            .iter()
+            .position(|p| p.address.trim().to_ascii_lowercase() == lower)
+        else {
+            return false;
+        };
+        let new_p_pos = (p_pos as isize + delta).clamp(0, self.top_sites_prefs.pinned.len() as isize - 1) as usize;
+        if new_p_pos == p_pos {
+            return false;
+        }
+        self.top_sites_prefs.pinned.swap(p_pos, new_p_pos);
+        let _ = self.top_sites_store.save(&self.top_sites_prefs);
+        self.top_sites_visual_epoch.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     pub fn top_sites(&self, limit: usize) -> Vec<crate::history_store::TopSiteEntry> {
