@@ -56,6 +56,8 @@ pub const SHELL_IDENTITY_CLOCK: &str = "auto.demo.clock";
 pub const SHELL_IDENTITY_GALLERY: &str = "auto.gallery";
 /// PLAN-010：空白新页签规范地址。
 pub const SHELL_ADDRESS_BLANK: &str = "about:blank";
+/// PLAN-058：默认启动页规范地址（标签页标题显示「新标签页」）。
+pub const SHELL_ADDRESS_START: &str = "about:start";
 
 /// PLAN-014：浏览历史页地址（Auto 原生内部视图）。
 pub const SHELL_ADDRESS_HISTORY: &str = "app://auto.history/";
@@ -67,6 +69,7 @@ pub const SHELL_ADDRESS_SETTINGS_EXTENSIONS: &str = "app://auto.settings/extensi
 pub const SHELL_ADDRESS_EXTENSIONS: &str = "app://auto.extensions/";
 pub const SHELL_ADDRESS_SETTINGS_PRIVACY: &str = "app://auto.settings/privacy";
 pub const SHELL_ADDRESS_SETTINGS_PERMISSIONS: &str = "app://auto.settings/permissions";
+pub const SHELL_ADDRESS_SETTINGS_SHORTCUTS: &str = "app://auto.settings/shortcuts";
 /// 冻结的 Todo 演示身份（PLAN-1128；原 Gallery 013，经 1111/1112 本地绑定）。
 pub use auto_ui_runtime::ui::ase_gallery::TODO_IDENTITY as SHELL_IDENTITY_TODO;
 
@@ -106,6 +109,8 @@ pub enum ShellAppKind {
     WebDoc,
     /// PLAN-004：Windows 系统 WebView2 网页页签（仅 `--webview-probe` 模式启用）。
     WebView,
+    /// PLAN-058：默认启动页（`about:start`，零 guest / 零 WebView2）。
+    Start,
     /// PLAN-010：空白页签（`about:blank`，零 guest / 零 WebView2）。
     Blank,
     /// PLAN-014：浏览历史页（`app://auto.history/`，Auto 原生内部视图，
@@ -225,6 +230,16 @@ pub fn resolve_address_with_webview(
     if input.is_empty() {
         return Err(ResolveRefusal("empty address".to_string()));
     }
+    if input.eq_ignore_ascii_case(SHELL_ADDRESS_START) {
+        return Ok(ResolvedTarget {
+            identity: "about.start".to_string(),
+            display: "新标签页".to_string(),
+            canonical: SHELL_ADDRESS_START.to_string(),
+            kind: ShellAppKind::Start,
+            web: None,
+            add: None,
+        });
+    }
     if input.eq_ignore_ascii_case(SHELL_ADDRESS_BLANK) {
         return Ok(ResolvedTarget {
             identity: "about.blank".to_string(),
@@ -293,6 +308,16 @@ pub fn resolve_address_with_webview(
             identity: "auto.settings".to_string(),
             display: "浏览器设置".to_string(),
             canonical: SHELL_ADDRESS_SETTINGS_PERMISSIONS.to_string(),
+            kind: ShellAppKind::Settings,
+            web: None,
+            add: None,
+        });
+    }
+    if settings_trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_SHORTCUTS) {
+        return Ok(ResolvedTarget {
+            identity: "auto.settings".to_string(),
+            display: "浏览器设置".to_string(),
+            canonical: SHELL_ADDRESS_SETTINGS_SHORTCUTS.to_string(),
             kind: ShellAppKind::Settings,
             web: None,
             add: None,
@@ -707,7 +732,10 @@ impl ShellTab {
         }
         if let Some(pending) = self.pending.as_ref() {
             let from_empty_home = self.committed.as_ref().is_none_or(|p| {
-                matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
+                matches!(
+                    p.target.kind,
+                    ShellAppKind::Start | ShellAppKind::Blank | ShellAppKind::Gallery
+                )
             });
             if from_empty_home {
                 if !pending.target.display.trim().is_empty() {
@@ -745,7 +773,7 @@ impl ShellTab {
         if self
             .committed
             .as_ref()
-            .is_none_or(|p| matches!(p.target.kind, ShellAppKind::Blank))
+            .is_none_or(|p| matches!(p.target.kind, ShellAppKind::Start | ShellAppKind::Blank))
         {
             if let Some(failure) = self.failure.as_ref() {
                 let url = failure.address.as_str();
@@ -992,6 +1020,7 @@ pub struct AutoscapeHost {
     settings_status: String,
     top_sites_store: crate::history_store::TopSitesStore,
     top_sites_prefs: crate::history_store::TopSitesPrefs,
+    top_sites_visual_epoch: u64,
     history_dirty: bool,
     history_dirty_since: Option<std::time::Instant>,
     history_load_state: String,
@@ -1106,6 +1135,7 @@ impl AutoscapeHost {
                 | ShellAppKind::WebDoc
                 | ShellAppKind::WebView
                 | ShellAppKind::History
+                | ShellAppKind::Start
                 | ShellAppKind::Blank
                 | ShellAppKind::Settings
                 | ShellAppKind::ApeToolTab { .. } => None,
@@ -1181,7 +1211,9 @@ impl AutoscapeHost {
                 crate::session_store::SessionLoad::Loaded(snap) => {
                     let crashed = !snap.clean_shutdown;
                     let recoverable = !snap.tabs.is_empty()
-                        && (snap.tabs.len() > 1 || snap.tabs[0].address != "app://auto.gallery/");
+                        && (snap.tabs.len() > 1
+                            || (snap.tabs[0].address != SHELL_ADDRESS_START
+                                && snap.tabs[0].address != "app://auto.gallery/"));
                     if recoverable {
                         recovery_candidate = Some(
                             crate::session_store::SessionRecoveryCandidate {
@@ -1329,6 +1361,7 @@ impl AutoscapeHost {
             settings_status: "已加载".into(),
             top_sites_store,
             top_sites_prefs,
+            top_sites_visual_epoch: 0,
             history_dirty: false,
             history_dirty_since: None,
             history_load_state,
@@ -1414,7 +1447,7 @@ impl AutoscapeHost {
         };
         let has_settings_file = shell.settings_store.path().exists();
         shell.apply_settings_runtime(&settings, has_settings_file);
-        shell.new_gallery_tab();
+        shell.open_initial_start_tab();
         shell
     }
 
@@ -1925,7 +1958,10 @@ impl AutoscapeHost {
             return false;
         }
         tab.committed.as_ref().is_none_or(|p| {
-            matches!(p.target.kind, ShellAppKind::Blank | ShellAppKind::Gallery)
+            matches!(
+                p.target.kind,
+                ShellAppKind::Start | ShellAppKind::Blank | ShellAppKind::Gallery
+            )
         })
     }
 
@@ -1992,6 +2028,7 @@ impl AutoscapeHost {
                         format!("安全网页 {}", page.target.canonical)
                     }
                 }
+                ShellAppKind::Start => format!("启动页 {}", page.target.canonical),
                 ShellAppKind::Blank => format!("空白页 {}", page.target.canonical),
                 ShellAppKind::History => format!("浏览历史 {}", page.target.canonical),
                 ShellAppKind::Settings => format!("浏览器设置 {}", page.target.canonical),
@@ -3936,16 +3973,17 @@ impl AutoscapeHost {
         count
     }
 
-    /// 新建页签（PLAN-010：默认打开 `about:blank` 空白页；零 guest / 零 WebView2）。
-    pub fn new_tab(&mut self) -> usize {
+    /// 启动首签：打开默认启动页 `about:start`，但不触发 `mark_user_browsed_and_checkpoint()`，
+    /// 避免启动时覆盖尚未处理的会话恢复候选（PLAN-013 / PLAN-058）。
+    fn open_initial_start_tab(&mut self) -> usize {
         let mut tab = ShellTab::new_gallery(self.next_tab_id);
         self.next_tab_id += 1;
         tab.committed = Some(CommittedPage {
             target: ResolvedTarget {
-                identity: "about.blank".to_string(),
+                identity: "about.start".to_string(),
                 display: "新标签页".to_string(),
-                canonical: SHELL_ADDRESS_BLANK.to_string(),
-                kind: ShellAppKind::Blank,
+                canonical: SHELL_ADDRESS_START.to_string(),
+                kind: ShellAppKind::Start,
                 web: None,
                 add: None,
             },
@@ -3953,18 +3991,52 @@ impl AutoscapeHost {
             web: None,
         });
         tab.history.push(HistoryEntry {
-            address: SHELL_ADDRESS_BLANK.to_string(),
+            address: SHELL_ADDRESS_START.to_string(),
             title: "新标签页".to_string(),
             route: HistoryRoute::App,
         });
         tab.cursor = 0;
         let id = tab.id;
         self.tabs.push(tab);
-        // 新页签成为活动页签（无 guest 会话 → 会话层选中态清空由
-        // commit/select 语义维护；此处显式落位）。
         self.activate_tab_index(self.tabs.len() - 1);
+        id
+    }
+
+    /// 新建页签（PLAN-058：默认打开 `about:start` 启动页；零 guest / 零 WebView2）。
+    pub fn new_tab(&mut self) -> usize {
+        let id = self.open_initial_start_tab();
         self.mark_user_browsed_and_checkpoint();
         id
+    }
+
+    /// PLAN-058：导航当前页签回到默认启动页 `about:start`（`Alt+Home`）。
+    pub fn go_home(&mut self) -> Result<(), String> {
+        self.navigate(SHELL_ADDRESS_START)
+    }
+
+    /// PLAN-058：Chrome 风格页签序号切换（1..=8 切第 N 个页签，9 切到最后一个页签）。
+    pub fn select_tab_slot(&mut self, slot: usize) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let target = if slot >= 9 {
+            self.tabs.len() - 1
+        } else if slot >= 1 {
+            let idx = slot - 1;
+            if idx < self.tabs.len() {
+                idx
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        let _ = self.select_tab(target);
+    }
+
+    /// PLAN-058：强制刷新当前页签（`Ctrl+Shift+R` / `Ctrl+F5`）。
+    pub fn hard_refresh(&mut self) -> Result<(), String> {
+        self.refresh()
     }
 
     /// 切换活动页签；其 guest 会话经会话层 `select` 恢复显示车道（引擎
@@ -4070,7 +4142,11 @@ impl AutoscapeHost {
         if let Some(committed) = tab.committed {
             let should_record_closed = !matches!(
                 committed.target.kind,
-                ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings | ShellAppKind::ApeToolTab { .. }
+                ShellAppKind::Start
+                    | ShellAppKind::Blank
+                    | ShellAppKind::History
+                    | ShellAppKind::Settings
+                    | ShellAppKind::ApeToolTab { .. }
             );
             if should_record_closed {
                 self.closed_tabs.push(crate::daily_browsing::ClosedTabRecord {
@@ -5549,6 +5625,7 @@ impl AutoscapeHost {
                 (None, None, false)
             }
             ShellAppKind::Gallery
+            | ShellAppKind::Start
             | ShellAppKind::Blank
             | ShellAppKind::History
             | ShellAppKind::ApeToolTab { .. } => (None, None, false),
@@ -5697,7 +5774,11 @@ impl AutoscapeHost {
                 if visit
                     && !matches!(
                         target.kind,
-                        ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings | ShellAppKind::ApeToolTab { .. }
+                        ShellAppKind::Start
+                            | ShellAppKind::Blank
+                            | ShellAppKind::History
+                            | ShellAppKind::Settings
+                            | ShellAppKind::ApeToolTab { .. }
                     )
                 {
                     let display = if matches!(target.kind, ShellAppKind::Gallery) {
@@ -6313,6 +6394,11 @@ impl AutoscapeHost {
                 page.target.display.clone(),
             ),
             ShellAppKind::Node { .. } | ShellAppKind::Gallery => (None, page.target.display.clone()),
+            ShellAppKind::Start => {
+                let message = "favorite refused: cannot bookmark about:start".to_string();
+                self.log("favorite", SHELL_ADDRESS_START, message.clone());
+                return Err(message);
+            }
             ShellAppKind::Blank => {
                 let message = "favorite refused: cannot bookmark about:blank".to_string();
                 self.log("favorite", SHELL_ADDRESS_BLANK, message.clone());
@@ -7787,6 +7873,42 @@ impl AutoscapeHost {
                         }
                         "next_tab" => self.select_next_tab(),
                         "prev_tab" => self.select_prev_tab(),
+                        "select_tab_1" => self.select_tab_slot(1),
+                        "select_tab_2" => self.select_tab_slot(2),
+                        "select_tab_3" => self.select_tab_slot(3),
+                        "select_tab_4" => self.select_tab_slot(4),
+                        "select_tab_5" => self.select_tab_slot(5),
+                        "select_tab_6" => self.select_tab_slot(6),
+                        "select_tab_7" => self.select_tab_slot(7),
+                        "select_tab_8" => self.select_tab_slot(8),
+                        "select_last_tab" => self.select_tab_slot(9),
+                        "move_tab_left" => {
+                            let _ = self.move_active_tab_by(-1);
+                        }
+                        "move_tab_right" => {
+                            let _ = self.move_active_tab_by(1);
+                        }
+                        "new_window" => {
+                            let _ = self.spawn_new_window(false, None);
+                        }
+                        "new_inprivate_window" => {
+                            let _ = self.spawn_new_window(true, None);
+                        }
+                        "toggle_downloads" => {
+                            self.set_downloads_panel(!self.downloads_panel().open);
+                        }
+                        "hard_refresh" => {
+                            let _ = self.hard_refresh();
+                        }
+                        "open_settings" => {
+                            self.open_settings();
+                        }
+                        "go_home" => {
+                            let _ = self.go_home();
+                        }
+                        "toggle_fullscreen" => {
+                            let _ = self.toggle_fullscreen();
+                        }
                         "find_open" => self.open_find(),
                         "zoom_in" => {
                             let _ = self.zoom_in();
@@ -7897,6 +8019,23 @@ impl AutoscapeHost {
                 } => {
                     if let Err(err) = self.apply_reader_html(tab_id, &url, &html) {
                         self.last_export_status = format!("阅读模式提取失败: {err}");
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::ThumbnailCaptured {
+                    url,
+                    image_bytes,
+                    ext,
+                } => {
+                    if crate::top_site_visuals::save_thumbnail_bytes(
+                        self.store.root(),
+                        &url,
+                        &image_bytes,
+                        &ext,
+                    )
+                    .is_ok()
+                    {
+                        self.top_sites_visual_epoch =
+                            self.top_sites_visual_epoch.wrapping_add(1);
                     }
                 }
                 crate::webview_probe::WebViewOutcome::CdpResponse {
@@ -8166,6 +8305,7 @@ impl AutoscapeHost {
                 ShellAppKind::WebDoc if page.target.add.is_some() => HistoryRoute::AddDoc,
                 ShellAppKind::WebDoc => HistoryRoute::AutowebLegacy,
                 ShellAppKind::Gallery
+                | ShellAppKind::Start
                 | ShellAppKind::Blank
                 | ShellAppKind::History
                 | ShellAppKind::Settings
@@ -8313,6 +8453,14 @@ impl AutoscapeHost {
     }
 
     // ── PLAN-045: Top Sites (frecency) & History Grouping / Range Clear ──
+
+    pub fn config_root(&self) -> &Path {
+        self.store.root()
+    }
+
+    pub fn top_sites_visual_epoch(&self) -> u64 {
+        self.top_sites_visual_epoch
+    }
 
     pub fn top_sites(&self, limit: usize) -> Vec<crate::history_store::TopSiteEntry> {
         let now_ms = std::time::SystemTime::now()
@@ -8555,6 +8703,12 @@ impl AutoscapeHost {
         self.history_clear_confirm
     }
 
+    pub fn tab_is_start(tab: &ShellTab) -> bool {
+        tab.committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Start))
+    }
+
     pub fn tab_is_history(tab: &ShellTab) -> bool {
         tab.committed
             .as_ref()
@@ -8659,6 +8813,7 @@ impl AutoscapeHost {
             "extensions" => "extensions",
             "privacy" => "privacy",
             "permissions" => "permissions",
+            "shortcuts" => "shortcuts",
             _ => "general",
         }
     }
@@ -8675,6 +8830,8 @@ impl AutoscapeHost {
             "privacy"
         } else if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_PERMISSIONS) {
             "permissions"
+        } else if trimmed.eq_ignore_ascii_case(SHELL_ADDRESS_SETTINGS_SHORTCUTS) {
+            "shortcuts"
         } else {
             "general"
         }
@@ -8991,6 +9148,7 @@ impl AutoscapeHost {
                 "kind": match &a.kind {
                     ShellAppKind::Node { path } => serde_json::json!({"node": path}),
                     ShellAppKind::Gallery => serde_json::json!("gallery"),
+                    ShellAppKind::Start => serde_json::json!("start"),
                     ShellAppKind::WebDoc => serde_json::json!("webdoc"),
                     ShellAppKind::WebView => serde_json::json!("webview"),
                     ShellAppKind::Blank => serde_json::json!("blank"),

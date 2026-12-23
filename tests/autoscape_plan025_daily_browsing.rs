@@ -235,7 +235,9 @@ fn p025_v04_find_in_page_and_escape_dismissal() {
         cfg.path(),
     );
 
-    // Gallery catalog contains Counter and Clock.
+    // Navigate explicitly to Gallery catalog (which contains Counter and Clock).
+    host.navigate("app://auto.gallery/").unwrap();
+    step_until_committed(&mut host, "app://auto.gallery/");
     host.open_find();
     assert!(host.find_state().open);
     host.set_find_query("Counter");
@@ -371,9 +373,12 @@ fn p025_v05_shell_ui_wiring_proxy_extensions_and_devtools() {
     assert!(host.escape_overlay());
     assert!(!host.devtools_panel_open());
 
-    // Blank tab address preserved on NewTab.
+    // Start page address preserved on NewTab.
     host.new_tab();
-    assert_eq!(host.active_tab().committed_address(), Some(SHELL_ADDRESS_BLANK));
+    assert_eq!(
+        host.active_tab().committed_address(),
+        Some(auto_scape::browser_shell::SHELL_ADDRESS_START)
+    );
 
     host.close_all().unwrap();
 }

@@ -38,6 +38,7 @@ pub mod session_store;
 pub mod settings_store;
 pub mod site_permissions;
 pub mod task_manager;
+pub mod top_site_visuals;
 pub mod web_clipper;
 pub mod web_engine;
 #[cfg(windows)]

@@ -191,6 +191,8 @@ struct SyncSnapshot {
     clips: Vec<ClipSyncRow>,
     top_sites: Vec<TopSiteSyncRow>,
     top_sites_hidden_count: i32,
+    top_sites_visual_epoch: u64,
+    show_start: bool,
     settings_core: SettingsCoreSyncRow,
     settings_ai: SettingsAiSyncRow,
     settings_section: String,
@@ -263,8 +265,11 @@ struct SettingsAiSyncRow {
 struct TopSiteSyncRow {
     title: String,
     address: String,
+    domain: String,
     visits: i32,
     pinned: bool,
+    preview_src: String,
+    icon_src: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -464,6 +469,7 @@ pub struct AutoShellRuntime {
     pending_setting_ai_key: Option<String>,
     pending_setting_notes_url: Option<String>,
     pending_setting_download_dir: Option<String>,
+    pending_start_query: String,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -737,7 +743,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         && tab.committed.as_ref().is_none_or(|p| {
             matches!(
                 p.target.kind,
-                ShellAppKind::Blank | ShellAppKind::Gallery | ShellAppKind::Settings
+                ShellAppKind::Start | ShellAppKind::Blank | ShellAppKind::Gallery | ShellAppKind::Settings
             )
         });
     let show_loading_page = pending_from_empty_home;
@@ -764,10 +770,19 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             || host.split_view().active);
     let show_history = !show_loading_page && AutoscapeHost::tab_is_history(tab);
     let show_settings = !show_loading_page && AutoscapeHost::tab_is_settings(tab);
+    let show_start = !show_loading_page
+        && !show_outlet
+        && !show_history
+        && !show_settings
+        && tab
+            .committed
+            .as_ref()
+            .is_some_and(|p| matches!(p.target.kind, ShellAppKind::Start));
     let show_gallery = !show_loading_page
         && !show_outlet
         && !show_history
         && !show_settings
+        && !show_start
         && tab
             .committed
             .as_ref()
@@ -793,6 +808,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             | ShellAppKind::Settings
             | ShellAppKind::ApeToolTab { .. },
         ) => "app",
+        Some(ShellAppKind::Start) => "start",
         Some(ShellAppKind::Blank) | None => "blank",
     }
     .to_string();
@@ -1087,20 +1103,32 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
-        top_sites: if show_gallery || show_history {
+        top_sites: if show_start || show_history {
             host.top_sites(8)
                 .into_iter()
-                .map(|s| TopSiteSyncRow {
-                    title: s.title,
-                    address: s.address,
-                    visits: s.visit_count as i32,
-                    pinned: s.pinned,
+                .map(|s| {
+                    let visuals = crate::top_site_visuals::resolve_visuals(
+                        host.config_root(),
+                        &s.title,
+                        &s.address,
+                    );
+                    TopSiteSyncRow {
+                        title: s.title,
+                        address: s.address,
+                        domain: visuals.domain,
+                        visits: s.visit_count as i32,
+                        pinned: s.pinned,
+                        preview_src: visuals.preview_src,
+                        icon_src: visuals.icon_src,
+                    }
                 })
                 .collect()
         } else {
             Vec::new()
         },
         top_sites_hidden_count: host.dismissed_top_sites_count() as i32,
+        top_sites_visual_epoch: host.top_sites_visual_epoch(),
+        show_start,
         settings_core: {
             let r = host.redacted_settings();
             SettingsCoreSyncRow {
@@ -1231,6 +1259,7 @@ impl AutoShellRuntime {
             pending_setting_ai_key: None,
             pending_setting_notes_url: None,
             pending_setting_download_dir: None,
+            pending_start_query: String::new(),
         })
     }
 
@@ -1394,6 +1423,14 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.viewport.catalog_filter.clone()),
                     AceStateValue::Str(snap.viewport.address_fallback.clone()),
                 ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.show_start != snap.show_start) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncStartPage",
+                &[AceStateValue::Bool(snap.show_start)],
             )?;
         }
 
@@ -1794,7 +1831,10 @@ impl AutoShellRuntime {
             )?;
         }
 
-        if prev.is_none_or(|p| p.top_sites != snap.top_sites) {
+        if prev.is_none_or(|p| {
+            p.top_sites != snap.top_sites
+                || p.top_sites_visual_epoch != snap.top_sites_visual_epoch
+        }) {
             self.engine
                 .dispatch_with_args(SHELL_INSTANCE_ID, "ClearTopSites", &[])?;
             for s in &snap.top_sites {
@@ -1804,8 +1844,11 @@ impl AutoShellRuntime {
                     &[
                         AceStateValue::Str(s.title.clone()),
                         AceStateValue::Str(s.address.clone()),
+                        AceStateValue::Str(s.domain.clone()),
                         AceStateValue::Int(s.visits),
                         AceStateValue::Bool(s.pinned),
+                        AceStateValue::Str(s.preview_src.clone()),
+                        AceStateValue::Str(s.icon_src.clone()),
                     ],
                 )?;
             }
@@ -2176,7 +2219,7 @@ impl AutoShellRuntime {
         if host.downloads_panel().open
             && !matches!(
                 kind,
-                "download_panel" | "download_control" | "download_center" | "hover_in" | "hover_out"
+                "download_panel" | "open_downloads_panel" | "download_control" | "download_center" | "hover_in" | "hover_out"
             )
         {
             host.set_downloads_panel(false);
@@ -2502,6 +2545,40 @@ impl AutoShellRuntime {
             }
             "open_settings" => {
                 host.open_settings();
+                Ok(())
+            }
+            "open_settings_shortcuts" => {
+                host.open_settings_section("shortcuts");
+                Ok(())
+            }
+            "open_gallery" => host.navigate("app://auto.gallery/"),
+            "go_home" => host.go_home(),
+            "hard_refresh" => host.hard_refresh(),
+            "open_downloads_panel" => {
+                host.set_downloads_panel(!host.downloads_panel().open);
+                Ok(())
+            }
+            "edit_start_query" => {
+                self.pending_start_query = arg.to_string();
+                Ok(())
+            }
+            "submit_start_query" => {
+                let q = if !arg.trim().is_empty() {
+                    arg.trim().to_string()
+                } else {
+                    self.pending_start_query.trim().to_string()
+                };
+                self.pending_start_query.clear();
+                if q.is_empty() {
+                    Ok(())
+                } else {
+                    host.navigate_omnibox(&q)
+                }
+            }
+            "select_tab_slot" => {
+                if index >= 1 {
+                    host.select_tab_slot(index as usize);
+                }
                 Ok(())
             }
             "select_settings_section" => {
@@ -2872,6 +2949,26 @@ fn project_element(
         return View::text(label);
     }
 
+    if element.tag == "image" {
+        let src = prop(element, "src").unwrap_or_default().to_owned();
+        let fit = prop(element, "fit").unwrap_or("contain");
+        let fit_class = match fit {
+            "cover" => "object-cover",
+            "fill" => "object-fill",
+            "none" => "object-none",
+            "scale-down" => "object-scale-down",
+            _ => "object-contain",
+        };
+        let mut merged = parsed_style.unwrap_or_default();
+        if let Ok(extra) = Style::parse(fit_class) {
+            merged.classes.extend(extra.classes);
+        }
+        return View::Image {
+            src,
+            style: Some(merged),
+        };
+    }
+
     if element.tag == "text" && element.children.is_empty() {
         let content = element
             .label
@@ -2914,6 +3011,23 @@ fn project_element(
             on_release: None,
             on_move: None,
             logical_extent: None,
+            style: parsed_style,
+        };
+    }
+
+    if element.tag == "grid" {
+        let cols = prop(element, "cols")
+            .or_else(|| prop(element, "columns"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4)
+            .max(1);
+        let gap = prop(element, "gap")
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(16);
+        return View::Grid {
+            cols,
+            gap,
+            cells: children,
             style: parsed_style,
         };
     }
@@ -3416,9 +3530,27 @@ mod shortcut_lazy_tests {
     #[test]
     fn p058_shortcuts_extracted_with_lazy_compile_match_bindings() {
         let map = extract_shortcuts(&package_units()).expect("shortcut extraction");
-        assert!(map.len() >= 20, "expected shortcuts from app.at, got {}", map.len());
+        assert!(map.len() >= 30, "expected Chrome-aligned shortcuts from app.at, got {}", map.len());
         assert_eq!(map.get("Ctrl+L").map(String::as_str), Some("FocusAddress"));
+        assert_eq!(map.get("Alt+D").map(String::as_str), Some("FocusAddress"));
+        assert_eq!(map.get("F6").map(String::as_str), Some("FocusAddress"));
         assert_eq!(map.get("Ctrl+T").map(String::as_str), Some("NewTab"));
+        assert_eq!(map.get("Ctrl+W").map(String::as_str), Some("CloseActiveTab"));
+        assert_eq!(map.get("Ctrl+F4").map(String::as_str), Some("CloseActiveTab"));
+        assert_eq!(map.get("Ctrl+Tab").map(String::as_str), Some("NextTab"));
+        assert_eq!(map.get("Ctrl+Shift+Tab").map(String::as_str), Some("PrevTab"));
+        assert_eq!(map.get("Ctrl+1").map(String::as_str), Some("SelectTab1"));
+        assert_eq!(map.get("Ctrl+9").map(String::as_str), Some("SelectLastTab"));
+        assert_eq!(map.get("Alt+ArrowLeft").map(String::as_str), Some("Back"));
+        assert_eq!(map.get("Alt+ArrowRight").map(String::as_str), Some("Forward"));
+        assert_eq!(map.get("Alt+Home").map(String::as_str), Some("GoHome"));
+        assert_eq!(map.get("Ctrl+J").map(String::as_str), Some("OpenDownloadsPanel"));
+        assert_eq!(map.get("Ctrl+Shift+B").map(String::as_str), Some("ToggleFavoritesBar"));
+        assert_eq!(map.get("Ctrl+Shift+I").map(String::as_str), Some("OpenDevTools"));
+        assert_eq!(map.get("F5").map(String::as_str), Some("Refresh"));
+        assert_eq!(map.get("Ctrl+Shift+R").map(String::as_str), Some("HardRefresh"));
+        assert_eq!(map.get("Ctrl+F5").map(String::as_str), Some("HardRefresh"));
+        assert_eq!(map.get("F11").map(String::as_str), Some("ToggleFullscreen"));
         assert_eq!(map.get("Ctrl+N").map(String::as_str), Some("NewWindow"));
         for (k, v) in &map {
             assert!(!k.is_empty() && !k.contains(':'));

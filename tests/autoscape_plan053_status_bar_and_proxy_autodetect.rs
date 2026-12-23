@@ -94,7 +94,10 @@ fn plan053_failed_url_retained_on_blank_tab_display_address() {
     let mut host = AutoscapeHost::with_roots(fixture, cfg.path().to_path_buf());
 
     host.new_tab();
-    assert_eq!(host.active_tab().committed_address(), Some("about:blank"));
+    assert_eq!(
+        host.active_tab().committed_address(),
+        Some(auto_scape::browser_shell::SHELL_ADDRESS_START)
+    );
 
     let failed_url = "https://www.google.com/";
     if host.navigate_omnibox(failed_url).is_ok() {
@@ -119,8 +122,8 @@ fn plan053_failed_url_retained_on_blank_tab_display_address() {
     let tab = host.active_tab();
     assert_eq!(
         tab.committed_address(),
-        Some("about:blank"),
-        "committed_address must remain about:blank on failure"
+        Some(auto_scape::browser_shell::SHELL_ADDRESS_START),
+        "committed_address must remain about:start on failure"
     );
     assert_eq!(
         tab.display_address(),

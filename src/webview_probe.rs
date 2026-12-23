@@ -18,7 +18,7 @@ mod downloads_popup;
 use crate::site_permissions::{PermissionAnswer, PermissionPrompt};
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -70,8 +70,9 @@ use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREA
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ADD,
-    VK_CONTROL, VK_ESCAPE, VK_F12, VK_F5, VK_LEFT, VK_MENU, VK_NUMPAD0, VK_OEM_MINUS,
-    VK_OEM_PLUS, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    VK_CONTROL, VK_ESCAPE, VK_F11, VK_F12, VK_F4, VK_F5, VK_F6, VK_HOME, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_NUMPAD0, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RIGHT, VK_SHIFT,
+    VK_SUBTRACT, VK_TAB,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -311,6 +312,11 @@ pub enum WebViewOutcome {
         title: String,
         url: String,
         html: String,
+    },
+    ThumbnailCaptured {
+        url: String,
+        image_bytes: Vec<u8>,
+        ext: String,
     },
     CdpResponse {
         request_id: u64,
@@ -831,6 +837,8 @@ struct ProbeState {
     spare_controller: Option<SpareControllerHandle>,
     spare_creating: bool,
     apply_cache: WebViewApplyCache,
+    /// PLAN-058: throttle thumbnail capture per URL (at most once every 120s).
+    thumbnail_captured_at: HashMap<String, Instant>,
     report: ProbeReport,
 }
 
@@ -888,6 +896,7 @@ impl ProbeState {
             spare_controller: None,
             spare_creating: false,
             apply_cache: WebViewApplyCache::default(),
+            thumbnail_captured_at: HashMap::new(),
             report: ProbeReport {
                 desktop_mode,
                 init_phase: "idle_before_first_web_tab".to_string(),
@@ -3007,6 +3016,73 @@ unsafe fn configure_security_and_handlers(
             });
             // PLAN-048: asynchronously probe for visible password/OTP inputs (values never read).
             if let (Some(probe_url), Some(wv)) = (committed_probe_url, sender) {
+                // PLAN-058: capture a throttled JPEG thumbnail for the `about:start` Top Sites card grid.
+                let should_capture_thumb = with_probe(|state| {
+                    if state.options.probe_mode || state.closing_all {
+                        return false;
+                    }
+                    let is_visible_active = state
+                        .last_layout
+                        .is_some_and(|l| l.active_is_webview && l.active_tab_id == tab_id);
+                    if !is_visible_active {
+                        return false;
+                    }
+                    let key = probe_url.trim().to_ascii_lowercase();
+                    let recently = state
+                        .thumbnail_captured_at
+                        .get(&key)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+                    if recently {
+                        false
+                    } else {
+                        state.thumbnail_captured_at.insert(key, Instant::now());
+                        true
+                    }
+                })
+                .unwrap_or(false);
+                if should_capture_thumb {
+                    let thumb_url = probe_url.clone();
+                    let method = HSTRING::from("Page.captureScreenshot");
+                    let params =
+                        HSTRING::from(r#"{"format":"jpeg","quality":60,"optimizeForSpeed":true}"#);
+                    let thumb_handler = CallDevToolsProtocolMethodCompletedHandler::create(
+                        Box::new(move |err, result_json| {
+                            if err.is_err() {
+                                return Ok(());
+                            }
+                            let b64 = serde_json::from_str::<serde_json::Value>(&result_json)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("data").and_then(|d| d.as_str()).map(str::to_string)
+                                });
+                            if let Some(b64) = b64 {
+                                use base64::Engine as _;
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+                                {
+                                    if bytes.len() >= 100 {
+                                        with_probe(|state| {
+                                            push_probe_outcome!(
+                                                state,
+                                                WebViewOutcome::ThumbnailCaptured {
+                                                    url: thumb_url.clone(),
+                                                    image_bytes: bytes,
+                                                    ext: "jpg".to_string(),
+                                                }
+                                            );
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(())
+                        }),
+                    );
+                    let _ = wv.CallDevToolsProtocolMethod(
+                        PCWSTR::from_raw(method.as_ptr()),
+                        PCWSTR::from_raw(params.as_ptr()),
+                        &thumb_handler,
+                    );
+                }
+
                 let probe_script =
                     HSTRING::from(crate::credential_vault::build_login_form_probe_script());
                 let fallback_origin = probe_url;
@@ -3372,30 +3448,57 @@ unsafe fn configure_security_and_handlers(
                 } else if vk == ('H' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("open_history", "ctrl_h_accelerator_intercepted");
+                } else if vk == ('J' as u32) && !shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("toggle_downloads", "ctrl_j_accelerator_intercepted");
+                } else if vk == ('B' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("toggle_bar", "ctrl_shift_b_accelerator_intercepted");
+                } else if vk == ('I' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("open_devtools", "ctrl_shift_i_accelerator_intercepted");
+                } else if vk == ('N' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu(
+                        "new_inprivate_window",
+                        "ctrl_shift_n_accelerator_intercepted",
+                    );
+                } else if vk == ('N' as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("new_window", "ctrl_n_accelerator_intercepted");
                 } else if vk == ('T' as u32) && shift_down {
                     args.SetHandled(true)?;
                     emit_menu("reopen_closed_tab", "ctrl_shift_t_accelerator_intercepted");
                 } else if vk == ('T' as u32) {
                     args.SetHandled(true)?;
                     emit_menu("new_tab", "ctrl_t_accelerator_intercepted");
-                } else if vk == ('W' as u32) {
+                } else if vk == ('W' as u32) || vk == (VK_F4.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("close_active_tab", "ctrl_w_accelerator_intercepted");
-                } else if vk == ('D' as u32) {
+                } else if vk == ('D' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("fav_add", "ctrl_d_accelerator_intercepted");
-                } else if vk == ('F' as u32) {
+                } else if vk == ('F' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("find_open", "ctrl_f_accelerator_intercepted");
+                } else if vk == ('R' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("hard_refresh", "ctrl_shift_r_accelerator_intercepted");
+                } else if vk == (VK_F5.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("hard_refresh", "ctrl_f5_accelerator_intercepted");
                 } else if vk == ('R' as u32) {
                     args.SetHandled(true)?;
                     emit_menu("refresh", "ctrl_r_accelerator_intercepted");
-                } else if vk == ('P' as u32) {
+                } else if vk == ('P' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("export_pdf", "ctrl_p_accelerator_intercepted");
                 } else if vk == ('K' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("open_command_palette", "ctrl_k_accelerator_intercepted");
+                } else if vk == (VK_OEM_COMMA.0 as u32) && !shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("open_settings", "ctrl_comma_accelerator_intercepted");
                 } else if vk == 0xDC && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("toggle_split_view", "ctrl_backslash_accelerator_intercepted");
@@ -3406,6 +3509,30 @@ unsafe fn configure_security_and_handlers(
                     } else {
                         emit_menu("next_tab", "ctrl_tab_accelerator_intercepted");
                     }
+                } else if vk == (VK_NEXT.0 as u32) {
+                    args.SetHandled(true)?;
+                    if shift_down {
+                        emit_menu("move_tab_right", "ctrl_shift_pgdn_accelerator_intercepted");
+                    } else {
+                        emit_menu("next_tab", "ctrl_pgdn_accelerator_intercepted");
+                    }
+                } else if vk == (VK_PRIOR.0 as u32) {
+                    args.SetHandled(true)?;
+                    if shift_down {
+                        emit_menu("move_tab_left", "ctrl_shift_pgup_accelerator_intercepted");
+                    } else {
+                        emit_menu("prev_tab", "ctrl_pgup_accelerator_intercepted");
+                    }
+                } else if ('1' as u32..='8' as u32).contains(&vk) && !shift_down {
+                    let slot = (vk - ('0' as u32)) as usize;
+                    args.SetHandled(true)?;
+                    emit_menu(
+                        &format!("select_tab_{slot}"),
+                        "ctrl_digit_accelerator_intercepted",
+                    );
+                } else if vk == ('9' as u32) && !shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("select_last_tab", "ctrl_9_accelerator_intercepted");
                 } else if vk == (VK_OEM_PLUS.0 as u32) || vk == (VK_ADD.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("zoom_in", "ctrl_plus_accelerator_intercepted");
@@ -3423,11 +3550,39 @@ unsafe fn configure_security_and_handlers(
                 } else if vk == (VK_RIGHT.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("forward", "alt_right_accelerator_intercepted");
+                } else if vk == (VK_HOME.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("go_home", "alt_home_accelerator_intercepted");
+                } else if vk == ('D' as u32) {
+                    args.SetHandled(true)?;
+                    with_probe(|state| {
+                        state.report.focus_transitions.push(json!({
+                            "event": "alt_d_accelerator_intercepted",
+                            "tab_id": tab_id,
+                        }));
+                        state
+                            .outcomes
+                            .push_back(WebViewOutcome::FocusAddressBarRequested);
+                    });
                 }
             } else if !ctrl_down && !alt_down {
                 if vk == (VK_F5.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("refresh", "f5_accelerator_intercepted");
+                } else if vk == (VK_F6.0 as u32) {
+                    args.SetHandled(true)?;
+                    with_probe(|state| {
+                        state.report.focus_transitions.push(json!({
+                            "event": "f6_accelerator_intercepted",
+                            "tab_id": tab_id,
+                        }));
+                        state
+                            .outcomes
+                            .push_back(WebViewOutcome::FocusAddressBarRequested);
+                    });
+                } else if vk == (VK_F11.0 as u32) {
+                    args.SetHandled(true)?;
+                    emit_menu("toggle_fullscreen", "f11_accelerator_intercepted");
                 } else if vk == (VK_F12.0 as u32) {
                     args.SetHandled(true)?;
                     emit_menu("open_devtools", "f12_accelerator_intercepted");

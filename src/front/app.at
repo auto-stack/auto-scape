@@ -171,13 +171,30 @@ widget App {
         ClearClips,
         PushClip(str, str, str, int, bool),
         ClearTopSites,
-        PushTopSite(str, str, int, bool),
+        PushTopSite(str, str, str, int, bool, str, str),
         TopSitePin(str, str),
         TopSiteUnpin(str),
         TopSiteDismiss(str),
         TopSiteRestoreHidden,
         HistoryClearRange(str),
         SyncTopSitesMeta(int),
+        SyncStartPage(bool),
+        EditStartQuery(str),
+        SubmitStartQuery,
+        GoHome,
+        HardRefresh,
+        OpenDownloadsPanel,
+        OpenGallery,
+        OpenSettingsShortcuts,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectLastTab,
         OpenSettings,
         SelectSettingsSection(str),
         SyncSettingsSection(str),
@@ -220,28 +237,51 @@ widget App {
     bind {
         "Ctrl+T" -> .NewTab
         "Ctrl+W" -> .CloseActiveTab
-        "Ctrl+D" -> .FavoriteAdd
-        "Ctrl+L" -> .FocusAddress
-        "Ctrl+H" -> .OpenHistory
-        "Ctrl+," -> .OpenSettings
-        "F11" -> .ToggleFullscreen
-        "Ctrl+N" -> .NewWindow
-        "Ctrl+Shift+N" -> .NewInPrivateWindow
+        "Ctrl+F4" -> .CloseActiveTab
+        "Ctrl+Shift+T" -> .ReopenClosedTab
+        "Ctrl+Tab" -> .NextTab
+        "Ctrl+Shift+Tab" -> .PrevTab
         "Ctrl+PageDown" -> .NextTab
         "Ctrl+PageUp" -> .PrevTab
         "Ctrl+Shift+PageUp" -> .MoveTabLeft
         "Ctrl+Shift+PageDown" -> .MoveTabRight
-        "Ctrl+F" -> .OpenFind
+        "Ctrl+1" -> .SelectTab1
+        "Ctrl+2" -> .SelectTab2
+        "Ctrl+3" -> .SelectTab3
+        "Ctrl+4" -> .SelectTab4
+        "Ctrl+5" -> .SelectTab5
+        "Ctrl+6" -> .SelectTab6
+        "Ctrl+7" -> .SelectTab7
+        "Ctrl+8" -> .SelectTab8
+        "Ctrl+9" -> .SelectLastTab
+        "Ctrl+N" -> .NewWindow
+        "Ctrl+Shift+N" -> .NewInPrivateWindow
+        "Ctrl+L" -> .FocusAddress
+        "Alt+D" -> .FocusAddress
+        "F6" -> .FocusAddress
+        "Alt+ArrowLeft" -> .Back
+        "Alt+ArrowRight" -> .Forward
+        "Alt+Home" -> .GoHome
         "Ctrl+R" -> .Refresh
+        "F5" -> .Refresh
+        "Ctrl+Shift+R" -> .HardRefresh
+        "Ctrl+F5" -> .HardRefresh
+        "F11" -> .ToggleFullscreen
+        "Ctrl+F" -> .OpenFind
+        "Ctrl+D" -> .FavoriteAdd
+        "Ctrl+Shift+B" -> .ToggleFavoritesBar
+        "Ctrl+H" -> .OpenHistory
+        "Ctrl+J" -> .OpenDownloadsPanel
         "Ctrl+P" -> .ExportPageDefault
-        "Ctrl+K" -> .OpenCommandPalette
-        "Ctrl+\\" -> .ToggleSplitView
-        "Ctrl+Shift+T" -> .ReopenClosedTab
-        "F12" -> .OpenDevTools
-        "Shift+Escape" -> .OpenTaskManager
         "Ctrl+=" -> .ZoomIn
         "Ctrl+-" -> .ZoomOut
         "Ctrl+0" -> .ZoomReset
+        "F12" -> .OpenDevTools
+        "Ctrl+Shift+I" -> .OpenDevTools
+        "Shift+Escape" -> .OpenTaskManager
+        "Ctrl+," -> .OpenSettings
+        "Ctrl+K" -> .OpenCommandPalette
+        "Ctrl+\\" -> .ToggleSplitView
         "Escape" -> .EscapeOverlay
     }
 
@@ -261,7 +301,9 @@ widget App {
         var status_line str = "本地目录 app://auto.gallery/"
         var hover_hint str = ""
         var show_outlet bool = false
-        var show_gallery bool = true
+        var show_start bool = true
+        var show_gallery bool = false
+        var start_query str = ""
         var catalog_filter str = ""
         var preview_error str = ""
         var custom_titlebar bool = false
@@ -403,7 +445,7 @@ widget App {
         col (style: "relative w-full h-full rounded-lg border border-primary bg-muted text-foreground") {
             // ── Region 1: Tab strip (native title bar stays above) ──
             row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
-                button "compassAutoScape" { onclick: .OpenAddress("app://auto.gallery/"), style: "h-8 w-8 p-0 rounded-md bg-transparent text-primary hover:bg-background" }
+                button "compassAutoScape" { onclick: .GoHome, style: "h-8 w-8 p-0 rounded-md bg-transparent text-primary hover:bg-background" }
                 for tab in .tabs {
                     if tab.active {
                         row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-primary/15 hover:bg-primary/25") {
@@ -458,6 +500,8 @@ widget App {
                         button "file-textAutoDown 原生文档" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-indigo-600 dark:text-indigo-400 hover:bg-accent" }
                     } else if .address_scheme == "app" {
                         button "boxAuto 原生应用" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-primary hover:bg-accent" }
+                    } else if .address_scheme == "start" {
+                        button "compass启动页 (about:start)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-primary hover:bg-accent" }
                     } else {
                         button "globe空白页 (about:blank)" { onclick: .FocusAddress, style: "h-6 w-6 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-accent" }
                     }
@@ -512,6 +556,10 @@ widget App {
                     button "放大" { onclick: .ZoomIn, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "缩小" { onclick: .ZoomOut, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "重置缩放" { onclick: .ZoomReset, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    row (style: "w-full my-1 border-t border-border") {}
+                    button "启动页 (about:start)" { onclick: .GoHome, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "Gallery 本地应用" { onclick: .OpenGallery, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "快捷键速查" { onclick: .OpenSettingsShortcuts, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
                     button "浏览历史" { onclick: .OpenHistory, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     if .site_permissions_available {
@@ -763,6 +811,11 @@ widget App {
                                 } else {
                                     button "站点权限" { onclick: .SelectSettingsSection("permissions"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
                                 }
+                                if .settings_section == "shortcuts" {
+                                    button "快捷键" { onclick: .SelectSettingsSection("shortcuts"), style: "px-3 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "快捷键" { onclick: .SelectSettingsSection("shortcuts"), style: "px-3 py-1 rounded-md bg-transparent border text-xs hover:bg-accent" }
+                                }
                             }
                             if .settings_section == "proxy" {
                                 col (style: "w-full gap-3") {
@@ -931,6 +984,95 @@ widget App {
                                         }
                                     }
                                 }
+                            } else if .settings_section == "shortcuts" {
+                                col (style: "w-full gap-3") {
+                                    text "快捷键速查（Chrome 默认方案）" { style: "text-sm font-semibold text-foreground" }
+                                    col (style: "w-full p-3 gap-1.5 rounded-lg border bg-card") {
+                                        text "页签管理" { style: "text-xs font-semibold text-foreground" }
+                                        row (style: "w-full justify-between") {
+                                            text "新建页签 (about:start)" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+T" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "关闭当前页签" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+W / Ctrl+F4" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "恢复刚关闭的页签" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+Shift+T" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "切换到下一个 / 上一个页签" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+Tab / Ctrl+Shift+Tab · Ctrl+PgDn / PgUp" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "切换到第 1~8 个 / 最后一个页签" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+1~8 / Ctrl+9" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "向左 / 向右移动当前页签" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+Shift+PgUp / PgDn" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-1.5 rounded-lg border bg-card") {
+                                        text "导航与窗口" { style: "text-xs font-semibold text-foreground" }
+                                        row (style: "w-full justify-between") {
+                                            text "聚焦地址栏" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+L / Alt+D / F6" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "后退 / 前进" { style: "text-xs text-muted-foreground" }
+                                            text "Alt+← / Alt+→" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "返回启动页 (about:start)" { style: "text-xs text-muted-foreground" }
+                                            text "Alt+Home" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "刷新 / 强制刷新" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+R / F5 · Ctrl+Shift+R / Ctrl+F5" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "新建窗口 / 隐私窗口" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+N / Ctrl+Shift+N" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "切换全屏 / 关闭浮层" { style: "text-xs text-muted-foreground" }
+                                            text "F11 / Esc" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                    }
+                                    col (style: "w-full p-3 gap-1.5 rounded-lg border bg-card") {
+                                        text "页面与工具" { style: "text-xs font-semibold text-foreground" }
+                                        row (style: "w-full justify-between") {
+                                            text "页内查找" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+F" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "收藏当前页 / 切换收藏栏" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+D / Ctrl+Shift+B" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "历史记录 / 下载面板 / 设置" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+H / Ctrl+J / Ctrl+," { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "导出 PDF / 打印" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+P" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "放大 / 缩小 / 重置缩放" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+= / Ctrl+- / Ctrl+0" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "开发者工具 / 任务管理器" { style: "text-xs text-muted-foreground" }
+                                            text "F12 / Ctrl+Shift+I · Shift+Esc" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                        row (style: "w-full justify-between") {
+                                            text "命令面板 / 分屏视图" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+K / Ctrl+\\" { style: "font-mono text-xs text-foreground" }
+                                        }
+                                    }
+                                }
                             } else {
                                 col (style: "w-full gap-3") {
                                     col (style: "w-full p-3 gap-2 rounded-lg border bg-card") {
@@ -1013,10 +1155,10 @@ widget App {
                         }
                     } else if .show_outlet {
                         outlet
-                    } else if .show_gallery {
-                        col (style: "p-5 gap-3") {
+                    } else if .show_start {
+                        col (style: "w-full px-8 py-10 gap-6 items-center") {
                             if .session_recovery_visible {
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
+                                row (style: "w-full max-w-[1040px] p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
                                     col (style: "gap-0.5") {
                                         if .session_recovery_crashed {
                                             text "上次浏览意外退出，是否恢复之前的页签？" { style: "text-sm font-medium text-foreground" }
@@ -1031,30 +1173,118 @@ widget App {
                                     }
                                 }
                             }
-                            if .top_sites.len() > 0 || .top_sites_hidden_count > 0 {
-                                col (style: "w-full gap-2 p-3 rounded-lg border bg-card") {
-                                    row (style: "w-full items-center justify-between") {
-                                        text "常用网站" { style: "text-sm font-semibold text-foreground" }
-                                        if .top_sites_hidden_count > 0 {
-                                            button f"恢复隐藏 (${.top_sites_hidden_count})" { onclick: .TopSiteRestoreHidden, style: "px-2 py-0.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                            col (style: "w-full max-w-[680px] gap-4 items-center py-4") {
+                                row (style: "gap-2 items-center justify-center") {
+                                    text "AutoScape" { style: "text-2xl font-bold text-foreground" }
+                                }
+                                row (style: "w-full h-11 px-4 gap-2 items-center rounded-full border bg-card shadow-sm") {
+                                    input {
+                                        value: .start_query
+                                        placeholder: "搜索网页或输入网址..."
+                                        oninput: .EditStartQuery
+                                        onenter: .SubmitStartQuery
+                                        style: "flex-1 h-8 px-1 border-0 bg-transparent text-sm text-foreground"
+                                    }
+                                    button .search_engine_key { onclick: .SelectSettingsSection("proxy"), style: "h-7 px-2.5 rounded-full border bg-muted text-xs text-foreground hover:bg-accent" }
+                                    button "搜索" { onclick: .SubmitStartQuery, style: "h-7 px-3 rounded-full bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
+                                }
+                                row (style: "gap-2 justify-center") {
+                                    button "Gallery 本地应用" { onclick: .OpenGallery, style: "h-7 px-3 rounded-full border bg-card text-xs text-foreground hover:bg-accent" }
+                                    button "浏览历史 (Ctrl+H)" { onclick: .OpenHistory, style: "h-7 px-3 rounded-full border bg-card text-xs text-foreground hover:bg-accent" }
+                                    button "设置 (Ctrl+,)" { onclick: .OpenSettings, style: "h-7 px-3 rounded-full border bg-card text-xs text-foreground hover:bg-accent" }
+                                    button "快捷键速查" { onclick: .OpenSettingsShortcuts, style: "h-7 px-3 rounded-full border bg-card text-xs text-foreground hover:bg-accent" }
+                                }
+                            }
+                            col (style: "w-full max-w-[1040px] gap-3") {
+                                row (style: "w-full items-center justify-between") {
+                                    text "常用网站" { style: "text-sm font-semibold text-foreground" }
+                                    if .top_sites_hidden_count > 0 {
+                                        button f"恢复隐藏 (${.top_sites_hidden_count})" { onclick: .TopSiteRestoreHidden, style: "px-2 py-0.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                    }
+                                }
+                                if .top_sites.len() == 0 {
+                                    col (style: "w-full p-6 items-center justify-center rounded-xl border bg-card") {
+                                        text "访问网页后，最常访问的网站会自动以卡片形式显示在这里" { style: "text-xs text-muted-foreground" }
+                                    }
+                                } else if .narrow {
+                                    grid (cols: 2, gap: 12, style: "w-full") {
+                                        for site in .top_sites {
+                                            col (style: "rounded-xl border bg-card shadow-sm overflow-hidden") {
+                                                mouse-area (
+                                                    onclick: .OpenAddress(site.address),
+                                                    onmouseenter: .HoverIn(site.address),
+                                                    onmouseleave: .HoverOut,
+                                                    style: "w-full"
+                                                ) {
+                                                    image (src: site.preview_src, fit: "cover", style: "w-full h-24")
+                                                }
+                                                row (style: "w-full px-2.5 py-2 gap-1.5 items-center justify-between border-t bg-card") {
+                                                    mouse-area (
+                                                        onclick: .OpenAddress(site.address),
+                                                        style: "flex-1 items-center gap-2"
+                                                    ) {
+                                                        row (style: "items-center gap-2") {
+                                                            image (src: site.icon_src, fit: "contain", style: "w-5 h-5 rounded")
+                                                            col (style: "flex-1 gap-0.5") {
+                                                                text site.title { style: "text-xs font-semibold text-foreground truncate" }
+                                                                text f"${site.domain} · ${site.visits} 次" { style: "text-xs text-muted-foreground truncate" }
+                                                            }
+                                                        }
+                                                    }
+                                                    row (style: "gap-0.5 items-center") {
+                                                        if site.pinned {
+                                                            button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-6 px-1 rounded bg-primary/10 text-xs text-primary hover:bg-accent" }
+                                                        } else {
+                                                            button "📌" { onclick: .TopSitePin(site.title, site.address), style: "h-6 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                                                        }
+                                                        button "✕" { onclick: .TopSiteDismiss(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                    row (style: "gap-2 flex-wrap") {
+                                } else {
+                                    grid (cols: 4, gap: 16, style: "w-full") {
                                         for site in .top_sites {
-                                            row (style: "items-center gap-1 px-2 py-1 rounded-md border bg-background") {
-                                                button site.title { onclick: .OpenAddress(site.address), style: "h-6 px-1.5 rounded bg-transparent text-xs font-medium text-foreground hover:bg-accent" }
-                                                text f"${site.visits} 次" { style: "text-xs text-muted-foreground" }
-                                                if site.pinned {
-                                                    button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-5 px-1 rounded bg-transparent text-xs text-primary hover:bg-accent" }
-                                                } else {
-                                                    button "📌" { onclick: .TopSitePin(site.title, site.address), style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                                            col (style: "rounded-xl border bg-card shadow-sm overflow-hidden") {
+                                                mouse-area (
+                                                    onclick: .OpenAddress(site.address),
+                                                    onmouseenter: .HoverIn(site.address),
+                                                    onmouseleave: .HoverOut,
+                                                    style: "w-full"
+                                                ) {
+                                                    image (src: site.preview_src, fit: "cover", style: "w-full h-28")
                                                 }
-                                                button "✕" { onclick: .TopSiteDismiss(site.address), style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                row (style: "w-full px-3 py-2 gap-2 items-center justify-between border-t bg-card") {
+                                                    mouse-area (
+                                                        onclick: .OpenAddress(site.address),
+                                                        style: "flex-1 items-center gap-2"
+                                                    ) {
+                                                        row (style: "items-center gap-2") {
+                                                            image (src: site.icon_src, fit: "contain", style: "w-5 h-5 rounded")
+                                                            col (style: "flex-1 gap-0.5") {
+                                                                text site.title { style: "text-xs font-semibold text-foreground truncate" }
+                                                                text f"${site.domain} · ${site.visits} 次" { style: "text-xs text-muted-foreground truncate" }
+                                                            }
+                                                        }
+                                                    }
+                                                    row (style: "gap-0.5 items-center") {
+                                                        if site.pinned {
+                                                            button "取消置顶" { onclick: .TopSiteUnpin(site.address), style: "h-6 px-1 rounded bg-primary/10 text-xs text-primary hover:bg-accent" }
+                                                        } else {
+                                                            button "📌" { onclick: .TopSitePin(site.title, site.address), style: "h-6 px-1 rounded bg-transparent text-xs hover:bg-accent" }
+                                                        }
+                                                        button "✕" { onclick: .TopSiteDismiss(site.address), style: "h-6 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                        }
+                    } else if .show_gallery {
+                        col (style: "p-5 gap-3") {
                             if .bookmarks.len() > 0 {
                                 row (style: "w-full gap-1.5 items-center flex-wrap") {
                                     text "收藏快捷:" { style: "text-xs text-muted-foreground" }
@@ -2244,13 +2474,96 @@ widget App {
         .ClearTopSites -> {
             .top_sites = []
         }
-        .PushTopSite(title str, address str, visits int, pinned bool) -> {
+        .PushTopSite(title str, address str, domain str, visits int, pinned bool, preview_src str, icon_src str) -> {
             .top_sites.push(TopSiteItem {
                 title: title,
                 address: address,
+                domain: domain,
                 visits: visits,
-                pinned: pinned
+                pinned: pinned,
+                preview_src: preview_src,
+                icon_src: icon_src
             })
+        }
+        .SyncStartPage(visible bool) -> {
+            .show_start = visible
+        }
+        .EditStartQuery(q str) -> {
+            .start_query = q
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_start_query"
+            .cmd_arg = q
+        }
+        .SubmitStartQuery -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "submit_start_query"
+            .cmd_arg = .start_query
+            .start_query = ""
+        }
+        .GoHome -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "go_home"
+        }
+        .HardRefresh -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "hard_refresh"
+        }
+        .OpenDownloadsPanel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_downloads_panel"
+        }
+        .OpenGallery -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_gallery"
+        }
+        .OpenSettingsShortcuts -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_settings_shortcuts"
+        }
+        .SelectTab1 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 1
+        }
+        .SelectTab2 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 2
+        }
+        .SelectTab3 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 3
+        }
+        .SelectTab4 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 4
+        }
+        .SelectTab5 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 5
+        }
+        .SelectTab6 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 6
+        }
+        .SelectTab7 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 7
+        }
+        .SelectTab8 -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 8
+        }
+        .SelectLastTab -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "select_tab_slot"
+            .cmd_index = 9
         }
         .TopSitePin(title str, address str) -> {
             .cmd_seq = .cmd_seq + 1

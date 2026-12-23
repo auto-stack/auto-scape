@@ -66,11 +66,11 @@ fn p010_v01_startup_gallery_and_blank_new_tab() {
 
     assert_eq!(
         host.active_tab().committed_address(),
-        Some("app://auto.gallery/")
+        Some(auto_scape::browser_shell::SHELL_ADDRESS_START)
     );
-    assert_eq!(state_str(&rt, "address_scheme").as_deref(), Some("app"));
-    assert_eq!(state_bool(&rt, "show_gallery"), Some(true));
-    assert!(has_element_label(rt.frame().unwrap().view(), ICON_APP));
+    assert_eq!(state_str(&rt, "address_scheme").as_deref(), Some("start"));
+    assert_eq!(state_bool(&rt, "show_start"), Some(true));
+    assert_eq!(state_bool(&rt, "show_gallery"), Some(false));
 
     let frame = rt.frame().unwrap();
     let plus = find_frame_event(frame.view(), "onclick", "NewTab", Some(ICON_PLUS))
@@ -83,18 +83,18 @@ fn p010_v01_startup_gallery_and_blank_new_tab() {
     assert_eq!(host.active_index(), 1);
     assert_eq!(
         host.active_tab().committed_address(),
-        Some(SHELL_ADDRESS_BLANK)
+        Some(auto_scape::browser_shell::SHELL_ADDRESS_START)
     );
     assert_eq!(host.active_tab().title(), "新标签页");
     assert_eq!(host.session_host().metrics.loads, 0);
     assert!(rt.take_focus_pending(), "new tab focuses address bar");
-    assert_eq!(state_str(&rt, "address_scheme").as_deref(), Some("blank"));
+    assert_eq!(state_str(&rt, "address_scheme").as_deref(), Some("start"));
+    assert_eq!(state_bool(&rt, "show_start"), Some(true));
     assert_eq!(state_bool(&rt, "show_gallery"), Some(false));
     assert_eq!(state_bool(&rt, "show_outlet"), Some(false));
-    assert!(has_element_label(rt.frame().unwrap().view(), ICON_BLANK));
 
-    let fav_err = host.add_favorite().expect_err("about:blank cannot be bookmarked");
-    assert!(fav_err.contains("about:blank"), "{fav_err}");
+    let fav_err = host.add_favorite().expect_err("about:start cannot be bookmarked");
+    assert!(fav_err.contains("about:start"), "{fav_err}");
 
     rt.dispatch_ui_event(
         &mut host,
@@ -111,6 +111,24 @@ fn p010_v01_startup_gallery_and_blank_new_tab() {
         host.active_tab().committed_address(),
         Some(SHELL_ADDRESS_BLANK)
     );
+    assert_eq!(state_str(&rt, "address_scheme").as_deref(), Some("blank"));
+    assert!(has_element_label(rt.frame().unwrap().view(), ICON_BLANK));
+
+    // Explicit Gallery navigation still works cleanly.
+    rt.dispatch_ui_event(
+        &mut host,
+        false,
+        None,
+        "EditAddress",
+        &[AceStateValue::Str("app://auto.gallery/".into())],
+    )
+    .unwrap();
+    rt.dispatch_ui_event(&mut host, false, None, "SubmitAddress", &[])
+        .unwrap();
+    host.step();
+    rt.sync_from_host(&mut host, false).unwrap();
+    assert_eq!(state_bool(&rt, "show_gallery"), Some(true));
+    assert!(has_element_label(rt.frame().unwrap().view(), ICON_APP));
 
     host.close_all().unwrap();
     eprintln!(

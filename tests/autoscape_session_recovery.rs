@@ -264,10 +264,10 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
         host.close_all().expect("close_all");
     }
 
-    // 2) 重启：首帧应为 Gallery 且存在可恢复候选（clean_shutdown = true）
+    // 2) 重启：首帧应为 about:start 且存在可恢复候选（clean_shutdown = true）
     let mut host2 = AutoscapeHost::with_roots(fixture_root(), config_home.clone());
     assert_eq!(host2.tabs().len(), 1);
-    assert_eq!(host2.active_tab().committed_address(), Some("app://auto.gallery/"));
+    assert_eq!(host2.active_tab().committed_address(), Some("about:start"));
     let cand = host2.recovery_candidate().expect("recovery candidate");
     assert!(!cand.crashed);
     assert_eq!(cand.snapshot.tabs.len(), 5);
@@ -301,7 +301,7 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
     });
     assert_eq!(host3.tabs().len(), 5);
     assert_eq!(host3.active_index(), 1);
-    assert_eq!(host3.tabs()[0].title(), "Gallery");
+    assert_eq!(host3.tabs()[0].title(), "新标签页");
     assert_eq!(host3.tabs()[1].title(), "Counter");
     assert_eq!(host3.tabs()[2].title(), "Todo");
     assert_eq!(host3.tabs()[3].title(), "新标签页");
@@ -458,7 +458,7 @@ fn p013_v02_abnormal_exit_recovery_and_dismiss() {
         h.close_all().unwrap();
         let mut after = AutoscapeHost::with_roots(fixture_root(), cfg.clone());
         assert!(after.recovery_candidate().is_none(), "dismissed candidate must not reappear");
-        assert_eq!(after.active_tab().committed_address(), Some("app://auto.gallery/"));
+        assert_eq!(after.active_tab().committed_address(), Some("about:start"));
         after.close_all().unwrap();
     }
     assert_eq!(
@@ -483,7 +483,7 @@ fn p013_v03_corrupt_version_write_failure_and_dual_instance() {
     {
         let cfg = tmp.path().join("missing");
         let mut h = AutoscapeHost::with_roots(fixture_root(), cfg);
-        assert_eq!(h.active_tab().committed_address(), Some("app://auto.gallery/"));
+        assert_eq!(h.active_tab().committed_address(), Some("about:start"));
         assert!(h.recovery_candidate().is_none());
         h.close_all().unwrap();
     }
@@ -495,7 +495,7 @@ fn p013_v03_corrupt_version_write_failure_and_dual_instance() {
         let bad_bytes = b"{\"version\": 1, \"tabs\": [";
         std::fs::write(cfg.join("session.json"), bad_bytes).unwrap();
         let mut h = AutoscapeHost::with_roots(fixture_root(), cfg.clone());
-        assert_eq!(h.active_tab().committed_address(), Some("app://auto.gallery/"));
+        assert_eq!(h.active_tab().committed_address(), Some("about:start"));
         assert!(h.recovery_candidate().is_none());
         assert!(h.errors.iter().any(|e| e.contains("session:")));
         // 未浏览直接关闭不覆盖坏文件

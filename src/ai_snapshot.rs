@@ -345,6 +345,7 @@ pub fn capture_host_snapshot(host: &AutoscapeHost, snapshot_id: u64) -> Semantic
         }
         Some(ShellAppKind::History) => "history",
         Some(ShellAppKind::Settings) => "settings",
+        Some(ShellAppKind::Start) => "start",
         Some(ShellAppKind::Blank) | None => "blank",
     };
 

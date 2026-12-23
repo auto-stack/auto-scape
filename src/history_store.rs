@@ -119,9 +119,11 @@ impl HistoryData {
         let is_internal = |addr: &str| {
             let trimmed = addr.trim();
             trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("about:start")
                 || trimmed.eq_ignore_ascii_case("about:blank")
                 || trimmed.eq_ignore_ascii_case("app://auto.gallery/")
                 || trimmed.eq_ignore_ascii_case("app://auto.history/")
+                || trimmed.to_ascii_lowercase().starts_with("app://auto.settings")
         };
         let is_dismissed = |addr: &str| {
             let lower = addr.trim().to_ascii_lowercase();

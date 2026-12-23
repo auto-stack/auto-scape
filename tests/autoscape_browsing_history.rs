@@ -1292,7 +1292,7 @@ fn p014_v05_delete_clear_scope_and_persistence() {
         host.back().unwrap();
         step_until(&mut host, 600, |h| {
             h.active_tab().pending.is_none()
-                && h.active_tab().committed_address() == Some("app://auto.gallery/")
+                && h.active_tab().committed_address() == Some("about:start")
         });
         host.forward().unwrap();
         step_until(&mut host, 600, |h| {

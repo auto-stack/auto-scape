@@ -114,10 +114,13 @@ pub type ClipItem {
     synced bool
 }
 
-// PLAN-045: Chrome-style homepage Top Site shortcut row.
+// PLAN-045 / PLAN-058: Start Page Top Site shortcut card row.
 pub type TopSiteItem {
     title str
     address str
+    domain str
     visits int
     pinned bool
+    preview_src str
+    icon_src str
 }

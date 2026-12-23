@@ -455,7 +455,7 @@ fn p008_v02_standard_url_truth_and_malformed_refusal() {
     let mut host = AutoscapeHost::with_roots(fixture_root(), tmp.path().to_path_buf());
     assert!(host.navigate("http://").is_err());
     assert_eq!(host.active_tab().history.len(), 1);
-    assert_eq!(host.active_tab().committed_address(), Some("app://auto.gallery/"));
+    assert_eq!(host.active_tab().committed_address(), Some("about:start"));
 
     // Real window E2E: server receives `/?q=check` (never `/?q=check/`) and fragment stays in address bar.
     let http = spawn_http();
@@ -711,7 +711,7 @@ fn p008_v04_mixed_tab_history_and_tab_isolation() {
          15:back,17:wvwait:ADD Direct Guide,\
          19:back,21:wvwait:Probe Page 2,\
          23:back,25:wvwait:Probe Page 1,\
-         27:back,29:wvwait:Gallery,\
+         27:back,29:wvwait:新标签页,\
          31:forward,33:wvwait:Probe Page 1,\
          35:forward,37:wvwait:Probe Page 2,\
          39:forward,41:wvwait:ADD Direct Guide,\
@@ -732,7 +732,7 @@ fn p008_v04_mixed_tab_history_and_tab_isolation() {
     let tab0 = &tabs[0];
     let hist = tab0["history"].as_array().unwrap();
     assert_eq!(hist.len(), 5, "expected 5 history entries: {hist:?}");
-    assert_eq!(hist[0]["address"], "app://auto.gallery/");
+    assert_eq!(hist[0]["address"], "about:start");
     assert_eq!(hist[1]["address"], web_a);
     assert_eq!(hist[2]["address"], format!("http://127.0.0.1:{}/page2", http.port));
     assert_eq!(hist[3]["address"], add_url);

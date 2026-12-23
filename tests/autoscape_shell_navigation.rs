@@ -169,8 +169,8 @@ fn p1118_v02_gallery_home_zero_guests() {
     let (_guard, mut host) = shell_host("gallery-zero");
     assert_eq!(
         active_address(&host).as_deref(),
-        Some("app://auto.gallery/"),
-        "new tab commits the gallery directory"
+        Some("about:start"),
+        "new tab commits the start page"
     );
     assert_eq!(
         host.session_host().metrics.loads,
@@ -259,7 +259,7 @@ fn p1118_v03_history_cursor_semantics() {
     assert_eq!(
         addresses,
         vec![
-            "app://auto.gallery/",
+            "about:start",
             "app://auto.demo.counter/",
             "app://auto.demo.clock/"
         ],
@@ -284,12 +284,12 @@ fn p1118_v03_history_cursor_semantics() {
         3,
         "reopen adds no history entry"
     );
-    // 再后退到 Gallery（无 guest；保留游标语义）。
-    host.back().expect("back to gallery");
+    // 再后退到启动页（无 guest；保留游标语义）。
+    host.back().expect("back to start");
     host.step();
     assert_eq!(
         active_address(&host).as_deref(),
-        Some("app://auto.gallery/")
+        Some("about:start")
     );
     assert_eq!(host.tabs()[0].cursor, 0);
     // 边缘 noop。
@@ -331,7 +331,7 @@ fn p1118_v03_new_target_truncates_forward() {
             .iter()
             .map(|e| e.address.as_str())
             .collect::<Vec<_>>(),
-        vec!["app://auto.gallery/", "app://auto.demo.clock/"],
+        vec!["about:start", "app://auto.demo.clock/"],
         "forward records truncated by the new target"
     );
     assert_eq!(tab.cursor, tab.history.len() - 1);
@@ -467,7 +467,7 @@ fn p1118_v03_close_tab_invalidates_pending() {
     host.step();
     assert_eq!(
         active_address(&host).as_deref(),
-        Some("about:blank"),
+        Some("about:start"),
         "late completion of the closed tab never mounts"
     );
     assert_eq!(host.session_host().live_ids().len(), 0);
@@ -851,7 +851,7 @@ fn p1118_v01_component_message_wiring_all_regions() {
     window.on(ShellMsg::AddressEdited("Counter".into()));
     assert_eq!(
         committed(),
-        Some("app://auto.gallery/".into()),
+        Some("about:start".into()),
         "编辑不动已提交"
     );
     window.on(ShellMsg::AddressSubmit);
@@ -880,7 +880,7 @@ fn p1118_v01_component_message_wiring_all_regions() {
     );
     window.on(ShellMsg::MenuNavBack);
     window.on(ShellMsg::ShellTick);
-    assert_eq!(committed(), Some("app://auto.gallery/".into()));
+    assert_eq!(committed(), Some("about:start".into()));
     window.on(ShellMsg::MenuNavForward);
     window.on(ShellMsg::ShellTick);
     assert_eq!(committed(), Some("app://auto.demo.counter/".into()));
@@ -1015,7 +1015,7 @@ fn p1118_v03_mount_capacity_refusal_keeps_committed() {
     host.step();
     assert_eq!(
         host.tabs()[2].committed_address(),
-        Some("about:blank"),
+        Some("about:start"),
         "the second staged commit is refused; committed page retained"
     );
     let failure = host.tabs()[2]

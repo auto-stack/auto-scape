@@ -72,7 +72,7 @@ fn kernel_name_for(kind: Option<&ShellAppKind>) -> &'static str {
         Some(ShellAppKind::WebDoc) => "autodown",
         Some(ShellAppKind::WebView) => "webview2",
         Some(ShellAppKind::ApeToolTab { .. }) => "ape_tool",
-        Some(ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings) | None => {
+        Some(ShellAppKind::Gallery | ShellAppKind::Start | ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings) | None => {
             "native_shell"
         }
     }
@@ -535,7 +535,7 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                     "ape_tab_id": ape_tab_id,
                     "snapshot": host.ape_host().tab_snapshot(ape_tab_id),
                 }),
-                Some(ShellAppKind::Gallery | ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings) | None => {
+                Some(ShellAppKind::Gallery | ShellAppKind::Start | ShellAppKind::Blank | ShellAppKind::History | ShellAppKind::Settings) | None => {
                     json!({
                         "tab_id": tab_id,
                         "canonical": canonical,
