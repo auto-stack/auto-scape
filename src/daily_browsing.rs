@@ -41,7 +41,10 @@ impl ClosedTabStack {
 
     pub fn push(&mut self, record: ClosedTabRecord) {
         let addr = record.canonical.trim();
-        if addr.is_empty() || addr.eq_ignore_ascii_case("about:blank") {
+        if addr.is_empty()
+            || addr.eq_ignore_ascii_case("about:blank")
+            || addr.eq_ignore_ascii_case("about:start")
+        {
             return;
         }
         if self.entries.len() >= MAX_CLOSED_TABS {
@@ -64,6 +67,20 @@ impl ClosedTabStack {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Returns up to `limit` most recently closed tabs (newest first).
+    pub fn recent(&self, limit: usize) -> Vec<ClosedTabRecord> {
+        self.entries.iter().rev().take(limit).cloned().collect()
+    }
+
+    /// Removes and returns the record at `recent_index` (0 = most recently closed).
+    pub fn take_recent(&mut self, recent_index: usize) -> Option<ClosedTabRecord> {
+        if recent_index >= self.entries.len() {
+            return None;
+        }
+        let pos = self.entries.len() - 1 - recent_index;
+        self.entries.remove(pos)
     }
 }
 

@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem, TabSearchItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -195,6 +195,15 @@ widget App {
         SelectTab7,
         SelectTab8,
         SelectLastTab,
+        ToggleTabSearch,
+        CloseTabSearch,
+        EditTabSearchQuery(str),
+        TabSearchSelectFirst,
+        TabSearchPick(int, bool),
+        TabSearchCloseTab(int),
+        SyncTabSearch(bool, str, int, int),
+        ClearTabSearchItems,
+        PushTabSearchItem(int, str, str, bool, bool),
         OpenSettings,
         SelectSettingsSection(str),
         SyncSettingsSection(str),
@@ -281,6 +290,7 @@ widget App {
         "Shift+Escape" -> .OpenTaskManager
         "Ctrl+," -> .OpenSettings
         "Ctrl+K" -> .OpenCommandPalette
+        "Ctrl+Shift+A" -> .ToggleTabSearch
         "Ctrl+\\" -> .ToggleSplitView
         "Escape" -> .EscapeOverlay
     }
@@ -439,13 +449,22 @@ widget App {
         var omega_plugin_active bool = false
         var omega_active_profile str = "system"
         var omega_profile_count int = 4
+        var tab_search_open bool = false
+        var tab_search_query str = ""
+        var tab_search_open_count int = 0
+        var tab_search_closed_count int = 0
+        var tab_search_items List<TabSearchItem> = []
     }
 
     view {
         col (style: "relative w-full h-full rounded-lg border border-primary bg-muted text-foreground") {
             // ── Region 1: Tab strip (native title bar stays above) ──
             row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
-                button "compassAutoScape" { onclick: .GoHome, style: "h-8 w-8 p-0 rounded-md bg-transparent text-primary hover:bg-background" }
+                if .tab_search_open {
+                    button "chevron-down搜索标签页 · AutoScape (Ctrl+Shift+A)" { onclick: .ToggleTabSearch, style: "h-8 w-8 p-0 rounded-md bg-accent text-primary" }
+                } else {
+                    button "chevron-down搜索标签页 · AutoScape (Ctrl+Shift+A)" { onclick: .ToggleTabSearch, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                }
                 for tab in .tabs {
                     if tab.active {
                         row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-primary/15 hover:bg-primary/25") {
@@ -1013,6 +1032,10 @@ widget App {
                                             text "向左 / 向右移动当前页签" { style: "text-xs text-muted-foreground" }
                                             text "Ctrl+Shift+PgUp / PgDn" { style: "font-mono text-xs text-foreground" }
                                         }
+                                        row (style: "w-full justify-between") {
+                                            text "搜索标签页" { style: "text-xs text-muted-foreground" }
+                                            text "Ctrl+Shift+A" { style: "font-mono text-xs text-foreground" }
+                                        }
                                     }
                                     col (style: "w-full p-3 gap-1.5 rounded-lg border bg-card") {
                                         text "导航与窗口" { style: "text-xs font-semibold text-foreground" }
@@ -1441,6 +1464,55 @@ widget App {
                     button "⚙" { onclick: .OpenSettings, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                     if .hover_hint == "" {
                         text "就绪" { style: "text-xs text-muted-foreground" }
+                    }
+                }
+            }
+            if .tab_search_open {
+                col (style: "absolute top-11 left-2 w-[360px] p-2.5 gap-2 rounded-xl border bg-popover text-popover-foreground shadow-lg z-50") {
+                    row (style: "w-full gap-1.5 items-center") {
+                        input {
+                            value: .tab_search_query
+                            placeholder: "搜索标签页... (Ctrl+Shift+A)"
+                            oninput: .EditTabSearchQuery
+                            onenter: .TabSearchSelectFirst
+                            style: "flex-1 h-8 px-2.5 rounded-md border bg-background text-xs text-foreground"
+                        }
+                        button "x关闭" { onclick: .CloseTabSearch, style: "h-7 w-7 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
+                    }
+                    text f"已打开的标签页 (${.tab_search_open_count})" { style: "px-1 text-xs font-semibold text-muted-foreground" }
+                    if .tab_search_open_count == 0 {
+                        text "无匹配的打开标签页" { style: "px-2 py-1 text-xs text-muted-foreground" }
+                    }
+                    for item in .tab_search_items {
+                        if !item.closed {
+                            row (style: "w-full px-2 py-1.5 gap-1.5 items-center rounded-md hover:bg-accent") {
+                                mouse-area (onclick: .TabSearchPick(item.index, false), style: "flex-1") {
+                                    col (style: "w-full gap-0.5") {
+                                        if item.active {
+                                            text f"● ${item.title}" { style: "text-xs font-semibold text-primary truncate" }
+                                        } else {
+                                            text item.title { style: "text-xs font-medium text-foreground truncate" }
+                                        }
+                                        text item.address { style: "text-xs text-muted-foreground truncate" }
+                                    }
+                                }
+                                button "x关闭此标签页" { onclick: .TabSearchCloseTab(item.index), style: "h-6 w-6 p-0 shrink-0 rounded bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
+                            }
+                        }
+                    }
+                    if .tab_search_closed_count > 0 {
+                        row (style: "w-full my-0.5 border-t border-border") {}
+                        text f"最近关闭 (${.tab_search_closed_count})" { style: "px-1 text-xs font-semibold text-muted-foreground" }
+                        for item in .tab_search_items {
+                            if item.closed {
+                                mouse-area (onclick: .TabSearchPick(item.index, true), style: "w-full px-2 py-1.5 rounded-md hover:bg-accent") {
+                                    col (style: "w-full gap-0.5") {
+                                        text item.title { style: "text-xs font-medium text-foreground truncate" }
+                                        text item.address { style: "text-xs text-muted-foreground truncate" }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -2564,6 +2636,56 @@ widget App {
             .cmd_seq = .cmd_seq + 1
             .cmd_kind = "select_tab_slot"
             .cmd_index = 9
+        }
+        .ToggleTabSearch -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_tab_search"
+        }
+        .CloseTabSearch -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_tab_search"
+        }
+        .EditTabSearchQuery(q str) -> {
+            .tab_search_query = q
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_tab_search_query"
+            .cmd_arg = q
+        }
+        .TabSearchSelectFirst -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_search_select_first"
+        }
+        .TabSearchPick(index int, closed bool) -> {
+            .cmd_seq = .cmd_seq + 1
+            if closed {
+                .cmd_kind = "tab_search_pick_closed"
+            } else {
+                .cmd_kind = "tab_search_pick_open"
+            }
+            .cmd_index = index
+        }
+        .TabSearchCloseTab(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_search_close_tab"
+            .cmd_index = index
+        }
+        .SyncTabSearch(open bool, query str, open_count int, closed_count int) -> {
+            .tab_search_open = open
+            .tab_search_query = query
+            .tab_search_open_count = open_count
+            .tab_search_closed_count = closed_count
+        }
+        .ClearTabSearchItems -> {
+            .tab_search_items = []
+        }
+        .PushTabSearchItem(index int, title str, address str, active bool, closed bool) -> {
+            .tab_search_items.push(TabSearchItem {
+                index: index,
+                title: title,
+                address: address,
+                active: active,
+                closed: closed
+            })
         }
         .TopSitePin(title str, address str) -> {
             .cmd_seq = .cmd_seq + 1

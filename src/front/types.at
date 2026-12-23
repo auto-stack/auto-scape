@@ -124,3 +124,12 @@ pub type TopSiteItem {
     preview_src str
     icon_src str
 }
+
+// PLAN-059: Chrome-style Tab Search row (open or recently closed tab).
+pub type TabSearchItem {
+    index int
+    title str
+    address str
+    active bool
+    closed bool
+}

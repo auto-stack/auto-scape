@@ -201,6 +201,25 @@ struct SyncSnapshot {
     loading_view: LoadingViewSyncRow,
     proxy_quick: ProxyQuickSyncRow,
     zero_omega: ZeroOmegaSyncRow,
+    tab_search: TabSearchSyncRow,
+    tab_search_items: Vec<TabSearchItemSyncRow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabSearchSyncRow {
+    open: bool,
+    query: String,
+    open_count: i32,
+    closed_count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabSearchItemSyncRow {
+    index: i32,
+    title: String,
+    address: String,
+    active: bool,
+    closed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1129,6 +1148,44 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         top_sites_hidden_count: host.dismissed_top_sites_count() as i32,
         top_sites_visual_epoch: host.top_sites_visual_epoch(),
         show_start,
+        tab_search: TabSearchSyncRow {
+            open: host.tab_search_open(),
+            query: host.tab_search_query().to_string(),
+            open_count: if host.tab_search_open() {
+                host.tab_search_open_tabs().len() as i32
+            } else {
+                0
+            },
+            closed_count: if host.tab_search_open() {
+                host.tab_search_closed_tabs(8).len() as i32
+            } else {
+                0
+            },
+        },
+        tab_search_items: if host.tab_search_open() {
+            let mut items = Vec::new();
+            for (idx, title, addr, active) in host.tab_search_open_tabs() {
+                items.push(TabSearchItemSyncRow {
+                    index: idx as i32,
+                    title,
+                    address: addr,
+                    active,
+                    closed: false,
+                });
+            }
+            for (recent_idx, title, addr) in host.tab_search_closed_tabs(8) {
+                items.push(TabSearchItemSyncRow {
+                    index: recent_idx as i32,
+                    title,
+                    address: addr,
+                    active: false,
+                    closed: true,
+                });
+            }
+            items
+        } else {
+            Vec::new()
+        },
         settings_core: {
             let r = host.redacted_settings();
             SettingsCoreSyncRow {
@@ -1854,6 +1911,37 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.tab_search != snap.tab_search) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncTabSearch",
+                &[
+                    AceStateValue::Bool(snap.tab_search.open),
+                    AceStateValue::Str(snap.tab_search.query.clone()),
+                    AceStateValue::Int(snap.tab_search.open_count),
+                    AceStateValue::Int(snap.tab_search.closed_count),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.tab_search_items != snap.tab_search_items) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearTabSearchItems", &[])?;
+            for item in &snap.tab_search_items {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushTabSearchItem",
+                    &[
+                        AceStateValue::Int(item.index),
+                        AceStateValue::Str(item.title.clone()),
+                        AceStateValue::Str(item.address.clone()),
+                        AceStateValue::Bool(item.active),
+                        AceStateValue::Bool(item.closed),
+                    ],
+                )?;
+            }
+        }
+
         if prev.is_none_or(|p| p.settings_core != snap.settings_core) {
             self.engine.dispatch_with_args(
                 SHELL_INSTANCE_ID,
@@ -2368,6 +2456,22 @@ impl AutoShellRuntime {
                 host.open_command_palette();
                 Ok(())
             }
+            "toggle_tab_search" => {
+                host.toggle_tab_search();
+                Ok(())
+            }
+            "close_tab_search" => {
+                host.close_tab_search();
+                Ok(())
+            }
+            "edit_tab_search_query" => {
+                host.set_tab_search_query(arg.to_string());
+                Ok(())
+            }
+            "tab_search_select_first" => host.tab_search_select_first(),
+            "tab_search_pick_open" => host.tab_search_select_tab(index),
+            "tab_search_pick_closed" => host.tab_search_reopen_closed(index).map(|_| ()),
+            "tab_search_close_tab" => host.close_tab(index),
             "close_command_palette" => {
                 host.close_command_palette();
                 Ok(())
@@ -3541,6 +3645,7 @@ mod shortcut_lazy_tests {
         assert_eq!(map.get("Ctrl+Shift+Tab").map(String::as_str), Some("PrevTab"));
         assert_eq!(map.get("Ctrl+1").map(String::as_str), Some("SelectTab1"));
         assert_eq!(map.get("Ctrl+9").map(String::as_str), Some("SelectLastTab"));
+        assert_eq!(map.get("Ctrl+Shift+A").map(String::as_str), Some("ToggleTabSearch"));
         assert_eq!(map.get("Alt+ArrowLeft").map(String::as_str), Some("Back"));
         assert_eq!(map.get("Alt+ArrowRight").map(String::as_str), Some("Forward"));
         assert_eq!(map.get("Alt+Home").map(String::as_str), Some("GoHome"));

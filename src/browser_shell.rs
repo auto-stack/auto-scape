@@ -1108,6 +1108,8 @@ pub struct AutoscapeHost {
     palette_open: bool,
     palette_query: String,
     palette_results: Vec<crate::workspace_ux::PaletteEntry>,
+    tab_search_open: bool,
+    tab_search_query: String,
     /// PLAN-047：无痕模式、全屏视频/窗口与多窗口状态。
     in_private: bool,
     fullscreen_active: bool,
@@ -1436,6 +1438,8 @@ impl AutoscapeHost {
             palette_open: false,
             palette_query: String::new(),
             palette_results: Vec::new(),
+            tab_search_open: false,
+            tab_search_query: String::new(),
             in_private: false,
             fullscreen_active: false,
             fullscreen_tab_id: None,
@@ -3333,6 +3337,116 @@ impl AutoscapeHost {
         self.hibernation.wake_tab(tab_id)
     }
 
+    // ── PLAN-059: Chrome-style Top-Left Tab Search Popover (`Ctrl+Shift+A`) ──
+
+    pub fn tab_search_open(&self) -> bool {
+        self.tab_search_open
+    }
+
+    pub fn tab_search_query(&self) -> &str {
+        &self.tab_search_query
+    }
+
+    pub fn open_tab_search(&mut self) {
+        self.close_menu();
+        self.palette_open = false;
+        self.tab_search_open = true;
+    }
+
+    pub fn close_tab_search(&mut self) {
+        self.tab_search_open = false;
+        self.tab_search_query.clear();
+    }
+
+    pub fn toggle_tab_search(&mut self) {
+        if self.tab_search_open {
+            self.close_tab_search();
+        } else {
+            self.open_tab_search();
+        }
+    }
+
+    pub fn set_tab_search_query(&mut self, query: String) {
+        self.tab_search_query = query;
+    }
+
+    pub fn tab_search_open_tabs(&self) -> Vec<(usize, String, String, bool)> {
+        let q = self.tab_search_query.trim().to_ascii_lowercase();
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let title = t.title().to_string();
+                let addr = t
+                    .display_address()
+                    .or_else(|| t.committed_address())
+                    .unwrap_or("")
+                    .to_string();
+                if !q.is_empty()
+                    && !title.to_ascii_lowercase().contains(&q)
+                    && !addr.to_ascii_lowercase().contains(&q)
+                {
+                    return None;
+                }
+                Some((i, title, addr, i == self.active))
+            })
+            .collect()
+    }
+
+    pub fn tab_search_closed_tabs(&self, limit: usize) -> Vec<(usize, String, String)> {
+        let q = self.tab_search_query.trim().to_ascii_lowercase();
+        self.closed_tabs
+            .recent(limit)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(recent_idx, rec)| {
+                if !q.is_empty()
+                    && !rec.title.to_ascii_lowercase().contains(&q)
+                    && !rec.canonical.to_ascii_lowercase().contains(&q)
+                {
+                    return None;
+                }
+                Some((recent_idx, rec.title, rec.canonical))
+            })
+            .collect()
+    }
+
+    pub fn tab_search_select_tab(&mut self, index: usize) -> Result<(), String> {
+        self.select_tab(index)?;
+        self.close_tab_search();
+        Ok(())
+    }
+
+    pub fn tab_search_select_first(&mut self) -> Result<(), String> {
+        if let Some((idx, _, _, _)) = self.tab_search_open_tabs().into_iter().next() {
+            return self.tab_search_select_tab(idx);
+        }
+        if let Some((recent_idx, _, _)) = self.tab_search_closed_tabs(8).into_iter().next() {
+            return self.tab_search_reopen_closed(recent_idx).map(|_| ());
+        }
+        self.close_tab_search();
+        Ok(())
+    }
+
+    pub fn tab_search_reopen_closed(&mut self, recent_index: usize) -> Result<usize, String> {
+        let Some(record) = self.closed_tabs.take_recent(recent_index) else {
+            return Err("closed tab index out of range".to_string());
+        };
+        self.close_tab_search();
+        let tab_id = self.new_tab();
+        let res = self.navigate_with_mode_and_webview(
+            &record.canonical,
+            NavMode::New,
+            None,
+            if record.is_webview { Some(true) } else { None },
+        );
+        if let Err(err) = res {
+            self.errors.push(format!("reopen closed tab: {err}"));
+            return Err(err);
+        }
+        Ok(tab_id)
+    }
+
     pub fn palette_open(&self) -> bool {
         self.palette_open
     }
@@ -3429,7 +3543,7 @@ impl AutoscapeHost {
         }
         match aid {
             "cmd:new_tab" => {
-                self.new_gallery_tab();
+                self.new_tab();
                 Ok(())
             }
             "cmd:new_window" => self.spawn_new_window(false, None).map(|_| ()),
@@ -4913,6 +5027,10 @@ impl AutoscapeHost {
         }
         if self.task_manager_open {
             self.close_task_manager();
+            return true;
+        }
+        if self.tab_search_open {
+            self.close_tab_search();
             return true;
         }
         if self.palette_open {
@@ -7258,7 +7376,8 @@ impl AutoscapeHost {
         } else {
             0.0
         };
-        let modal_overlay_open = self.palette_open
+        let modal_overlay_open = self.tab_search_open
+            || self.palette_open
             || self.task_manager_open
             || self.devtools_panel_open;
         let layout = crate::webview_probe::WebViewLayout {
@@ -7923,6 +8042,9 @@ impl AutoscapeHost {
                         "open_extensions" => self.open_extensions_panel(),
                         "open_devtools" => {
                             let _ = self.open_devtools_entry();
+                        }
+                        "toggle_tab_search" => {
+                            self.toggle_tab_search();
                         }
                         "open_command_palette" => {
                             self.open_command_palette();

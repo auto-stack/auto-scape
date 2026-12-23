@@ -3493,6 +3493,9 @@ unsafe fn configure_security_and_handlers(
                 } else if vk == ('P' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("export_pdf", "ctrl_p_accelerator_intercepted");
+                } else if vk == ('A' as u32) && shift_down {
+                    args.SetHandled(true)?;
+                    emit_menu("toggle_tab_search", "ctrl_shift_a_accelerator_intercepted");
                 } else if vk == ('K' as u32) && !shift_down {
                     args.SetHandled(true)?;
                     emit_menu("open_command_palette", "ctrl_k_accelerator_intercepted");
