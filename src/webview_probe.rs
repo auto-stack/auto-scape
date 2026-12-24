@@ -57,6 +57,7 @@ use webview2_com::{
     NewWindowRequestedEventHandler, PrintToPdfCompletedHandler, ProcessFailedEventHandler,
     SourceChangedEventHandler, WebResourceRequestedEventHandler,
     WebResourceResponseReceivedEventHandler, WebResourceResponseViewGetContentCompletedHandler,
+    WindowCloseRequestedEventHandler,
 };
 use windows::core::{Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
@@ -83,16 +84,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EnumWindows, GetClientRect, GetSystemMetrics, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadCursorW,
-    PeekMessageW, PostMessageW, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    PeekMessageW, PostMessageW, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
     HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_TOP, IDC_ARROW,
     MA_NOACTIVATE, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
     SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_ENDSESSION,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_DESTROY, WM_ENDSESSION,
     WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_QUERYENDSESSION, WNDCLASSW, WNDCLASS_STYLES, WNDPROC,
-    WS_BORDER, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_PAINT, WM_QUERYENDSESSION, WM_SIZE, WNDCLASSW, WNDCLASS_STYLES, WNDPROC,
+    WINDOW_EX_STYLE, WS_BORDER, WS_CLIPCHILDREN, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 #[derive(Clone, Debug)]
@@ -982,6 +986,56 @@ fn menu_popup_needs_update(
     (needs_pos, needs_repaint)
 }
 
+struct PopupWindowHandle {
+    hwnd: HWND,
+    controller: Option<ICoreWebView2Controller>,
+    webview: Option<ICoreWebView2>,
+}
+
+/// PLAN-065: Classification of `ICoreWebView2::NewWindowRequested`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewWindowDisposition {
+    NewTab,
+    PopupWindow,
+    BlockScheme,
+}
+
+fn is_known_oauth_popup_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("accounts.google.com/gsi/")
+        || lower.contains("accounts.google.com/o/oauth2")
+        || lower.contains("accounts.google.com/v3/signin")
+        || lower.contains("appleid.apple.com/auth/")
+        || lower.contains("github.com/login/oauth/")
+        || lower.contains("login.microsoftonline.com/")
+}
+
+/// Classifies a `NewWindowRequested` event into a connected OAuth/scripted popup window
+/// (preserving `window.opener` via `SetNewWindow`), a normal disconnected new tab, or a
+/// blocked non-HTTP(S) scheme.
+pub fn classify_new_window_request(
+    uri: &str,
+    has_size: bool,
+    has_position: bool,
+) -> NewWindowDisposition {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return NewWindowDisposition::PopupWindow;
+    }
+    let scheme = trimmed
+        .split_once(':')
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return NewWindowDisposition::BlockScheme;
+    }
+    if has_size || has_position || is_known_oauth_popup_url(trimmed) {
+        NewWindowDisposition::PopupWindow
+    } else {
+        NewWindowDisposition::NewTab
+    }
+}
+
 struct ProbeState {
     options: WebViewProbeOptions,
     host_hwnd: Option<HWND>,
@@ -1010,6 +1064,8 @@ struct ProbeState {
     env_retry_attempts: u32,
     tabs: BTreeMap<usize, TabNavState>,
     com_tabs: BTreeMap<usize, TabComHandle>,
+    /// PLAN-065: Connected OAuth / scripted popup windows preserving `window.opener`.
+    popup_windows: BTreeMap<isize, PopupWindowHandle>,
     pending_evals: VecDeque<(usize, String, String)>,
     permissions: permissions::Permissions,
     browsing_data: browsing_data_platform::BrowsingData,
@@ -1068,6 +1124,7 @@ impl ProbeState {
             env_retry_attempts: 0,
             tabs: BTreeMap::new(),
             com_tabs: BTreeMap::new(),
+            popup_windows: BTreeMap::new(),
             pending_evals: VecDeque::new(),
             permissions: permissions::Permissions::default(),
             browsing_data: browsing_data_platform::BrowsingData::default(),
@@ -2097,6 +2154,132 @@ fn ensure_webview_host_hwnd(owner: HWND) -> Option<HWND> {
             100,
             100,
             Some(owner),
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()
+}
+
+unsafe extern "system" fn popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_SIZE => {
+            let controller = with_probe(|state| {
+                state
+                    .popup_windows
+                    .get(&(hwnd.0 as isize))
+                    .and_then(|p| p.controller.clone())
+            })
+            .flatten();
+            if let Some(ctrl) = controller {
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let _ = ctrl.SetBounds(rc);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let removed = with_probe(|state| state.popup_windows.remove(&(hwnd.0 as isize)))
+                .flatten();
+            if let Some(mut handle) = removed {
+                if let Some(wv) = handle.webview.take() {
+                    let _ = wv.Stop();
+                }
+                if let Some(ctrl) = handle.controller.take() {
+                    let _ = ctrl.Close();
+                }
+            }
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let host_to_focus = with_probe(|state| {
+                state.popup_windows.remove(&(hwnd.0 as isize));
+                state.host_hwnd
+            })
+            .flatten();
+            if let Some(owner) = host_to_focus {
+                if IsWindow(Some(owner)).as_bool() {
+                    let _ = SetForegroundWindow(owner);
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn create_webview_popup_hwnd(
+    owner: Option<HWND>,
+    width_dip: u32,
+    height_dip: u32,
+    initial_title: &str,
+) -> Option<HWND> {
+    static CLASS_INIT: std::sync::Once = std::sync::Once::new();
+    let class_name = HSTRING::from("AutoScapeWebViewPopupClass");
+    CLASS_INIT.call_once(|| {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: HINSTANCE::default(),
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
+            lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+    let scale = owner
+        .filter(|h| unsafe { IsWindow(Some(*h)).as_bool() })
+        .map(|h| unsafe { GetDpiForWindow(h) })
+        .filter(|&d| d > 0)
+        .map(|d| d as f64 / 96.0)
+        .unwrap_or(1.0);
+    let w_dip = if width_dip == 0 {
+        520
+    } else {
+        width_dip.clamp(380, 1400)
+    };
+    let h_dip = if height_dip == 0 {
+        680
+    } else {
+        height_dip.clamp(440, 1000)
+    };
+    let w_px = (w_dip as f64 * scale).round() as i32;
+    let h_px = (h_dip as f64 * scale).round() as i32;
+    let (x, y) = if let Some(owner_hwnd) = owner.filter(|h| unsafe { IsWindow(Some(*h)).as_bool() })
+    {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(owner_hwnd, &mut rc) }.is_ok() {
+            let cx = rc.left + ((rc.right - rc.left) - w_px) / 2;
+            let cy = rc.top + ((rc.bottom - rc.top) - h_px) / 2;
+            (cx.max(0), cy.max(0))
+        } else {
+            (160, 100)
+        }
+    } else {
+        (160, 100)
+    };
+    let title = HSTRING::from(initial_title);
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR::from_raw(class_name.as_ptr()),
+            PCWSTR::from_raw(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            x,
+            y,
+            w_px,
+            h_px,
+            owner,
             None,
             None,
             None,
@@ -3608,48 +3791,315 @@ unsafe fn configure_security_and_handlers(
             let mut uri_pw = PWSTR::null();
             args.Uri(&mut uri_pw)?;
             let uri = take_pwstr(uri_pw);
-            args.SetHandled(true)?;
+            let mut has_size = false;
+            let mut has_position = false;
+            let mut feat_w = 0u32;
+            let mut feat_h = 0u32;
+            if let Ok(features) = args.WindowFeatures() {
+                let mut hs = BOOL(0);
+                if features.HasSize(&mut hs).is_ok() {
+                    has_size = hs.as_bool();
+                }
+                let mut hp = BOOL(0);
+                if features.HasPosition(&mut hp).is_ok() {
+                    has_position = hp.as_bool();
+                }
+                if has_size {
+                    let _ = features.Width(&mut feat_w);
+                    let _ = features.Height(&mut feat_h);
+                }
+            }
             let scheme = uri
                 .split_once(':')
                 .map(|(s, _)| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            let allowed = matches!(scheme.as_str(), "http" | "https");
-            with_probe(|state| {
-                let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
-                if allowed {
-                    state.report.callbacks.push(json!({
-                        "event": "NewWindowRequested",
-                        "tab_id": tab_id,
-                        "generation": generation,
-                        "uri": uri,
-                        "handled_as": "new_tab",
-                    }));
-                    push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
-                        opener_tab_id: tab_id,
-                        url: uri,
+
+            match classify_new_window_request(&uri, has_size, has_position) {
+                NewWindowDisposition::BlockScheme => {
+                    args.SetHandled(true)?;
+                    with_probe(|state| {
+                        let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                        if let Some(tab) = state.tabs.get_mut(&tab_id) {
+                            tab.blocked_schemes_count += 1;
+                        }
+                        state.report.blocked_schemes.push(json!({
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "uri": uri,
+                            "scheme": scheme,
+                            "cancelled_in": "NewWindowRequested",
+                            "host_objects_allowed": false,
+                            "web_message_enabled": false,
+                        }));
+                        push_probe_outcome!(state, WebViewOutcome::SchemeBlocked {
+                            tab_id,
+                            generation,
+                            uri,
+                            scheme,
+                        });
                     });
-                } else {
-                    if let Some(tab) = state.tabs.get_mut(&tab_id) {
-                        tab.blocked_schemes_count += 1;
-                    }
-                    state.report.blocked_schemes.push(json!({
-                        "tab_id": tab_id,
-                        "generation": generation,
-                        "uri": uri,
-                        "scheme": scheme,
-                        "cancelled_in": "NewWindowRequested",
-                        "host_objects_allowed": false,
-                        "web_message_enabled": false,
-                    }));
-                    push_probe_outcome!(state, WebViewOutcome::SchemeBlocked {
-                        tab_id,
-                        generation,
-                        uri,
-                        scheme,
-                    });
+                    Ok(())
                 }
-            });
-            Ok(())
+                NewWindowDisposition::NewTab => {
+                    args.SetHandled(true)?;
+                    with_probe(|state| {
+                        let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                        state.report.callbacks.push(json!({
+                            "event": "NewWindowRequested",
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "uri": uri,
+                            "handled_as": "new_tab",
+                        }));
+                        push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
+                            opener_tab_id: tab_id,
+                            url: uri,
+                        });
+                    });
+                    Ok(())
+                }
+                NewWindowDisposition::PopupWindow => {
+                    let ctx = with_probe(|state| {
+                        if state.closing_all {
+                            return None;
+                        }
+                        let generation = state.tabs.get(&tab_id).map_or(0, |t| t.generation);
+                        Some((
+                            state.env.clone(),
+                            state.host_hwnd,
+                            state.options.desktop_mode,
+                            generation,
+                        ))
+                    })
+                    .flatten();
+                    let Some((Some(env), owner, desktop_mode, generation)) = ctx else {
+                        args.SetHandled(true)?;
+                        if matches!(scheme.as_str(), "http" | "https") {
+                            with_probe(|state| {
+                                push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
+                                    opener_tab_id: tab_id,
+                                    url: uri,
+                                });
+                            });
+                        }
+                        return Ok(());
+                    };
+                    if desktop_mode {
+                        args.SetHandled(true)?;
+                        if matches!(scheme.as_str(), "http" | "https") {
+                            with_probe(|state| {
+                                state.report.callbacks.push(json!({
+                                    "event": "NewWindowRequested",
+                                    "tab_id": tab_id,
+                                    "generation": generation,
+                                    "uri": uri,
+                                    "handled_as": "new_tab",
+                                }));
+                                push_probe_outcome!(state, WebViewOutcome::OpenNewTab {
+                                    opener_tab_id: tab_id,
+                                    url: uri,
+                                });
+                            });
+                        }
+                        return Ok(());
+                    }
+
+                    let deferral = args.GetDeferral()?;
+                    let Some(popup_hwnd) =
+                        create_webview_popup_hwnd(owner, feat_w, feat_h, "登录 / 弹窗")
+                    else {
+                        let _ = args.SetHandled(true);
+                        let _ = deferral.Complete();
+                        return Ok(());
+                    };
+                    with_probe(|state| {
+                        state.popup_windows.insert(
+                            popup_hwnd.0 as isize,
+                            PopupWindowHandle {
+                                hwnd: popup_hwnd,
+                                controller: None,
+                                webview: None,
+                            },
+                        );
+                        state.report.callbacks.push(json!({
+                            "event": "NewWindowRequested",
+                            "tab_id": tab_id,
+                            "generation": generation,
+                            "uri": uri,
+                            "handled_as": "popup_window",
+                        }));
+                    });
+
+                    let args_for_cb = args.clone();
+                    let deferral_for_cb = deferral.clone();
+                    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                        move |error_code, controller| {
+                            let still_alive = with_probe(|state| {
+                                !state.closing_all
+                                    && state.popup_windows.contains_key(&(popup_hwnd.0 as isize))
+                            })
+                            .unwrap_or(false);
+                            let Some(ctrl) = controller.filter(|_| error_code.is_ok() && still_alive)
+                            else {
+                                with_probe(|state| {
+                                    state.popup_windows.remove(&(popup_hwnd.0 as isize));
+                                });
+                                if IsWindow(Some(popup_hwnd)).as_bool() {
+                                    let _ = DestroyWindow(popup_hwnd);
+                                }
+                                let _ = args_for_cb.SetHandled(true);
+                                let _ = deferral_for_cb.Complete();
+                                return Ok(());
+                            };
+                            let Ok(wv) = ctrl.CoreWebView2() else {
+                                let _ = ctrl.Close();
+                                with_probe(|state| {
+                                    state.popup_windows.remove(&(popup_hwnd.0 as isize));
+                                });
+                                if IsWindow(Some(popup_hwnd)).as_bool() {
+                                    let _ = DestroyWindow(popup_hwnd);
+                                }
+                                let _ = args_for_cb.SetHandled(true);
+                                let _ = deferral_for_cb.Complete();
+                                return Ok(());
+                            };
+                            if let Ok(settings) = wv.Settings() {
+                                let _ = settings.SetAreHostObjectsAllowed(false);
+                                let _ = settings.SetIsWebMessageEnabled(false);
+                            }
+                            let mut tok = 0i64;
+                            let _ = wv.add_WindowCloseRequested(
+                                &WindowCloseRequestedEventHandler::create(Box::new(
+                                    move |_s, _a| {
+                                        with_probe(|state| {
+                                            state.report.callbacks.push(json!({
+                                                "event": "PopupWindowCloseRequested",
+                                                "opener_tab_id": tab_id,
+                                            }));
+                                        });
+                                        let _ = PostMessageW(
+                                            Some(popup_hwnd),
+                                            WM_CLOSE,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                        Ok(())
+                                    },
+                                )),
+                                &mut tok,
+                            );
+                            let _ = wv.add_DocumentTitleChanged(
+                                &DocumentTitleChangedEventHandler::create(Box::new(
+                                    move |sender, _a| {
+                                        if let Some(wv_ref) = sender {
+                                            let mut t_pw = PWSTR::null();
+                                            if wv_ref.DocumentTitle(&mut t_pw).is_ok() {
+                                                let title = take_pwstr(t_pw);
+                                                if !title.is_empty()
+                                                    && IsWindow(Some(popup_hwnd)).as_bool()
+                                                {
+                                                    let wide = HSTRING::from(title);
+                                                    let _ = SetWindowTextW(
+                                                        popup_hwnd,
+                                                        PCWSTR::from_raw(wide.as_ptr()),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut tok,
+                            );
+                            let _ = wv.add_NavigationStarting(
+                                &NavigationStartingEventHandler::create(Box::new(
+                                    move |_s, nav_args| {
+                                        let Some(nav_args) = nav_args else {
+                                            return Ok(());
+                                        };
+                                        let mut u_pw = PWSTR::null();
+                                        if nav_args.Uri(&mut u_pw).is_ok() {
+                                            let u = take_pwstr(u_pw);
+                                            let lower = u.trim().to_ascii_lowercase();
+                                            let allowed = lower.is_empty()
+                                                || lower == "about:blank"
+                                                || lower.starts_with("http://")
+                                                || lower.starts_with("https://");
+                                            if !allowed {
+                                                let _ = nav_args.SetCancel(true);
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut tok,
+                            );
+                            let _ = wv.add_NewWindowRequested(
+                                &NewWindowRequestedEventHandler::create(Box::new(
+                                    move |_s, nw_args| {
+                                        let Some(nw_args) = nw_args else {
+                                            return Ok(());
+                                        };
+                                        let mut u_pw = PWSTR::null();
+                                        if nw_args.Uri(&mut u_pw).is_ok() {
+                                            let u = take_pwstr(u_pw);
+                                            let sc = u
+                                                .split_once(':')
+                                                .map(|(s, _)| s.to_ascii_lowercase())
+                                                .unwrap_or_default();
+                                            let _ = nw_args.SetHandled(true);
+                                            if matches!(sc.as_str(), "http" | "https") {
+                                                with_probe(|state| {
+                                                    push_probe_outcome!(
+                                                        state,
+                                                        WebViewOutcome::OpenNewTab {
+                                                            opener_tab_id: tab_id,
+                                                            url: u,
+                                                        }
+                                                    );
+                                                });
+                                            }
+                                        }
+                                        Ok(())
+                                    },
+                                )),
+                                &mut tok,
+                            );
+
+                            let mut rc = RECT::default();
+                            if GetClientRect(popup_hwnd, &mut rc).is_ok() {
+                                let _ = ctrl.SetBounds(rc);
+                            }
+                            let _ = ctrl.SetIsVisible(true);
+                            with_probe(|state| {
+                                if let Some(entry) =
+                                    state.popup_windows.get_mut(&(popup_hwnd.0 as isize))
+                                {
+                                    entry.controller = Some(ctrl.clone());
+                                    entry.webview = Some(wv.clone());
+                                }
+                            });
+                            let _ = ShowWindow(popup_hwnd, SW_SHOW);
+                            let _ = SetForegroundWindow(popup_hwnd);
+                            let _ = args_for_cb.SetNewWindow(&wv);
+                            let _ = args_for_cb.SetHandled(true);
+                            let _ = deferral_for_cb.Complete();
+                            Ok(())
+                        },
+                    ));
+                    if let Err(_e) = env.CreateCoreWebView2Controller(popup_hwnd, &handler) {
+                        with_probe(|state| {
+                            state.popup_windows.remove(&(popup_hwnd.0 as isize));
+                        });
+                        if IsWindow(Some(popup_hwnd)).as_bool() {
+                            let _ = DestroyWindow(popup_hwnd);
+                        }
+                        let _ = args.SetHandled(true);
+                        let _ = deferral.Complete();
+                    }
+                    Ok(())
+                }
+            }
         })),
         &mut token,
     )?;
@@ -5203,6 +5653,7 @@ enum DeferredComAction {
     Stop(ICoreWebView2),
     CloseTab(TabComHandle),
     CloseSpare(SpareControllerHandle),
+    ClosePopups(Vec<PopupWindowHandle>),
     SyncResourceFilters {
         webview: ICoreWebView2,
         old: Vec<(String, i32)>,
@@ -5572,6 +6023,11 @@ pub fn sync_on_ui_thread(
                         if let Some(spare) = state.spare_controller.take() {
                             actions.push(DeferredComAction::CloseSpare(spare));
                         }
+                        let popups: Vec<PopupWindowHandle> =
+                            std::mem::take(&mut state.popup_windows).into_values().collect();
+                        if !popups.is_empty() {
+                            actions.push(DeferredComAction::ClosePopups(popups));
+                        }
                         state.spare_creating = false;
                         state.profile_audited_env_gen = 0;
                         for tab in state.tabs.values_mut() {
@@ -5845,6 +6301,19 @@ pub fn sync_on_ui_thread(
             }
             DeferredComAction::CloseSpare(spare) => {
                 let _ = unsafe { spare.controller.Close() };
+            }
+            DeferredComAction::ClosePopups(popups) => {
+                for mut p in popups {
+                    if let Some(wv) = p.webview.take() {
+                        let _ = unsafe { wv.Stop() };
+                    }
+                    if let Some(ctrl) = p.controller.take() {
+                        let _ = unsafe { ctrl.Close() };
+                    }
+                    if unsafe { IsWindow(Some(p.hwnd)).as_bool() } {
+                        let _ = unsafe { DestroyWindow(p.hwnd) };
+                    }
+                }
             }
             DeferredComAction::SyncResourceFilters { webview, old, new } => unsafe {
                 sync_webview_resource_filters(&webview, &old, &new);
@@ -6386,6 +6855,8 @@ pub fn close_all_on_ui_thread() {
         state.desktop_last_frame_at.clear();
         state.desktop_screenshot_inflight.clear();
         let coms = std::mem::take(&mut state.com_tabs);
+        let popups: Vec<PopupWindowHandle> =
+            std::mem::take(&mut state.popup_windows).into_values().collect();
         for &tab_id in coms.keys() {
             auto_ui_runtime::ui::media_poster::clear(&desktop_surface_key(tab_id));
         }
@@ -6408,6 +6879,7 @@ pub fn close_all_on_ui_thread() {
         state.browsing_data.forget_all();
         (
             coms,
+            popups,
             spare,
             popup,
             permission_popup,
@@ -6420,6 +6892,7 @@ pub fn close_all_on_ui_thread() {
     });
     let Some((
         coms,
+        popups,
         spare,
         popup,
         permission_popup,
@@ -6433,6 +6906,17 @@ pub fn close_all_on_ui_thread() {
         return;
     };
     permissions::deny_all(pending_permissions, "window_close");
+    for mut p in popups {
+        if let Some(wv) = p.webview.take() {
+            let _ = unsafe { wv.Stop() };
+        }
+        if let Some(ctrl) = p.controller.take() {
+            let _ = unsafe { ctrl.Close() };
+        }
+        if unsafe { IsWindow(Some(p.hwnd)).as_bool() } {
+            let _ = unsafe { DestroyWindow(p.hwnd) };
+        }
+    }
     for p_hwnd in [popup, permission_popup, downloads_popup]
         .into_iter()
         .flatten()
