@@ -1116,6 +1116,8 @@ pub struct AutoscapeHost {
     vault_panel_open: bool,
     vault_status: String,
     vault_totp_preview: String,
+    pending_credential_save: Option<crate::credential_vault::PendingCredentialSave>,
+    vault_save_error: String,
     autofill_audit: Vec<crate::credential_vault::AutofillAuditRecord>,
     /// PLAN-043：离线网页剪藏、高亮批注与 AutoNotes FeaturePack (`notes.fpack/1`) 桥接。
     clipper: crate::web_clipper::WebClipperStore,
@@ -1459,6 +1461,8 @@ impl AutoscapeHost {
             vault_panel_open: false,
             vault_status: "已锁定".into(),
             vault_totp_preview: String::new(),
+            pending_credential_save: None,
+            vault_save_error: String::new(),
             autofill_audit: Vec::new(),
             clipper: crate::web_clipper::WebClipperStore::open(&config_root),
             clipper_panel_open: false,
@@ -2581,12 +2585,203 @@ impl AutoscapeHost {
         let Ok(norm) = crate::credential_vault::normalize_exact_origin(origin) else {
             return false;
         };
-        self.login_prompt_origin = norm;
+        self.login_prompt_origin = norm.clone();
         self.login_prompt_password_inputs = password_inputs;
         self.login_prompt_otp_inputs = otp_inputs;
         self.login_prompt_visible = true;
         self.refresh_login_prompt_matches();
+        let tab_id = self.active_tab().id;
+        self.push_vault_picker_state_to_tab(tab_id, &norm);
         true
+    }
+
+    pub fn pending_credential_save_for_active_tab(
+        &self,
+    ) -> Option<&crate::credential_vault::PendingCredentialSave> {
+        let active_id = self.active_tab().id;
+        self.pending_credential_save
+            .as_ref()
+            .filter(|p| p.tab_id == active_id)
+    }
+
+    pub fn vault_save_error(&self) -> &str {
+        &self.vault_save_error
+    }
+
+    /// Captures a submitted login form into memory for the Chrome-style save/update banner.
+    /// Skips InPrivate mode, empty fields, invalid origins, and already-saved identical credentials.
+    pub fn on_credential_submit_captured(
+        &mut self,
+        tab_id: usize,
+        origin: &str,
+        username: &str,
+        password: &str,
+    ) -> bool {
+        if self.in_private {
+            return false;
+        }
+        let user_t = username.trim();
+        if user_t.is_empty() || password.is_empty() {
+            return false;
+        }
+        let Ok(norm) = crate::credential_vault::normalize_exact_origin(origin) else {
+            return false;
+        };
+        self.check_vault_auto_lock();
+        let (is_update, existing_id) = if self.vault.is_unlocked() {
+            if let Some(existing) = self.vault.find_by_origin_and_username(&norm, user_t) {
+                if existing.password == password {
+                    return false;
+                }
+                (true, Some(existing.id.clone()))
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+        self.pending_credential_save = Some(crate::credential_vault::PendingCredentialSave {
+            tab_id,
+            origin: norm,
+            username: user_t.to_string(),
+            password: password.to_string(),
+            is_update,
+            existing_id,
+        });
+        self.vault_save_error.clear();
+        self.login_prompt_visible = false;
+        true
+    }
+
+    pub fn vault_confirm_pending_save(
+        &mut self,
+        master_password: Option<&str>,
+    ) -> Result<String, String> {
+        self.check_vault_auto_lock();
+        if !self.vault.is_unlocked() {
+            let pw = master_password.unwrap_or("").trim();
+            if pw.is_empty() {
+                let msg = "请输入主密码以解锁并保存".to_string();
+                self.vault_save_error = msg.clone();
+                return Err(msg);
+            }
+            if let Err(err) = self.vault_unlock(pw) {
+                self.vault_save_error = format!("解锁失败: {err}");
+                return Err(self.vault_save_error.clone());
+            }
+        }
+        let Some(pending) = self.pending_credential_save.take() else {
+            return Err("no pending credential to save".into());
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let existing = self
+            .vault
+            .find_by_origin_and_username(&pending.origin, &pending.username)
+            .cloned();
+        let entry_id = existing
+            .as_ref()
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| format!("cred-{now_ms}-{}", self.autofill_audit.len() + 1));
+        let entry = crate::credential_vault::CredentialEntry {
+            id: entry_id.clone(),
+            origin: pending.origin.clone(),
+            username: pending.username.clone(),
+            password: pending.password.clone(),
+            totp_secret: existing.as_ref().and_then(|e| e.totp_secret.clone()),
+            passkey_rp_id: existing.as_ref().and_then(|e| e.passkey_rp_id.clone()),
+            notes: existing.map(|e| e.notes).unwrap_or_default(),
+            updated_at_ms: now_ms,
+        };
+        if let Err(err) = self.vault.add_or_update(entry) {
+            self.vault_save_error = format!("保存失败: {err}");
+            self.pending_credential_save = Some(pending);
+            return Err(self.vault_save_error.clone());
+        }
+        self.touch_vault_activity();
+        self.vault_save_error.clear();
+        self.vault_status = format!("已保存至 {}", pending.origin);
+        self.refresh_login_prompt_matches();
+        self.push_vault_picker_state_to_tab(pending.tab_id, &pending.origin);
+        self.push_vault_picker_state_to_active_tab();
+        Ok(entry_id)
+    }
+
+    pub fn vault_dismiss_pending_save(&mut self) {
+        self.pending_credential_save = None;
+        self.vault_save_error.clear();
+    }
+
+    pub fn push_vault_picker_state_to_tab(&mut self, tab_id: usize, origin: &str) {
+        let Ok(norm) = crate::credential_vault::normalize_exact_origin(origin) else {
+            return;
+        };
+        #[cfg(windows)]
+        if self.webview_probe_enabled() {
+            let locked = !self.vault.is_unlocked();
+            let has_vault_file = self.vault.has_vault_file();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let items = if locked {
+                Vec::new()
+            } else {
+                self.vault.matched_summaries_for_url(&norm, now_secs)
+            };
+            self.webview_commands
+                .push(crate::webview_probe::WebViewCommand::SyncVaultPicker {
+                    tab_id,
+                    origin: norm,
+                    locked,
+                    has_vault_file,
+                    items,
+                });
+        }
+        #[cfg(not(windows))]
+        let _ = (tab_id, norm);
+    }
+
+    pub fn push_vault_picker_state_to_active_tab(&mut self) {
+        let tab_id = self.active_tab().id;
+        let url = self.active_tab_url_string();
+        if let Ok(origin) = crate::credential_vault::normalize_exact_origin(&url) {
+            self.push_vault_picker_state_to_tab(tab_id, &origin);
+        }
+    }
+
+    pub fn vault_pick_credential_for_tab(
+        &mut self,
+        tab_id: usize,
+        origin: &str,
+        entry_id: &str,
+    ) -> Result<crate::credential_vault::AutofillAuditRecord, String> {
+        self.check_vault_auto_lock();
+        if self.active_tab().id != tab_id {
+            return Err("inactive tab".into());
+        }
+        if !self.vault.is_unlocked() {
+            return Err("vault is locked".into());
+        }
+        let norm_req = crate::credential_vault::normalize_exact_origin(origin)?;
+        let active_origin =
+            crate::credential_vault::normalize_exact_origin(&self.active_tab_url_string())?;
+        if norm_req != active_origin {
+            return Err("picker origin mismatch".into());
+        }
+        let rec = self.vault_autofill_active_tab(entry_id)?;
+        self.login_prompt_visible = false;
+        Ok(rec)
+    }
+
+    pub fn on_vault_unlock_requested(&mut self, origin: &str) {
+        if let Ok(norm) = crate::credential_vault::normalize_exact_origin(origin) {
+            self.login_prompt_origin = norm;
+            self.login_prompt_visible = true;
+        }
+        self.vault_panel_open = true;
     }
 
     pub fn dismiss_login_prompt(&mut self) {
@@ -2770,7 +2965,21 @@ impl AutoscapeHost {
                 self.vault = v;
                 self.vault_totp_preview.clear();
                 self.vault_status = "已解锁".into();
+                self.vault_save_error.clear();
+                if let Some(pending) = self.pending_credential_save.as_mut() {
+                    if let Some(existing) = self
+                        .vault
+                        .find_by_origin_and_username(&pending.origin, &pending.username)
+                    {
+                        pending.is_update = true;
+                        pending.existing_id = Some(existing.id.clone());
+                    } else {
+                        pending.is_update = false;
+                        pending.existing_id = None;
+                    }
+                }
                 self.refresh_login_prompt_matches();
+                self.push_vault_picker_state_to_active_tab();
                 Ok(())
             }
             Err(err) => {
@@ -2784,6 +2993,8 @@ impl AutoscapeHost {
         self.vault.lock();
         self.vault_totp_preview.clear();
         self.vault_status = "已锁定".into();
+        self.refresh_login_prompt_matches();
+        self.push_vault_picker_state_to_active_tab();
     }
 
     pub fn vault_add_for_active_origin(
@@ -2910,11 +3121,7 @@ impl AutoscapeHost {
         if is_wv && self.webview_probe_enabled() {
             let tab_id = self.active_tab().id;
             self.webview_commands
-                .push(crate::webview_probe::WebViewCommand::Eval {
-                    tab_id,
-                    key: format!("vault_autofill_{now_ms}"),
-                    script,
-                });
+                .push(crate::webview_probe::WebViewCommand::ExecuteVaultScript { tab_id, script });
         }
         #[cfg(not(windows))]
         let _ = script;
@@ -5618,6 +5825,10 @@ impl AutoscapeHost {
             self.close_site_permissions();
             return true;
         }
+        if self.pending_credential_save_for_active_tab().is_some() {
+            self.vault_dismiss_pending_save();
+            return true;
+        }
         if self.login_prompt_visible {
             self.dismiss_login_prompt();
             return true;
@@ -7925,6 +8136,7 @@ impl AutoscapeHost {
             || self.favorites_panel_open
             || self.find_state.open
             || self.login_prompt_visible
+            || self.pending_credential_save_for_active_tab().is_some()
             || self.clipper_panel_open
             || self.vault_panel_open
             || self.omega_popup_open
@@ -7962,6 +8174,9 @@ impl AutoscapeHost {
                 has_failure_banner: active_tab.failure.is_some() && !self.fullscreen_active,
                 has_pending_banner: active_tab.pending.is_some()
                     && !active_is_webview
+                    && !self.fullscreen_active,
+                has_vault_banner: (self.pending_credential_save_for_active_tab().is_some()
+                    || self.login_prompt_visible)
                     && !self.fullscreen_active,
                 tab_strip_drag_left_dip: self.estimate_tab_strip_drag_left_dip(narrow),
                 split_active: false,
@@ -8363,6 +8578,9 @@ impl AutoscapeHost {
             has_failure_banner: active_tab.failure.is_some() && !self.fullscreen_active,
             has_pending_banner: active_tab.pending.is_some()
                 && !active_is_webview
+                && !self.fullscreen_active,
+            has_vault_banner: (self.pending_credential_save_for_active_tab().is_some()
+                || self.login_prompt_visible)
                 && !self.fullscreen_active,
             tab_strip_drag_left_dip: drag_left_dip,
             split_active,
@@ -9247,6 +9465,26 @@ impl AutoscapeHost {
                 } => {
                     if self.active_tab().id == tab_id {
                         self.on_login_form_detected(&origin, password_inputs, otp_inputs);
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::CredentialSubmitCaptured {
+                    tab_id,
+                    origin,
+                    username,
+                    password,
+                } => {
+                    self.on_credential_submit_captured(tab_id, &origin, &username, &password);
+                }
+                crate::webview_probe::WebViewOutcome::VaultPickCredential {
+                    tab_id,
+                    origin,
+                    entry_id,
+                } => {
+                    let _ = self.vault_pick_credential_for_tab(tab_id, &origin, &entry_id);
+                }
+                crate::webview_probe::WebViewOutcome::VaultUnlockRequested { tab_id, origin } => {
+                    if self.active_tab().id == tab_id {
+                        self.on_vault_unlock_requested(&origin);
                     }
                 }
                 crate::webview_probe::WebViewOutcome::SitePermissionError(error) => {
