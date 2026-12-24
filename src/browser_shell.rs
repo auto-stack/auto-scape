@@ -2748,6 +2748,31 @@ impl AutoscapeHost {
         Ok(entry_id)
     }
 
+    pub fn vault_reset_to_dpapi_and_save(&mut self) -> Result<String, String> {
+        if self.in_private {
+            return Err("无痕模式下不可切换自动保存".into());
+        }
+        let path = self.vault.path().to_path_buf();
+        match crate::credential_vault::CredentialVault::archive_legacy_and_create_dpapi(path) {
+            Ok((new_vault, _backup_path)) => {
+                self.vault = new_vault;
+                self.vault_totp_preview.clear();
+                self.vault_save_error.clear();
+                self.vault_status = "已启用系统保护自动保存".into();
+                if self.pending_credential_save.is_some() {
+                    return self.vault_confirm_pending_save(None);
+                }
+                self.refresh_login_prompt_matches();
+                self.push_vault_picker_state_to_active_tab();
+                Ok("dpapi-reset".into())
+            }
+            Err(err) => {
+                self.vault_save_error = format!("切换失败: {err}");
+                Err(self.vault_save_error.clone())
+            }
+        }
+    }
+
     pub fn vault_dismiss_pending_save(&mut self) {
         self.pending_credential_save = None;
         self.vault_save_error.clear();
@@ -3004,6 +3029,13 @@ impl AutoscapeHost {
                 self.vault = v;
                 self.vault_totp_preview.clear();
                 self.vault_status = "已解锁".into();
+                if !self.in_private
+                    && crate::credential_vault::dpapi_supported()
+                    && !self.vault.has_dpapi_key()
+                    && self.vault.seal_current_passphrase_to_dpapi().is_ok()
+                {
+                    self.vault_status = "已解锁（系统保护）".into();
+                }
                 self.vault_save_error.clear();
                 if let Some(pending) = self.pending_credential_save.as_mut() {
                     if let Some(existing) = self
@@ -8604,7 +8636,7 @@ impl AutoscapeHost {
             || self.palette_open
             || self.task_manager_open
             || self.devtools_panel_open;
-        let layout = crate::webview_probe::WebViewLayout {
+        let mut layout = crate::webview_probe::WebViewLayout {
             active_tab_id: active_tab.id,
             active_is_webview,
             permission_tab,
@@ -8630,10 +8662,25 @@ impl AutoscapeHost {
             right_sidebar_dip,
             modal_overlay_open,
         };
+        let prev_vault_banner = layout.has_vault_banner;
+        let prev_failure_banner = layout.has_failure_banner;
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         let had_outcomes = !outcomes.is_empty();
         for outcome in outcomes {
             self.handle_webview_outcome(outcome);
+        }
+        let now_vault_banner =
+            self.pending_credential_save_for_active_tab().is_some() && !self.fullscreen_active;
+        let now_failure_banner =
+            self.active_tab().failure.is_some() && !self.fullscreen_active;
+        if now_vault_banner != prev_vault_banner || now_failure_banner != prev_failure_banner {
+            layout.has_vault_banner = now_vault_banner;
+            layout.has_failure_banner = now_failure_banner;
+            let extra_outcomes =
+                crate::webview_probe::sync_on_ui_thread(&opts, Vec::new(), layout);
+            for outcome in extra_outcomes {
+                self.handle_webview_outcome(outcome);
+            }
         }
         let script_done_now = self.script_done();
         if had_commands || had_outcomes || !script_done_now || !self.webview_evidence_idle_synced {

@@ -45,7 +45,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
 };
 use webview2_com::{
-    take_pwstr, AcceleratorKeyPressedEventHandler, BrowserProcessExitedEventHandler,
+    take_pwstr, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler, BrowserProcessExitedEventHandler,
     CallDevToolsProtocolMethodCompletedHandler, ContainsFullScreenElementChangedEventHandler,
     ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
@@ -1026,6 +1027,20 @@ fn generate_vault_bridge_nonce(tab_id: usize, env_gen: u64, ctrl_gen: u64) -> St
     hex
 }
 
+fn ensure_vault_bridge_for_current_document(webview: &ICoreWebView2, nonce: &str) {
+    send_cdp_fire_and_forget(webview, "Runtime.enable", "{}");
+    send_cdp_fire_and_forget(
+        webview,
+        "Runtime.addBinding",
+        r#"{"name":"__autoscapeVault"}"#,
+    );
+    let bridge_js = HSTRING::from(crate::credential_vault::build_vault_document_bridge_script(
+        nonce,
+    ));
+    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe { webview.ExecuteScript(PCWSTR::from_raw(bridge_js.as_ptr()), &noop) };
+}
+
 fn install_vault_bridge(
     tab_id: usize,
     env_gen: u64,
@@ -1154,6 +1169,15 @@ fn install_vault_bridge(
         "Page.addScriptToEvaluateOnNewDocument",
         &add_script_params,
     );
+    let doc_script = HSTRING::from(bridge_src);
+    let doc_handler =
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe {
+        webview.AddScriptToExecuteOnDocumentCreated(
+            PCWSTR::from_raw(doc_script.as_ptr()),
+            &doc_handler,
+        )
+    };
 
     Some(VaultBridgeReceiver {
         receiver,
@@ -3760,16 +3784,23 @@ unsafe fn configure_security_and_handlers(
 
     if let Ok(webview2) = webview.cast::<ICoreWebView2_2>() {
         let _ = webview2.add_DOMContentLoaded(
-            &DOMContentLoadedEventHandler::create(Box::new(move |_sender, _args| {
-                with_probe(|state| {
-                    if let Some(tab) = state.tabs.get(&tab_id).filter(|t| !t.closed) {
-                        state.report.callbacks.push(json!({
-                            "event": "DOMContentLoaded",
-                            "tab_id": tab_id,
-                            "generation": tab.generation,
-                        }));
-                    }
-                });
+            &DOMContentLoadedEventHandler::create(Box::new(move |sender, _args| {
+                let vault_nonce = with_probe(|state| {
+                    let tab = state.tabs.get(&tab_id).filter(|t| !t.closed)?;
+                    state.report.callbacks.push(json!({
+                        "event": "DOMContentLoaded",
+                        "tab_id": tab_id,
+                        "generation": tab.generation,
+                    }));
+                    state
+                        .com_tabs
+                        .get(&tab_id)
+                        .and_then(|c| c.vault_bridge.as_ref().map(|b| b.nonce.clone()))
+                })
+                .flatten();
+                if let (Some(wv), Some(nonce)) = (sender, vault_nonce) {
+                    ensure_vault_bridge_for_current_document(&wv, &nonce);
+                }
                 Ok(())
             })),
             &mut token,
@@ -4227,11 +4258,7 @@ unsafe fn configure_security_and_handlers(
                 })
                 .flatten();
                 if let Some(nonce) = vault_nonce {
-                    let bridge_js = HSTRING::from(
-                        crate::credential_vault::build_vault_document_bridge_script(&nonce),
-                    );
-                    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-                    let _ = wv.ExecuteScript(PCWSTR::from_raw(bridge_js.as_ptr()), &noop);
+                    ensure_vault_bridge_for_current_document(&wv, &nonce);
                 }
 
                 let probe_script =
