@@ -1038,6 +1038,11 @@ pub struct AutoscapeHost {
     /// PLAN-022：受控 `browser.proxy` 宿主原语与本地 PAC 服务。
     proxy_manager: crate::proxy_manager::ProxyManager,
     zero_omega: crate::zero_omega::OmegaStore,
+    /// PLAN-063：ZeroOmega 快捷浮层、状态反馈、URL 测试结果与最近浏览网页追踪。
+    omega_popup_open: bool,
+    omega_feedback: String,
+    omega_test_result: String,
+    last_web_url: Option<String>,
     /// PLAN-023：受控 ADP（Auto DevTools Protocol）审计与最近一次响应。
     adp_audit: Vec<crate::adp::AdpAuditEntry>,
     adp_next_seq: u64,
@@ -1387,6 +1392,10 @@ impl AutoscapeHost {
             ape_host,
             proxy_manager,
             zero_omega,
+            omega_popup_open: false,
+            omega_feedback: String::new(),
+            omega_test_result: String::new(),
+            last_web_url: None,
             adp_audit: Vec::new(),
             adp_next_seq: 0,
             adp_last_response: serde_json::Value::Null,
@@ -2661,11 +2670,17 @@ impl AutoscapeHost {
     pub fn toggle_vault_panel(&mut self) -> bool {
         self.check_vault_auto_lock();
         self.vault_panel_open = !self.vault_panel_open;
+        if self.vault_panel_open {
+            self.omega_popup_open = false;
+            self.clipper_panel_open = false;
+        }
         self.vault_panel_open
     }
 
     pub fn open_vault_panel(&mut self) {
         self.check_vault_auto_lock();
+        self.omega_popup_open = false;
+        self.clipper_panel_open = false;
         self.vault_panel_open = true;
     }
 
@@ -2932,6 +2947,10 @@ impl AutoscapeHost {
 
     pub fn toggle_clipper_panel(&mut self) -> bool {
         self.clipper_panel_open = !self.clipper_panel_open;
+        if self.clipper_panel_open {
+            self.omega_popup_open = false;
+            self.vault_panel_open = false;
+        }
         self.clipper_panel_open
     }
 
@@ -3721,6 +3740,9 @@ impl AutoscapeHost {
 
     pub fn zero_omega_activate_profile(&mut self, profile_name: &str) -> Result<u64, String> {
         let cfg = self.zero_omega.compile_profile_to_proxy_config(profile_name)?;
+        if profile_name != "direct" && !self.proxy_manager.is_enabled() {
+            let _ = self.proxy_manager.set_enabled(true);
+        }
         let rev = if self.zero_omega_plugin_installed() {
             self.proxy_manager
                 .apply_from_plugin(crate::zero_omega::ZERO_OMEGA_PLUGIN_ID, cfg)?
@@ -3731,17 +3753,128 @@ impl AutoscapeHost {
         self.sync_proxy_to_host_and_webview();
         self.proxy_panel_error.clear();
         self.proxy_panel_status = self.proxy_manager.status_json().to_string();
+        self.omega_feedback = format!("已切换情景模式: {profile_name}");
         Ok(rev)
+    }
+
+    // ── PLAN-063: ZeroOmega Web URL Tracking, Quick Popup, Rules, GFWList & .bak ──
+
+    fn is_http_web_url(url: &str) -> bool {
+        url.starts_with("http://") || url.starts_with("https://")
+    }
+
+    fn record_last_web_url(&mut self, url: &str) {
+        if Self::is_http_web_url(url) {
+            self.last_web_url = Some(url.to_string());
+        }
+    }
+
+    pub fn tab_web_url(tab: &ShellTab) -> Option<String> {
+        if let Some(p) = tab.pending.as_ref() {
+            if Self::is_http_web_url(&p.target.canonical) {
+                return Some(p.target.canonical.clone());
+            }
+        }
+        if let Some(f) = tab.failure.as_ref() {
+            if Self::is_http_web_url(&f.address) {
+                return Some(f.address.clone());
+            }
+        }
+        if let Some(u) = tab.webview_url.as_deref() {
+            if Self::is_http_web_url(u) {
+                return Some(u.to_string());
+            }
+        }
+        if let Some(c) = tab.committed.as_ref() {
+            if Self::is_http_web_url(&c.target.canonical) {
+                return Some(c.target.canonical.clone());
+            }
+        }
+        None
+    }
+
+    pub fn active_or_last_web_url(&self) -> Option<String> {
+        Self::tab_web_url(self.active_tab())
+            .or_else(|| self.last_web_url.clone())
+            .or_else(|| self.tabs.iter().rev().find_map(Self::tab_web_url))
+    }
+
+    pub fn active_tab_failed_web_host(&self) -> Option<String> {
+        let f = self.active_tab().failure.as_ref()?;
+        if !Self::is_http_web_url(&f.address) {
+            return None;
+        }
+        let host = crate::zero_omega::extract_url_host(&f.address);
+        let pat = crate::zero_omega::suggest_domain_pattern(&host);
+        (!pat.is_empty()).then_some(pat)
+    }
+
+    pub fn omega_current_host_and_route(&self) -> (String, String) {
+        let Some(url) = self.active_or_last_web_url() else {
+            return (String::new(), String::new());
+        };
+        let host = crate::zero_omega::extract_url_host(&url);
+        let pat = crate::zero_omega::suggest_domain_pattern(&host);
+        if pat.is_empty() {
+            return (String::new(), String::new());
+        }
+        let route = match self
+            .zero_omega
+            .resolve_url(self.zero_omega.active_profile(), &url)
+        {
+            Ok(m) => format!("{} ({})", m.resolved_profile, m.proxy_directive),
+            Err(e) => format!("错误: {e}"),
+        };
+        (pat, route)
+    }
+
+    pub fn omega_popup_open(&self) -> bool {
+        self.omega_popup_open
+    }
+
+    pub fn toggle_omega_popup(&mut self) -> bool {
+        self.omega_popup_open = !self.omega_popup_open;
+        if self.omega_popup_open {
+            self.vault_panel_open = false;
+            self.clipper_panel_open = false;
+        }
+        self.omega_popup_open
+    }
+
+    pub fn close_omega_popup(&mut self) {
+        self.omega_popup_open = false;
+    }
+
+    pub fn omega_feedback(&self) -> &str {
+        &self.omega_feedback
+    }
+
+    pub fn omega_test_result(&self) -> &str {
+        &self.omega_test_result
+    }
+
+    fn reapply_zero_omega_if_active(&mut self) {
+        let active = self.zero_omega.active_profile().to_string();
+        let owned_by_omega = self.proxy_manager.owner()
+            == &crate::proxy_manager::ProxyPolicyOwner::ApePlugin(
+                crate::zero_omega::ZERO_OMEGA_PLUGIN_ID.into(),
+            );
+        let is_pac = matches!(
+            self.proxy_manager.active_policy(),
+            crate::proxy_manager::ProxyConfig::PacScript { .. }
+        );
+        if owned_by_omega || is_pac {
+            let _ = self.zero_omega_activate_profile(&active);
+        }
     }
 
     pub fn zero_omega_quick_add_active_host(
         &mut self,
         target_profile: &str,
     ) -> Result<String, String> {
-        let url = self.active_tab_url_string();
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return Err("当前页签不是 HTTP/HTTPS 网页".into());
-        }
+        let url = self
+            .active_or_last_web_url()
+            .ok_or_else(|| "当前没有可用的 HTTP/HTTPS 网页域名".to_string())?;
         let host = crate::zero_omega::extract_url_host(&url);
         if host.is_empty() {
             return Err("无法解析当前页签域名".into());
@@ -3750,7 +3883,259 @@ impl AutoscapeHost {
             .zero_omega
             .quick_add_host_rule("auto_switch", &host, target_profile)?;
         let _ = self.zero_omega_activate_profile("auto_switch")?;
+        self.omega_feedback = format!("已将 {pat} 加入 AutoSwitch → {target_profile}");
         Ok(pat)
+    }
+
+    pub fn zero_omega_quick_add_and_retry(
+        &mut self,
+        target_profile: &str,
+    ) -> Result<String, String> {
+        let pat = self.zero_omega_quick_add_active_host(target_profile)?;
+        self.omega_popup_open = false;
+        if self.active_tab().failure.is_some() {
+            let _ = self.retry_failed();
+        } else if Self::tab_web_url(self.active_tab()).is_some() {
+            let _ = self.refresh();
+        }
+        Ok(pat)
+    }
+
+    pub fn zero_omega_add_switch_rule(
+        &mut self,
+        cond_type: &str,
+        raw_pattern: &str,
+        target_profile: &str,
+    ) -> Result<usize, String> {
+        let cond = crate::zero_omega::build_condition(cond_type, raw_pattern)?;
+        let desc = cond.describe();
+        let count = self
+            .zero_omega
+            .add_switch_rule("auto_switch", cond, target_profile)?;
+        self.reapply_zero_omega_if_active();
+        self.omega_feedback = format!("已添加规则 {desc} → {target_profile}（共 {count} 条）");
+        Ok(count)
+    }
+
+    pub fn zero_omega_remove_switch_rule(&mut self, index: usize) -> Result<bool, String> {
+        let removed = self.zero_omega.remove_switch_rule("auto_switch", index)?;
+        if removed {
+            self.reapply_zero_omega_if_active();
+            self.omega_feedback = format!(
+                "已删除规则 #{}（剩余 {} 条）",
+                index + 1,
+                self.zero_omega.switch_rules("auto_switch").len()
+            );
+        }
+        Ok(removed)
+    }
+
+    pub fn zero_omega_toggle_switch_rule_target(
+        &mut self,
+        index: usize,
+    ) -> Result<String, String> {
+        let rules = self.zero_omega.switch_rules("auto_switch");
+        let Some(rule) = rules.get(index) else {
+            return Err(format!("规则索引 {index} 超出范围"));
+        };
+        let next = if rule.profile_name == "proxy" {
+            "direct"
+        } else {
+            "proxy"
+        };
+        self.zero_omega
+            .update_switch_rule_target("auto_switch", index, next)?;
+        self.reapply_zero_omega_if_active();
+        self.omega_feedback = format!(
+            "已将 {} 切换为 → {next}",
+            rule.condition.condition_pattern()
+        );
+        Ok(next.to_string())
+    }
+
+    pub fn zero_omega_set_switch_default(&mut self, default_profile: &str) -> Result<(), String> {
+        self.zero_omega
+            .set_switch_default_profile("auto_switch", default_profile)?;
+        self.reapply_zero_omega_if_active();
+        self.omega_feedback = format!("AutoSwitch 默认回退已设为: {default_profile}");
+        Ok(())
+    }
+
+    pub fn zero_omega_test_url(&mut self, raw_url: &str) -> Result<String, String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            let msg = "请输入要测试的域名或 URL".to_string();
+            self.omega_test_result = msg.clone();
+            return Err(msg);
+        }
+        let url = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let active = self.zero_omega.active_profile().to_string();
+        match self.zero_omega.resolve_url(&active, &url) {
+            Ok(m) => {
+                let detail = match (m.matched_rule_index, m.matched_condition.as_deref()) {
+                    (Some(i), Some(c)) => format!("命中 #{}: {c}", i + 1),
+                    _ => "默认回退".to_string(),
+                };
+                let formatted = format!(
+                    "{} → {} ({}) · {}",
+                    m.host, m.resolved_profile, m.proxy_directive, detail
+                );
+                self.omega_test_result = formatted.clone();
+                Ok(formatted)
+            }
+            Err(e) => {
+                self.omega_test_result = format!("测试失败: {e}");
+                Err(e)
+            }
+        }
+    }
+
+    pub fn zero_omega_import_rule_list(
+        &mut self,
+        input_or_path: &str,
+        source_url: Option<String>,
+        target_profile: &str,
+    ) -> Result<(usize, usize), String> {
+        const MAX_RULELIST_BYTES: usize = 4 * 1024 * 1024;
+        let trimmed = input_or_path.trim();
+        if trimmed.is_empty() {
+            let msg = "请输入规则集文件路径或粘贴 AutoProxy / Base64 内容".to_string();
+            self.omega_feedback = msg.clone();
+            return Err(msg);
+        }
+        let content = if !trimmed.contains('\n') && Path::new(trimmed).is_file() {
+            let meta = std::fs::metadata(trimmed)
+                .map_err(|e| format!("读取规则集文件信息失败: {e}"))?;
+            if meta.len() as usize > MAX_RULELIST_BYTES {
+                return Err("规则集文件超过 4 MiB 上限".into());
+            }
+            std::fs::read_to_string(trimmed).map_err(|e| format!("读取规则集文件失败: {e}"))?
+        } else {
+            if trimmed.len() > MAX_RULELIST_BYTES {
+                return Err("规则集内容超过 4 MiB 上限".into());
+            }
+            trimmed.to_string()
+        };
+        let (total, whitelist) = self.zero_omega.upsert_rule_list_profile(
+            "gfwlist",
+            source_url.unwrap_or_default(),
+            content,
+            target_profile,
+            "direct",
+        )?;
+        self.reapply_zero_omega_if_active();
+        self.omega_feedback = format!("已导入规则集 gfwlist：{total} 条（含白名单 {whitelist} 条）");
+        Ok((total, whitelist))
+    }
+
+    pub fn zero_omega_fetch_rule_list_url(
+        &mut self,
+        url: &str,
+        target_profile: &str,
+    ) -> Result<(usize, usize), String> {
+        const MAX_RULELIST_BYTES: usize = 4 * 1024 * 1024;
+        let trimmed = url.trim();
+        if !Self::is_http_web_url(trimmed) {
+            let msg = "规则集订阅 URL 必须以 http:// 或 https:// 开头".to_string();
+            self.omega_feedback = msg.clone();
+            return Err(msg);
+        }
+        let mut builder = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::limited(5));
+        if let Some(p) = self.proxy_manager.reqwest_proxy_url() {
+            if p.starts_with("http://") || p.starts_with("https://") {
+                if let Ok(proxy) = reqwest::Proxy::all(&p) {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))?;
+        let resp = client.get(trimmed).send().map_err(|e| {
+            let msg = format!(
+                "拉取规则集失败 ({e})；若当前仅启用 SOCKS5 代理，请先下载到本地文件或直接粘贴内容导入"
+            );
+            self.omega_feedback = msg.clone();
+            msg
+        })?;
+        if !resp.status().is_success() {
+            let msg = format!(
+                "拉取规则集返回 HTTP {}；请检查订阅地址或改用本地文件导入",
+                resp.status()
+            );
+            self.omega_feedback = msg.clone();
+            return Err(msg);
+        }
+        let body = resp
+            .bytes()
+            .map_err(|e| format!("读取规则集响应失败: {e}"))?;
+        if body.len() > MAX_RULELIST_BYTES {
+            return Err("远程规则集超过 4 MiB 上限".into());
+        }
+        let text =
+            String::from_utf8(body.to_vec()).map_err(|e| format!("规则集不是有效 UTF-8: {e}"))?;
+        self.zero_omega_import_rule_list(&text, Some(trimmed.to_string()), target_profile)
+    }
+
+    pub fn zero_omega_clear_rule_list(&mut self) -> Result<bool, String> {
+        if self.zero_omega.switch_default_profile("auto_switch") == "gfwlist" {
+            let _ = self
+                .zero_omega
+                .set_switch_default_profile("auto_switch", "direct");
+        }
+        if self.zero_omega.active_profile() == "gfwlist" {
+            let _ = self.zero_omega.set_active_profile("auto_switch");
+        }
+        let removed = self.zero_omega.delete_profile("gfwlist")?;
+        self.reapply_zero_omega_if_active();
+        self.omega_feedback = if removed {
+            "已清空规则集 gfwlist（AutoSwitch 回退已重置为 direct）".into()
+        } else {
+            "当前未导入规则集 gfwlist".into()
+        };
+        Ok(removed)
+    }
+
+    pub fn zero_omega_export_bak(&mut self, custom_path: Option<&str>) -> Result<PathBuf, String> {
+        let path = match custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => PathBuf::from(p),
+            None => self.store.root().join("exports").join("OmegaOptions.bak"),
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建导出目录失败: {e}"))?;
+        }
+        let bak = self.zero_omega.export_zero_omega_bak()?;
+        auto_host_runtime::state_file::atomic_write(&path, bak.as_bytes())
+            .map_err(|e| format!("写入 .bak 文件失败: {e}"))?;
+        self.omega_feedback = format!("已导出 .bak 至 {}", path.display());
+        Ok(path)
+    }
+
+    pub fn zero_omega_import_bak(&mut self, input_or_path: &str) -> Result<usize, String> {
+        let trimmed = input_or_path.trim();
+        let raw = if trimmed.starts_with('{') {
+            trimmed.to_string()
+        } else {
+            let path = if trimmed.is_empty() {
+                self.store.root().join("exports").join("OmegaOptions.bak")
+            } else {
+                PathBuf::from(trimmed)
+            };
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("读取 .bak 文件失败 ({}): {e}", path.display()))?
+        };
+        let count = self.zero_omega.import_zero_omega_bak(&raw)?;
+        let active = self.zero_omega.active_profile().to_string();
+        let _ = self.zero_omega_activate_profile(&active);
+        self.omega_feedback = format!("已导入 {count} 个情景模式并立即生效（当前: {active}）");
+        Ok(count)
     }
 
     /// PLAN-022：应用内建代理策略（Direct / System / Fixed / AutoSwitch）。
@@ -3853,24 +4238,7 @@ impl AutoscapeHost {
                         .get("target")
                         .and_then(|v| v.as_str())
                         .unwrap_or("proxy");
-                    let url = self.active_tab_url_string();
-                    let host = crate::zero_omega::extract_url_host(&url);
-                    if !host.is_empty()
-                        && (url.starts_with("http://") || url.starts_with("https://"))
-                        && self
-                            .zero_omega
-                            .quick_add_host_rule("auto_switch", &host, target)
-                            .is_ok()
-                    {
-                        if let Ok(cfg) =
-                            self.zero_omega.compile_profile_to_proxy_config("auto_switch")
-                        {
-                            if self.proxy_manager.apply_from_plugin(plugin_id, cfg).is_ok() {
-                                let _ = self.zero_omega.set_active_profile("auto_switch");
-                                self.sync_proxy_to_host_and_webview();
-                            }
-                        }
-                    }
+                    let _ = self.zero_omega_quick_add_active_host(target);
                 }
                 other => {
                     self.proxy_manager
@@ -4210,6 +4578,9 @@ impl AutoscapeHost {
         self.open_menu = None;
         self.hover_hint = None;
         self.address_editing = None;
+        if let Some(u) = Self::tab_web_url(&self.tabs[index]) {
+            self.record_last_web_url(&u);
+        }
         if let Some(saved) = self.tabs[index].deferred_restore.take() {
             let _ = self.sessions.deselect();
             let webview_override = match saved.route {
@@ -5044,6 +5415,10 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.omega_popup_open {
+            self.close_omega_popup();
+            return true;
+        }
         if self.clipper_panel_open {
             self.close_clipper_panel();
             return true;
@@ -5812,6 +6187,7 @@ impl AutoscapeHost {
             &target.canonical,
             format!("staged (generation {generation}, mode {mode:?})"),
         );
+        self.record_last_web_url(&target.canonical);
         self.tabs[self.active].pending = Some(PendingNav {
             generation,
             target,
@@ -7391,6 +7767,7 @@ impl AutoscapeHost {
             || self.login_prompt_visible
             || self.clipper_panel_open
             || self.vault_panel_open
+            || self.omega_popup_open
             || self.copilot_open
             || Self::tab_is_settings(self.active_tab())
     }
@@ -7403,7 +7780,7 @@ impl AutoscapeHost {
             let active_is_webview = self.tab_is_webview_visible(active_tab);
             let right_sidebar_dip: f32 = if self.clipper_panel_open {
                 388.0
-            } else if self.vault_panel_open {
+            } else if self.vault_panel_open || self.omega_popup_open {
                 368.0
             } else if self.copilot_open {
                 328.0
@@ -7801,7 +8178,7 @@ impl AutoscapeHost {
         let commands = std::mem::take(&mut self.webview_commands);
         let right_sidebar_dip: f32 = if self.clipper_panel_open {
             388.0
-        } else if self.vault_panel_open {
+        } else if self.vault_panel_open || self.omega_popup_open {
             368.0
         } else if self.copilot_open {
             328.0
@@ -8011,6 +8388,7 @@ impl AutoscapeHost {
                         tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
+                        self.record_last_web_url(&url);
                         if let Some((record_title, record_address)) = visit_record {
                             self.record_visit(
                                 HistoryRoute::WebView,
@@ -8093,6 +8471,7 @@ impl AutoscapeHost {
                         tab.webview_segment_synced = true;
                         tab.webview_title = Some(title);
                         tab.webview_url = Some(url.clone());
+                        self.record_last_web_url(&url);
                         if let Some((record_title, record_address)) = visit_record {
                             self.record_visit(
                                 HistoryRoute::WebView,
@@ -8145,6 +8524,7 @@ impl AutoscapeHost {
                     can_go_back,
                     can_go_forward,
                 } => {
+                    let mut updated_web_url: Option<String> = None;
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         let committed_wv = tab
                             .committed
@@ -8165,6 +8545,7 @@ impl AutoscapeHost {
                                 if let Some(entry) = tab.history.get_mut(tab.cursor) {
                                     entry.address = u.clone();
                                 }
+                                updated_web_url = Some(u.clone());
                                 tab.webview_url = Some(u);
                             }
                             if let Some(t) = title {
@@ -8187,6 +8568,7 @@ impl AutoscapeHost {
                                 if let Some(pending) = tab.pending.as_mut() {
                                     pending.target.canonical = u.clone();
                                 }
+                                updated_web_url = Some(u.clone());
                                 tab.webview_url = Some(u);
                             }
                             if let Some(t) = title {
@@ -8202,6 +8584,9 @@ impl AutoscapeHost {
                                 tab.webview_can_go_forward = f;
                             }
                         }
+                    }
+                    if let Some(u) = updated_web_url {
+                        self.record_last_web_url(&u);
                     }
                 }
                 crate::webview_probe::WebViewOutcome::Failed {
@@ -8228,6 +8613,7 @@ impl AutoscapeHost {
                         .is_some_and(|p| p.is_webview && p.generation == generation);
                     if fresh {
                         self.tabs[index].pending.take();
+                        self.record_last_web_url(&url);
                         self.tabs[index].failure = Some(NavFailure {
                             address: url.clone(),
                             message: message.clone(),
@@ -9623,9 +10009,13 @@ impl AutoscapeHost {
     }
 
     pub fn open_settings_section(&mut self, section: &str) {
+        if let Some(u) = Self::tab_web_url(self.active_tab()) {
+            self.record_last_web_url(&u);
+        }
         let normalized = Self::normalize_settings_section(section);
         self.settings_section = normalized.to_string();
         self.close_menu();
+        self.omega_popup_open = false;
         self.devtools_panel_open = false;
         match normalized {
             "proxy" => {

@@ -17,7 +17,7 @@ use crate::proxy_manager::{ProxyConfig, ProxyEndpoint, ProxyScheme};
 use auto_host_runtime::state_file::atomic_write;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 pub const ZERO_OMEGA_PLUGIN_ID: &str = "autoscape.zero-omega";
@@ -90,6 +90,28 @@ impl OmegaCondition {
             Self::UrlRegexCondition { pattern } => format!("UrlRegex({pattern})"),
             Self::BypassCondition { pattern } => format!("Bypass({pattern})"),
             Self::FalseCondition => "False".into(),
+        }
+    }
+
+    pub fn condition_kind_label(&self) -> &'static str {
+        match self {
+            Self::HostWildcardCondition { .. } => "通配",
+            Self::HostRegexCondition { .. } => "正则",
+            Self::UrlWildcardCondition { .. } => "URL通配",
+            Self::UrlRegexCondition { .. } => "URL正则",
+            Self::BypassCondition { .. } => "绕过",
+            Self::FalseCondition => "禁用",
+        }
+    }
+
+    pub fn condition_pattern(&self) -> &str {
+        match self {
+            Self::HostWildcardCondition { pattern }
+            | Self::HostRegexCondition { pattern }
+            | Self::UrlWildcardCondition { pattern }
+            | Self::UrlRegexCondition { pattern }
+            | Self::BypassCondition { pattern } => pattern.as_str(),
+            Self::FalseCondition => "",
         }
     }
 
@@ -353,6 +375,93 @@ pub fn extract_url_host(url: &str) -> String {
             .next()
             .unwrap_or("")
             .to_ascii_lowercase()
+    }
+}
+
+/// Normalizes a URL, hostname, or wildcard into a friendly ZeroOmega host pattern.
+/// - `"https://www.reddit.com/r/rust"` / `"www.reddit.com"` -> `"*.reddit.com"`
+/// - `"*.redd.it"` -> `"*.redd.it"`
+/// - `"127.0.0.1"` / `"[::1]"` -> exact IP literal
+/// - `"www.com"` -> `"*.www.com"`
+pub fn suggest_domain_pattern(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let extracted = if trimmed.contains("://") {
+        extract_url_host(trimmed)
+    } else {
+        trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let clean = if extracted.starts_with('[') {
+        extracted
+    } else {
+        extracted.split(':').next().unwrap_or("").to_string()
+    };
+    let clean = clean.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.starts_with("*.") || clean.starts_with("**") || clean.contains('*') {
+        return clean;
+    }
+    if clean.starts_with('[') || clean.parse::<std::net::IpAddr>().is_ok() {
+        return clean;
+    }
+    let stripped = match clean.strip_prefix("www.") {
+        Some(rest) if rest.contains('.') => rest,
+        _ => clean.as_str(),
+    };
+    format!("*.{stripped}")
+}
+
+pub fn build_condition(cond_type: &str, raw_pattern: &str) -> Result<OmegaCondition, String> {
+    let trimmed = raw_pattern.trim();
+    match cond_type.trim() {
+        "HostRegexCondition" => {
+            if trimmed.is_empty() {
+                return Err("域名正则不能为空".into());
+            }
+            Ok(OmegaCondition::HostRegexCondition {
+                pattern: trimmed.to_string(),
+            })
+        }
+        "UrlWildcardCondition" => {
+            if trimmed.is_empty() {
+                return Err("URL 通配符不能为空".into());
+            }
+            Ok(OmegaCondition::UrlWildcardCondition {
+                pattern: trimmed.to_string(),
+            })
+        }
+        "UrlRegexCondition" => {
+            if trimmed.is_empty() {
+                return Err("URL 正则不能为空".into());
+            }
+            Ok(OmegaCondition::UrlRegexCondition {
+                pattern: trimmed.to_string(),
+            })
+        }
+        "BypassCondition" => {
+            if trimmed.is_empty() {
+                return Err("绕过规则不能为空".into());
+            }
+            Ok(OmegaCondition::BypassCondition {
+                pattern: trimmed.to_string(),
+            })
+        }
+        "FalseCondition" => Ok(OmegaCondition::FalseCondition),
+        _ => {
+            let pattern = suggest_domain_pattern(trimmed);
+            if pattern.is_empty() {
+                return Err("域名不能为空".into());
+            }
+            Ok(OmegaCondition::HostWildcardCondition { pattern })
+        }
     }
 }
 
@@ -881,40 +990,184 @@ impl OmegaStore {
         self.persist()
     }
 
+    pub fn has_profile(&self, name: &str) -> bool {
+        self.profiles.contains_key(name)
+    }
+
+    pub fn switch_rules(&self, switch_name: &str) -> Vec<OmegaSwitchRule> {
+        match self.profiles.get(switch_name) {
+            Some(OmegaProfile::SwitchProfile { rules, .. }) => rules.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn switch_default_profile(&self, switch_name: &str) -> String {
+        match self.profiles.get(switch_name) {
+            Some(OmegaProfile::SwitchProfile {
+                default_profile_name,
+                ..
+            }) => default_profile_name.clone(),
+            _ => "direct".into(),
+        }
+    }
+
+    pub fn add_switch_rule(
+        &mut self,
+        switch_name: &str,
+        condition: OmegaCondition,
+        target_profile: &str,
+    ) -> Result<usize, String> {
+        if target_profile == switch_name {
+            return Err(format!("目标情景模式不能指向自身 `{switch_name}`"));
+        }
+        if !self.profiles.contains_key(target_profile) {
+            return Err(format!("target profile `{target_profile}` not found"));
+        }
+        let Some(OmegaProfile::SwitchProfile { rules, .. }) = self.profiles.get_mut(switch_name)
+        else {
+            return Err(format!("switch profile `{switch_name}` not found"));
+        };
+        rules.retain(|r| r.condition != condition);
+        rules.insert(
+            0,
+            OmegaSwitchRule {
+                condition,
+                profile_name: target_profile.to_string(),
+            },
+        );
+        let len = rules.len();
+        self.persist()?;
+        Ok(len)
+    }
+
+    pub fn remove_switch_rule(&mut self, switch_name: &str, index: usize) -> Result<bool, String> {
+        let Some(OmegaProfile::SwitchProfile { rules, .. }) = self.profiles.get_mut(switch_name)
+        else {
+            return Err(format!("switch profile `{switch_name}` not found"));
+        };
+        if index >= rules.len() {
+            return Ok(false);
+        }
+        rules.remove(index);
+        self.persist()?;
+        Ok(true)
+    }
+
+    pub fn update_switch_rule_target(
+        &mut self,
+        switch_name: &str,
+        index: usize,
+        target_profile: &str,
+    ) -> Result<(), String> {
+        if target_profile == switch_name {
+            return Err(format!("目标情景模式不能指向自身 `{switch_name}`"));
+        }
+        if !self.profiles.contains_key(target_profile) {
+            return Err(format!("target profile `{target_profile}` not found"));
+        }
+        let Some(OmegaProfile::SwitchProfile { rules, .. }) = self.profiles.get_mut(switch_name)
+        else {
+            return Err(format!("switch profile `{switch_name}` not found"));
+        };
+        let Some(rule) = rules.get_mut(index) else {
+            return Err(format!("rule index {index} out of bounds"));
+        };
+        rule.profile_name = target_profile.to_string();
+        self.persist()
+    }
+
+    pub fn set_switch_default_profile(
+        &mut self,
+        switch_name: &str,
+        default_profile: &str,
+    ) -> Result<(), String> {
+        if default_profile == switch_name {
+            return Err(format!("默认情景模式不能指向自身 `{switch_name}`"));
+        }
+        if !self.profiles.contains_key(default_profile) {
+            return Err(format!("target profile `{default_profile}` not found"));
+        }
+        let Some(OmegaProfile::SwitchProfile {
+            default_profile_name,
+            ..
+        }) = self.profiles.get_mut(switch_name)
+        else {
+            return Err(format!("switch profile `{switch_name}` not found"));
+        };
+        *default_profile_name = default_profile.to_string();
+        self.persist()
+    }
+
+    pub fn rule_list_summary(&self, name: &str) -> Option<(usize, usize, String, String)> {
+        let Some(OmegaProfile::RuleListProfile {
+            rule_list,
+            source_url,
+            match_profile_name,
+            ..
+        }) = self.profiles.get(name)
+        else {
+            return None;
+        };
+        let parsed = parse_rule_list(rule_list);
+        let whitelist = parsed.iter().filter(|(neg, _)| *neg).count();
+        Some((
+            parsed.len(),
+            whitelist,
+            source_url.clone(),
+            match_profile_name.clone(),
+        ))
+    }
+
+    pub fn upsert_rule_list_profile(
+        &mut self,
+        name: &str,
+        source_url: String,
+        rule_list: String,
+        match_profile: &str,
+        default_profile: &str,
+    ) -> Result<(usize, usize), String> {
+        if !self.profiles.contains_key(match_profile) {
+            return Err(format!("match profile `{match_profile}` not found"));
+        }
+        if !self.profiles.contains_key(default_profile) {
+            return Err(format!("default profile `{default_profile}` not found"));
+        }
+        let parsed = parse_rule_list(&rule_list);
+        if parsed.is_empty() {
+            return Err("规则集内容为空或未解析出有效规则".into());
+        }
+        let total = parsed.len();
+        let whitelist = parsed.iter().filter(|(neg, _)| *neg).count();
+        self.profiles.insert(
+            name.to_string(),
+            OmegaProfile::RuleListProfile {
+                name: name.to_string(),
+                color: default_color_amber(),
+                format: "AutoProxy".into(),
+                source_url,
+                rule_list,
+                match_profile_name: match_profile.to_string(),
+                default_profile_name: default_profile.to_string(),
+            },
+        );
+        self.persist()?;
+        Ok((total, whitelist))
+    }
+
     pub fn quick_add_host_rule(
         &mut self,
         switch_name: &str,
         host: &str,
         target_profile: &str,
     ) -> Result<String, String> {
-        let clean_host = host.trim().to_ascii_lowercase();
-        if clean_host.is_empty() {
+        let pattern = suggest_domain_pattern(host);
+        if pattern.is_empty() {
             return Err("host must not be empty".into());
         }
-        if !self.profiles.contains_key(target_profile) {
-            return Err(format!("target profile `{target_profile}` not found"));
-        }
-        let pattern = if clean_host.starts_with("*.") {
-            clean_host.clone()
-        } else {
-            format!("*.{clean_host}")
-        };
-        let Some(OmegaProfile::SwitchProfile { rules, .. }) = self.profiles.get_mut(switch_name)
-        else {
-            return Err(format!("switch profile `{switch_name}` not found"));
-        };
         let cond = OmegaCondition::HostWildcardCondition {
             pattern: pattern.clone(),
         };
-        rules.retain(|r| r.condition != cond);
-        rules.insert(
-            0,
-            OmegaSwitchRule {
-                condition: cond,
-                profile_name: target_profile.to_string(),
-            },
-        );
-        self.persist()?;
+        self.add_switch_rule(switch_name, cond, target_profile)?;
         Ok(pattern)
     }
 
@@ -1016,19 +1269,69 @@ impl OmegaStore {
                 let parsed = parse_rule_list(rule_list);
                 let match_js = self.profile_pac_return_js(match_profile_name, depth + 1)?;
                 let def_js = self.profile_pac_return_js(default_profile_name, depth + 1)?;
-                let mut lines = Vec::new();
+                let mut white_domains = BTreeSet::new();
+                let mut match_domains = BTreeSet::new();
+                let mut white_other = Vec::new();
+                let mut match_other = Vec::new();
+
                 for (neg, cond) in &parsed {
-                    if *neg {
-                        lines.push(format!("if ({}) {{ {def_js} }}", cond.to_js_expr()));
+                    let exact_suffix = match cond {
+                        OmegaCondition::HostWildcardCondition { pattern } => {
+                            let p = pattern.trim().to_ascii_lowercase();
+                            p.strip_prefix("*.")
+                                .or_else(|| p.strip_prefix("**."))
+                                .filter(|s| !s.is_empty() && !s.contains('*') && !s.contains('?'))
+                                .map(str::to_string)
+                        }
+                        _ => None,
+                    };
+                    match (neg, exact_suffix) {
+                        (true, Some(suf)) => {
+                            white_domains.insert(suf);
+                        }
+                        (true, None) => white_other.push(cond),
+                        (false, Some(suf)) => {
+                            match_domains.insert(suf);
+                        }
+                        (false, None) => match_other.push(cond),
                     }
                 }
-                for (neg, cond) in &parsed {
-                    if !*neg {
-                        lines.push(format!("if ({}) {{ {match_js} }}", cond.to_js_expr()));
-                    }
+
+                let mut body = Vec::new();
+                body.push(format!("var _d=function(){{ {def_js} }};"));
+                body.push(format!("var _m=function(){{ {match_js} }};"));
+                if !white_domains.is_empty() || !match_domains.is_empty() {
+                    body.push(
+                        "var _hd=function(m,s){if(Object.prototype.hasOwnProperty.call(m,s))return true;var i=s.indexOf('.');while(i!==-1){s=s.slice(i+1);if(Object.prototype.hasOwnProperty.call(m,s))return true;i=s.indexOf('.');}return false;};"
+                            .into(),
+                    );
                 }
-                lines.push(def_js);
-                Ok(lines.join(" "))
+                if !white_domains.is_empty() {
+                    let entries = white_domains
+                        .iter()
+                        .map(|d| format!("{}:1", js_string_literal(d)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    body.push(format!("var _wd={{{entries}}};"));
+                    body.push("if(_hd(_wd,h)) return _d();".into());
+                }
+                for cond in white_other {
+                    body.push(format!("if ({}) return _d();", cond.to_js_expr()));
+                }
+                if !match_domains.is_empty() {
+                    let entries = match_domains
+                        .iter()
+                        .map(|d| format!("{}:1", js_string_literal(d)))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    body.push(format!("var _md={{{entries}}};"));
+                    body.push("if(_hd(_md,h)) return _m();".into());
+                }
+                for cond in match_other {
+                    body.push(format!("if ({}) return _m();", cond.to_js_expr()));
+                }
+                body.push("return _d();".into());
+                Ok(format!("return (function(){{ {} }})();", body.join(" ")))
             }
             OmegaProfile::PacProfile { .. } => Ok("return 'DIRECT';".into()),
         }

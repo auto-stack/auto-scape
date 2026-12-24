@@ -201,6 +201,8 @@ struct SyncSnapshot {
     loading_view: LoadingViewSyncRow,
     proxy_quick: ProxyQuickSyncRow,
     zero_omega: ZeroOmegaSyncRow,
+    zero_omega_extras: ZeroOmegaExtrasSyncRow,
+    omega_rules: Vec<OmegaRuleSyncRow>,
     tab_search: TabSearchSyncRow,
     tab_search_items: Vec<TabSearchItemSyncRow>,
 }
@@ -227,6 +229,28 @@ struct ZeroOmegaSyncRow {
     plugin_active: bool,
     active_profile: String,
     profile_count: i32,
+    popup_open: bool,
+    current_host: String,
+    current_route: String,
+    default_profile: String,
+    feedback: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZeroOmegaExtrasSyncRow {
+    has_rulelist: bool,
+    rulelist_summary: String,
+    rulelist_url: String,
+    test_result: String,
+    failure_web_host: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OmegaRuleSyncRow {
+    index: i32,
+    kind_label: String,
+    pattern: String,
+    target: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -492,6 +516,12 @@ pub struct AutoShellRuntime {
     pending_top_site_origin: Option<String>,
     pending_top_site_title: String,
     pending_top_site_url: String,
+    pending_omega_pattern: String,
+    pending_omega_cond_type: String,
+    pending_omega_test_url: String,
+    pending_omega_rulelist_url: String,
+    pending_omega_rulelist_input: String,
+    pending_omega_bak_input: String,
 }
 
 impl std::fmt::Debug for AutoShellRuntime {
@@ -1243,10 +1273,53 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             badge: host.proxy_badge(),
             endpoint_hint: host.proxy_configured_host_port(),
         },
-        zero_omega: ZeroOmegaSyncRow {
-            plugin_active: host.zero_omega_plugin_installed(),
-            active_profile: host.zero_omega().active_profile().to_string(),
-            profile_count: host.zero_omega().profile_count() as i32,
+        zero_omega: {
+            let (current_host, current_route) = host.omega_current_host_and_route();
+            ZeroOmegaSyncRow {
+                plugin_active: host.zero_omega_plugin_installed(),
+                active_profile: host.zero_omega().active_profile().to_string(),
+                profile_count: host.zero_omega().profile_count() as i32,
+                popup_open: host.omega_popup_open(),
+                current_host,
+                current_route,
+                default_profile: host.zero_omega().switch_default_profile("auto_switch"),
+                feedback: host.omega_feedback().to_string(),
+            }
+        },
+        zero_omega_extras: {
+            let (has_rulelist, rulelist_summary, rulelist_url) =
+                match host.zero_omega().rule_list_summary("gfwlist") {
+                    Some((total, white, src_url, _)) => (
+                        true,
+                        format!("已加载 {total} 条（含白名单 {white} 条）"),
+                        src_url,
+                    ),
+                    None => (false, "未导入规则集".to_string(), String::new()),
+                };
+            ZeroOmegaExtrasSyncRow {
+                has_rulelist,
+                rulelist_summary,
+                rulelist_url,
+                test_result: host.omega_test_result().to_string(),
+                failure_web_host: host.active_tab_failed_web_host().unwrap_or_default(),
+            }
+        },
+        omega_rules: if (show_settings && host.settings_section() == "proxy")
+            || host.omega_popup_open()
+        {
+            host.zero_omega()
+                .switch_rules("auto_switch")
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| OmegaRuleSyncRow {
+                    index: i as i32,
+                    kind_label: r.condition.condition_kind_label().to_string(),
+                    pattern: r.condition.condition_pattern().to_string(),
+                    target: r.profile_name,
+                })
+                .collect()
+        } else {
+            Vec::new()
         },
         settings_section: host.settings_section().to_string(),
     }
@@ -1323,6 +1396,12 @@ impl AutoShellRuntime {
             pending_top_site_origin: None,
             pending_top_site_title: String::new(),
             pending_top_site_url: String::new(),
+            pending_omega_pattern: String::new(),
+            pending_omega_cond_type: "HostWildcardCondition".to_string(),
+            pending_omega_test_url: String::new(),
+            pending_omega_rulelist_url: String::new(),
+            pending_omega_rulelist_input: String::new(),
+            pending_omega_bak_input: String::new(),
         })
     }
 
@@ -2038,8 +2117,43 @@ impl AutoShellRuntime {
                     AceStateValue::Bool(snap.zero_omega.plugin_active),
                     AceStateValue::Str(snap.zero_omega.active_profile.clone()),
                     AceStateValue::Int(snap.zero_omega.profile_count),
+                    AceStateValue::Bool(snap.zero_omega.popup_open),
+                    AceStateValue::Str(snap.zero_omega.current_host.clone()),
+                    AceStateValue::Str(snap.zero_omega.current_route.clone()),
+                    AceStateValue::Str(snap.zero_omega.default_profile.clone()),
+                    AceStateValue::Str(snap.zero_omega.feedback.clone()),
                 ],
             )?;
+        }
+
+        if prev.is_none_or(|p| p.zero_omega_extras != snap.zero_omega_extras) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncZeroOmegaExtras",
+                &[
+                    AceStateValue::Bool(snap.zero_omega_extras.has_rulelist),
+                    AceStateValue::Str(snap.zero_omega_extras.rulelist_summary.clone()),
+                    AceStateValue::Str(snap.zero_omega_extras.rulelist_url.clone()),
+                    AceStateValue::Str(snap.zero_omega_extras.test_result.clone()),
+                    AceStateValue::Str(snap.zero_omega_extras.failure_web_host.clone()),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.omega_rules != snap.omega_rules) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearOmegaRules")?;
+            for r in &snap.omega_rules {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushOmegaRule",
+                    &[
+                        AceStateValue::Int(r.index),
+                        AceStateValue::Str(r.kind_label.clone()),
+                        AceStateValue::Str(r.pattern.clone()),
+                        AceStateValue::Str(r.target.clone()),
+                    ],
+                )?;
+            }
         }
 
         if prev.is_none_or(|p| p.settings_section != snap.settings_section) {
@@ -2840,6 +2954,76 @@ impl AutoShellRuntime {
             "install_zero_omega" => host.install_builtin_zero_omega_plugin().map(|_| ()),
             "omega_select_profile" => host.zero_omega_activate_profile(arg).map(|_| ()),
             "omega_quick_add_host" => host.zero_omega_quick_add_active_host("proxy").map(|_| ()),
+            "toggle_omega_popup" => {
+                host.toggle_omega_popup();
+                Ok(())
+            }
+            "close_omega_popup" => {
+                host.close_omega_popup();
+                Ok(())
+            }
+            "omega_quick_add_and_retry" => host.zero_omega_quick_add_and_retry("proxy").map(|_| ()),
+            "omega_quick_add_target" => host.zero_omega_quick_add_and_retry(arg).map(|_| ()),
+            "omega_edit_rule_pattern" => {
+                self.pending_omega_pattern = arg.to_string();
+                Ok(())
+            }
+            "omega_select_cond_type" => {
+                self.pending_omega_cond_type = arg.to_string();
+                Ok(())
+            }
+            "omega_add_rule" => {
+                let res = host
+                    .zero_omega_add_switch_rule(
+                        &self.pending_omega_cond_type,
+                        &self.pending_omega_pattern,
+                        arg,
+                    )
+                    .map(|_| ());
+                if res.is_ok() {
+                    self.pending_omega_pattern.clear();
+                }
+                res
+            }
+            "omega_remove_rule" => host.zero_omega_remove_switch_rule(index).map(|_| ()),
+            "omega_toggle_rule_target" => host.zero_omega_toggle_switch_rule_target(index).map(|_| ()),
+            "omega_set_switch_default" => host.zero_omega_set_switch_default(arg),
+            "omega_edit_test_url" => {
+                self.pending_omega_test_url = arg.to_string();
+                Ok(())
+            }
+            "omega_run_test_url" => host.zero_omega_test_url(&self.pending_omega_test_url).map(|_| ()),
+            "omega_edit_rulelist_url" => {
+                self.pending_omega_rulelist_url = arg.to_string();
+                Ok(())
+            }
+            "omega_fetch_rulelist" => host
+                .zero_omega_fetch_rule_list_url(&self.pending_omega_rulelist_url, "proxy")
+                .map(|_| ()),
+            "omega_edit_rulelist_input" => {
+                self.pending_omega_rulelist_input = arg.to_string();
+                Ok(())
+            }
+            "omega_import_rulelist" => {
+                let res = host
+                    .zero_omega_import_rule_list(&self.pending_omega_rulelist_input, None, "proxy")
+                    .map(|_| ());
+                if res.is_ok() {
+                    self.pending_omega_rulelist_input.clear();
+                }
+                res
+            }
+            "omega_clear_rulelist" => host.zero_omega_clear_rule_list().map(|_| ()),
+            "omega_edit_bak_input" => {
+                self.pending_omega_bak_input = arg.to_string();
+                Ok(())
+            }
+            "omega_import_bak" => host.zero_omega_import_bak(&self.pending_omega_bak_input).map(|_| ()),
+            "omega_export_bak" => {
+                let custom = (!self.pending_omega_bak_input.trim().is_empty())
+                    .then_some(self.pending_omega_bak_input.as_str());
+                host.zero_omega_export_bak(custom).map(|_| ())
+            }
             "open_address" => host.navigate(arg),
             "hover_in" => {
                 host.hover_in(arg.to_string());

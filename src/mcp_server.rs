@@ -117,7 +117,7 @@ impl McpSession {
                 tool_def("window_manage", "Manage window fullscreen, InPrivate status, tab reorder/duplicate, and new-window launch args.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle_fullscreen","move_tab","duplicate_tab","new_window_args"]},"from":{"type":"integer"},"to":{"type":"integer"},"in_private":{"type":"boolean"},"url":{"type":"string"}}})),
                 tool_def("page_live_action", "Invoke live web-page loops: selection translate/clip+highlight/AutoLens capture, login prompt status/fill/dismiss, and redacted embedding provider status.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["selection_translate","selection_clip_highlight","selection_lens_capture","login_prompt_status","login_prompt_fill","login_prompt_dismiss","embedding_status"]},"selection_text":{"type":"string"},"page_url":{"type":"string"},"page_title":{"type":"string"}}})),
                 tool_def("proxy_manage", "Inspect, toggle, or configure built-in proxy policies including https->socks5 protocol mapping.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","toggle","set_enabled","set_direct","set_system","set_https_socks5","set_fixed"]},"enabled":{"type":"boolean"},"host_port":{"type":"string"},"scheme":{"type":"string","enum":["http","socks5"]}}})),
-                tool_def("zero_omega_manage", "Manage the ZeroOmega APE proxy plugin: profiles, switch rules, AutoProxy rule lists, URL match testing, and .bak import/export.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","install_plugin","revoke_plugin","activate_profile","upsert_fixed_profile","upsert_switch_rule","upsert_rule_list","quick_add_host","test_url","import_bak","export_bak"]},"profile":{"type":"string"},"host":{"type":"string"},"port":{"type":"integer"},"scheme":{"type":"string"},"https_only":{"type":"boolean"},"condition_type":{"type":"string"},"pattern":{"type":"string"},"target_profile":{"type":"string"},"rule_list":{"type":"string"},"url":{"type":"string"},"bak_json":{"type":"string"}}})),
+                tool_def("zero_omega_manage", "Manage the ZeroOmega APE proxy plugin: profiles, switch rules, AutoProxy rule lists, URL match testing, and .bak import/export.", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["status","install_plugin","revoke_plugin","activate_profile","upsert_fixed_profile","upsert_switch_rule","remove_switch_rule","set_switch_default","upsert_rule_list","quick_add_host","test_url","import_bak","export_bak"]},"profile":{"type":"string"},"host":{"type":"string"},"port":{"type":"integer"},"scheme":{"type":"string"},"https_only":{"type":"boolean"},"condition_type":{"type":"string"},"pattern":{"type":"string"},"target_profile":{"type":"string"},"rule_index":{"type":"integer"},"rule_list":{"type":"string"},"url":{"type":"string"},"bak_json":{"type":"string"}}})),
             ]
         })
     }
@@ -1412,6 +1412,18 @@ impl McpSession {
                                 }
                                 ctx.host.zero_omega_mut().upsert_profile(prof)?;
                                 Ok(json!({ "ok": true, "profile": sw_name }))
+                            }
+                            "remove_switch_rule" => {
+                                let sw_name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("auto_switch");
+                                let idx = args.get("rule_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let removed = ctx.host.zero_omega_mut().remove_switch_rule(sw_name, idx)?;
+                                Ok(json!({ "ok": true, "removed": removed }))
+                            }
+                            "set_switch_default" => {
+                                let sw_name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("auto_switch");
+                                let target = args.get("target_profile").and_then(|v| v.as_str()).unwrap_or("direct");
+                                ctx.host.zero_omega_mut().set_switch_default_profile(sw_name, target)?;
+                                Ok(json!({ "ok": true, "default_profile": target }))
                             }
                             "upsert_rule_list" => {
                                 let name = args.get("profile").and_then(|v| v.as_str()).unwrap_or("gfwlist").to_string();

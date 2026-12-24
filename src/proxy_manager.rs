@@ -22,7 +22,7 @@ pub const MAX_BYPASS_ENTRIES: usize = 64;
 pub const MAX_BYPASS_ENTRY_BYTES: usize = 128;
 pub const MAX_PAC_RULES: usize = 256;
 pub const MAX_PATTERN_BYTES: usize = 253;
-pub const MAX_PAC_SCRIPT_BYTES: usize = 512 * 1024;
+pub const MAX_PAC_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 /// PLAN-054: Verified working default proxy combination (global SOCKS5 `127.0.0.1:10808`).
 pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PROXY_PORT: u16 = 10808;

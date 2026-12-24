@@ -133,3 +133,11 @@ pub type TabSearchItem {
     active bool
     closed bool
 }
+
+// PLAN-063: ZeroOmega AutoSwitch rule row.
+pub type OmegaRuleItem {
+    index int
+    kind_label str
+    pattern str
+    target str
+}
