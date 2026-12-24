@@ -419,6 +419,53 @@ pub fn suggest_domain_pattern(raw: &str) -> String {
     format!("*.{stripped}")
 }
 
+/// PLAN-066: Collapses a failed subresource hostname to its registrable wildcard
+/// pattern matching Chrome ZeroOmega (e.g. `i.redd.it` -> `*.redd.it`,
+/// `styles.redditmedia.com` -> `*.redditmedia.com`, `a.b.co.uk` -> `*.b.co.uk`).
+pub fn suggest_registrable_pattern(raw: &str) -> String {
+    let base = suggest_domain_pattern(raw);
+    let Some(host) = base.strip_prefix("*.") else {
+        return base;
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return base;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let take_n = if matches!(
+        last_two.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "gov.uk"
+            | "com.cn"
+            | "net.cn"
+            | "org.cn"
+            | "gov.cn"
+            | "edu.cn"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "com.hk"
+            | "com.tw"
+            | "co.kr"
+            | "com.sg"
+            | "com.br"
+    ) {
+        3
+    } else {
+        2
+    };
+    if labels.len() <= take_n {
+        base
+    } else {
+        format!("*.{}", labels[labels.len() - take_n..].join("."))
+    }
+}
+
 pub fn build_condition(cond_type: &str, raw_pattern: &str) -> Result<OmegaCondition, String> {
     let trimmed = raw_pattern.trim();
     match cond_type.trim() {

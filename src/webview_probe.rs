@@ -534,6 +534,14 @@ pub enum WebViewOutcome {
         tab_id: usize,
         rect: Option<[f32; 4]>,
     },
+    /// PLAN-066: A subresource failed to load due to network/proxy/DNS/TLS error.
+    ResourceLoadFailed {
+        tab_id: usize,
+        generation: u64,
+        url: String,
+        host: String,
+        error_text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -727,6 +735,224 @@ impl TabNavState {
 }
 
 #[derive(Clone)]
+struct NetworkFailureReceivers {
+    req_sent: ICoreWebView2DevToolsProtocolEventReceiver,
+    req_sent_token: i64,
+    finished: ICoreWebView2DevToolsProtocolEventReceiver,
+    finished_token: i64,
+    failed: ICoreWebView2DevToolsProtocolEventReceiver,
+    failed_token: i64,
+}
+
+impl NetworkFailureReceivers {
+    fn detach(&self) {
+        let _ = unsafe { self.req_sent.remove_DevToolsProtocolEventReceived(self.req_sent_token) };
+        let _ = unsafe { self.finished.remove_DevToolsProtocolEventReceived(self.finished_token) };
+        let _ = unsafe { self.failed.remove_DevToolsProtocolEventReceived(self.failed_token) };
+    }
+}
+
+/// PLAN-066: Filters CDP `Network.loadingFailed` events to keep only real
+/// network/proxy/DNS/TLS failures worth surfacing for ZeroOmega AutoSwitch rules.
+pub fn should_track_failed_network_error(
+    canceled: bool,
+    blocked_reason: Option<&str>,
+    error_text: &str,
+) -> bool {
+    if canceled {
+        return false;
+    }
+    if blocked_reason.is_some_and(|r| !r.trim().is_empty()) {
+        return false;
+    }
+    let err = error_text.trim();
+    if err.is_empty() {
+        return false;
+    }
+    !matches!(
+        err,
+        "net::ERR_ABORTED"
+            | "net::ERR_BLOCKED_BY_CLIENT"
+            | "net::ERR_BLOCKED_BY_RESPONSE"
+            | "net::ERR_BLOCKED_BY_ORB"
+            | "net::ERR_BLOCKED_BY_CSP"
+            | "net::ERR_CACHE_MISS"
+            | "net::ERR_FILE_NOT_FOUND"
+    )
+}
+
+fn install_network_failure_tracker(
+    tab_id: usize,
+    webview: &ICoreWebView2,
+) -> Option<NetworkFailureReceivers> {
+    let ev_req = HSTRING::from("Network.requestWillBeSent");
+    let ev_fin = HSTRING::from("Network.loadingFinished");
+    let ev_fail = HSTRING::from("Network.loadingFailed");
+
+    let req_sent = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_req.as_ptr()))
+    }
+    .ok()?;
+    let finished = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_fin.as_ptr()))
+    }
+    .ok()?;
+    let failed = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_fail.as_ptr()))
+    }
+    .ok()?;
+
+    let inflight: std::rc::Rc<RefCell<HashMap<String, String>>> =
+        std::rc::Rc::new(RefCell::new(HashMap::new()));
+
+    let inflight_req = inflight.clone();
+    let req_handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw = PWSTR::null();
+        if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+            return Ok(());
+        }
+        let json_str = take_pwstr(raw);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let (Some(id), Some(url)) = (
+                v.get("requestId").and_then(|x| x.as_str()),
+                v.get("request")
+                    .and_then(|r| r.get("url"))
+                    .and_then(|x| x.as_str()),
+            ) {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let mut map = inflight_req.borrow_mut();
+                    if map.len() >= 512 {
+                        map.clear();
+                    }
+                    map.insert(id.to_string(), url.to_string());
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut req_sent_token = 0i64;
+    if unsafe { req_sent.add_DevToolsProtocolEventReceived(&req_handler, &mut req_sent_token) }
+        .is_err()
+    {
+        return None;
+    }
+
+    let inflight_fin = inflight.clone();
+    let fin_handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw = PWSTR::null();
+        if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+            return Ok(());
+        }
+        let json_str = take_pwstr(raw);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
+            if let Some(id) = v.get("requestId").and_then(|x| x.as_str()) {
+                inflight_fin.borrow_mut().remove(id);
+            }
+        }
+        Ok(())
+    }));
+    let mut finished_token = 0i64;
+    if unsafe { finished.add_DevToolsProtocolEventReceived(&fin_handler, &mut finished_token) }
+        .is_err()
+    {
+        let _ = unsafe { req_sent.remove_DevToolsProtocolEventReceived(req_sent_token) };
+        return None;
+    }
+
+    let inflight_fail = inflight;
+    let fail_handler =
+        DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+                return Ok(());
+            }
+            let json_str = take_pwstr(raw);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                return Ok(());
+            };
+            let Some(id) = v.get("requestId").and_then(|x| x.as_str()) else {
+                return Ok(());
+            };
+            let Some(url) = inflight_fail.borrow_mut().remove(id) else {
+                return Ok(());
+            };
+            let canceled = v.get("canceled").and_then(|x| x.as_bool()).unwrap_or(false);
+            let blocked_reason = v.get("blockedReason").and_then(|x| x.as_str());
+            let error_text = v
+                .get("errorText")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !should_track_failed_network_error(canceled, blocked_reason, &error_text) {
+                return Ok(());
+            }
+            let host = crate::zero_omega::extract_url_host(&url);
+            if host.is_empty()
+                || matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
+            {
+                return Ok(());
+            }
+            with_probe(|state| {
+                let Some(tab) = state.tabs.get(&tab_id) else {
+                    return;
+                };
+                if tab.closed {
+                    return;
+                }
+                let generation = tab.generation;
+                state.report.callbacks.push(json!({
+                    "event": "ResourceLoadFailed",
+                    "tab_id": tab_id,
+                    "generation": generation,
+                    "url": url,
+                    "host": host,
+                    "error_text": error_text,
+                }));
+                state.outcomes.push_back(WebViewOutcome::ResourceLoadFailed {
+                    tab_id,
+                    generation,
+                    url,
+                    host,
+                    error_text,
+                });
+                auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+            });
+            Ok(())
+        }));
+    let mut failed_token = 0i64;
+    if unsafe { failed.add_DevToolsProtocolEventReceived(&fail_handler, &mut failed_token) }
+        .is_err()
+    {
+        let _ = unsafe { req_sent.remove_DevToolsProtocolEventReceived(req_sent_token) };
+        let _ = unsafe { finished.remove_DevToolsProtocolEventReceived(finished_token) };
+        return None;
+    }
+
+    send_cdp_fire_and_forget(
+        webview,
+        "Network.enable",
+        r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0}"#,
+    );
+    Some(NetworkFailureReceivers {
+        req_sent,
+        req_sent_token,
+        finished,
+        finished_token,
+        failed,
+        failed_token,
+    })
+}
+
+#[derive(Clone)]
 struct TabComHandle {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
@@ -734,6 +960,7 @@ struct TabComHandle {
     applied_filters: Vec<(String, i32)>,
     screencast_receiver: Option<ICoreWebView2DevToolsProtocolEventReceiver>,
     screencast_token: i64,
+    net_receivers: Option<NetworkFailureReceivers>,
 }
 
 #[derive(Clone)]
@@ -990,6 +1217,7 @@ struct PopupWindowHandle {
     hwnd: HWND,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
+    net_receivers: Option<NetworkFailureReceivers>,
 }
 
 /// PLAN-065: Classification of `ICoreWebView2::NewWindowRequested`.
@@ -2189,6 +2417,9 @@ unsafe extern "system" fn popup_wnd_proc(
             let removed = with_probe(|state| state.popup_windows.remove(&(hwnd.0 as isize)))
                 .flatten();
             if let Some(mut handle) = removed {
+                if let Some(net) = handle.net_receivers.take() {
+                    net.detach();
+                }
                 if let Some(wv) = handle.webview.take() {
                     let _ = wv.Stop();
                 }
@@ -2866,6 +3097,8 @@ fn attach_ready_controller(
         }
     }
 
+    let net_receivers = install_network_failure_tracker(tab_id, &webview);
+
     let already_audited = with_probe(|state| {
         state.last_controller_closed_at = None;
         state.last_dark_mode = Some(dark);
@@ -2884,6 +3117,7 @@ fn attach_ready_controller(
                 applied_filters,
                 screencast_receiver,
                 screencast_token,
+                net_receivers,
             },
         );
         audited
@@ -3919,6 +4153,7 @@ unsafe fn configure_security_and_handlers(
                                 hwnd: popup_hwnd,
                                 controller: None,
                                 webview: None,
+                                net_receivers: None,
                             },
                         );
                         state.report.callbacks.push(json!({
@@ -4066,6 +4301,7 @@ unsafe fn configure_security_and_handlers(
                                 &mut tok,
                             );
 
+                            let net_receivers = install_network_failure_tracker(tab_id, &wv);
                             let mut rc = RECT::default();
                             if GetClientRect(popup_hwnd, &mut rc).is_ok() {
                                 let _ = ctrl.SetBounds(rc);
@@ -4077,6 +4313,7 @@ unsafe fn configure_security_and_handlers(
                                 {
                                     entry.controller = Some(ctrl.clone());
                                     entry.webview = Some(wv.clone());
+                                    entry.net_receivers = net_receivers;
                                 }
                             });
                             let _ = ShowWindow(popup_hwnd, SW_SHOW);
@@ -6291,6 +6528,9 @@ pub fn sync_on_ui_thread(
                 let _ = unsafe { wv.Stop() };
             }
             DeferredComAction::CloseTab(com) => {
+                if let Some(net) = &com.net_receivers {
+                    net.detach();
+                }
                 if let Some(receiver) = &com.screencast_receiver {
                     let _ = unsafe {
                         receiver.remove_DevToolsProtocolEventReceived(com.screencast_token)
@@ -6304,6 +6544,9 @@ pub fn sync_on_ui_thread(
             }
             DeferredComAction::ClosePopups(popups) => {
                 for mut p in popups {
+                    if let Some(net) = p.net_receivers.take() {
+                        net.detach();
+                    }
                     if let Some(wv) = p.webview.take() {
                         let _ = unsafe { wv.Stop() };
                     }
@@ -6907,6 +7150,9 @@ pub fn close_all_on_ui_thread() {
     };
     permissions::deny_all(pending_permissions, "window_close");
     for mut p in popups {
+        if let Some(net) = p.net_receivers.take() {
+            net.detach();
+        }
         if let Some(wv) = p.webview.take() {
             let _ = unsafe { wv.Stop() };
         }
@@ -6929,6 +7175,9 @@ pub fn close_all_on_ui_thread() {
         let _ = unsafe { sp.controller.Close() };
     }
     for (_, com) in coms {
+        if let Some(net) = &com.net_receivers {
+            net.detach();
+        }
         if let Some(receiver) = &com.screencast_receiver {
             let _ = unsafe { receiver.remove_DevToolsProtocolEventReceived(com.screencast_token) };
         }

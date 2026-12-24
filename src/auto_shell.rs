@@ -203,6 +203,8 @@ struct SyncSnapshot {
     zero_omega: ZeroOmegaSyncRow,
     zero_omega_extras: ZeroOmegaExtrasSyncRow,
     omega_rules: Vec<OmegaRuleSyncRow>,
+    zero_omega_failed: ZeroOmegaFailedSyncRow,
+    omega_failed_items: Vec<OmegaFailedDomainSyncRow>,
     tab_search: TabSearchSyncRow,
     tab_search_items: Vec<TabSearchItemSyncRow>,
 }
@@ -251,6 +253,21 @@ struct OmegaRuleSyncRow {
     kind_label: String,
     pattern: String,
     target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ZeroOmegaFailedSyncRow {
+    failed_view: bool,
+    domain_count: i32,
+    total_count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OmegaFailedDomainSyncRow {
+    pattern: String,
+    count: i32,
+    last_error: String,
+    selected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1321,6 +1338,26 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
+        zero_omega_failed: ZeroOmegaFailedSyncRow {
+            failed_view: host.omega_popup_failed_view(),
+            domain_count: host.active_tab_failed_domain_count() as i32,
+            total_count: host.active_tab_failed_resource_total() as i32,
+        },
+        omega_failed_items: if host.omega_popup_open()
+            || (host.active_tab_failed_domain_count() > 0 && host.omega_popup_failed_view())
+        {
+            host.active_tab_failed_resources()
+                .into_iter()
+                .map(|i| OmegaFailedDomainSyncRow {
+                    pattern: i.pattern,
+                    count: i.count as i32,
+                    last_error: i.last_error,
+                    selected: i.selected,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         settings_section: host.settings_section().to_string(),
     }
 }
@@ -2151,6 +2188,35 @@ impl AutoShellRuntime {
                         AceStateValue::Str(r.kind_label.clone()),
                         AceStateValue::Str(r.pattern.clone()),
                         AceStateValue::Str(r.target.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.zero_omega_failed != snap.zero_omega_failed) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncZeroOmegaFailed",
+                &[
+                    AceStateValue::Bool(snap.zero_omega_failed.failed_view),
+                    AceStateValue::Int(snap.zero_omega_failed.domain_count),
+                    AceStateValue::Int(snap.zero_omega_failed.total_count),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.omega_failed_items != snap.omega_failed_items) {
+            self.engine
+                .dispatch(SHELL_INSTANCE_ID, "ClearOmegaFailedItems")?;
+            for item in &snap.omega_failed_items {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushOmegaFailedItem",
+                    &[
+                        AceStateValue::Str(item.pattern.clone()),
+                        AceStateValue::Int(item.count),
+                        AceStateValue::Str(item.last_error.clone()),
+                        AceStateValue::Bool(item.selected),
                     ],
                 )?;
             }
@@ -3023,6 +3089,25 @@ impl AutoShellRuntime {
                 let custom = (!self.pending_omega_bak_input.trim().is_empty())
                     .then_some(self.pending_omega_bak_input.as_str());
                 host.zero_omega_export_bak(custom).map(|_| ())
+            }
+            "open_omega_failed_view" => {
+                host.open_omega_failed_view();
+                Ok(())
+            }
+            "close_omega_failed_view" => {
+                host.close_omega_failed_view();
+                Ok(())
+            }
+            "omega_toggle_failed_domain" => {
+                host.toggle_failed_resource_selected(arg);
+                Ok(())
+            }
+            "omega_add_selected_failed" => host
+                .zero_omega_add_selected_failed_resources(arg)
+                .map(|_| ()),
+            "omega_clear_failed" => {
+                host.clear_active_tab_failed_resources();
+                Ok(())
             }
             "open_address" => host.navigate(arg),
             "hover_in" => {

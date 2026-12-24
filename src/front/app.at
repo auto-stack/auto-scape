@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem, TabSearchItem, OmegaRuleItem
+use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem, TabSearchItem, OmegaRuleItem, OmegaFailedDomainItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -271,7 +271,15 @@ widget App {
         SyncZeroOmega(bool, str, int, bool, str, str, str, str),
         SyncZeroOmegaExtras(bool, str, str, str, str),
         ClearOmegaRules,
-        PushOmegaRule(int, str, str, str)
+        PushOmegaRule(int, str, str, str),
+        OpenOmegaFailedView,
+        CloseOmegaFailedView,
+        OmegaToggleFailedDomain(str),
+        OmegaAddSelectedFailed(str),
+        OmegaClearFailed,
+        SyncZeroOmegaFailed(bool, int, int),
+        ClearOmegaFailedItems,
+        PushOmegaFailedItem(str, int, str, bool)
     }
 
     bind {
@@ -500,6 +508,10 @@ widget App {
         var omega_rule_pattern str = ""
         var omega_rule_cond_type str = "HostWildcardCondition"
         var omega_rules List<OmegaRuleItem> = []
+        var omega_popup_failed_view bool = false
+        var omega_failed_domains int = 0
+        var omega_failed_total int = 0
+        var omega_failed_items List<OmegaFailedDomainItem> = []
         var failure_web_host str = ""
         var tab_search_open bool = false
         var tab_search_query str = ""
@@ -1661,6 +1673,9 @@ widget App {
                     }
                     button .shield_badge { onclick: .TogglePrivacyShield, style: "h-5 px-1.5 rounded bg-transparent text-xs text-primary hover:bg-accent" }
                     button .proxy_badge { onclick: .ToggleOmegaPopup, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
+                    if .omega_failed_total > 0 {
+                        button f"⚠ ${.omega_failed_total}" { onclick: .OpenOmegaFailedView, style: "h-5 px-1.5 rounded bg-secondary text-xs font-semibold text-amber-600 hover:bg-accent" }
+                    }
                     if .proxy_enabled {
                         button "关代理" { onclick: .ToggleProxyEnabled, style: "h-5 px-1 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                     } else {
@@ -1794,69 +1809,104 @@ widget App {
             }
             if .omega_popup_open {
                 col (style: "absolute bottom-8 right-2 w-[360px] p-2.5 gap-2 rounded-lg border bg-popover text-popover-foreground shadow-lg z-50") {
-                    row (style: "items-center gap-1.5") {
-                        text "ZeroOmega 代理分流" { style: "text-sm font-medium" }
-                        text .omega_active_profile { style: "ml-auto text-xs text-primary" }
-                        button "关闭" { onclick: .CloseOmegaPopup, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
-                    }
-                    if .omega_current_host != "" {
-                        col (style: "p-2 gap-1 rounded border bg-background") {
-                            text f"当前站点: ${.omega_current_host}" { style: "font-mono text-xs font-medium text-foreground" }
-                            text f"当前路由: ${.omega_current_route}" { style: "text-xs text-muted-foreground" }
-                            row (style: "gap-1.5") {
-                                button "走代理并刷新" { onclick: .OmegaQuickAddTarget("proxy"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                                button "直连并刷新" { onclick: .OmegaQuickAddTarget("direct"), style: "h-6 px-2 rounded bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                    if .omega_popup_failed_view {
+                        row (style: "items-center gap-1.5") {
+                            text "失败资源域名 → AutoSwitch" { style: "text-sm font-medium" }
+                            button "← 返回" { onclick: .CloseOmegaFailedView, style: "ml-auto h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                            button "关闭" { onclick: .CloseOmegaPopup, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                        }
+                        text "以下域名在本页加载资源失败，勾选后一键加入代理并刷新：" { style: "text-xs text-muted-foreground" }
+                        if .omega_failed_items.len() == 0 {
+                            text "当前页签暂无失败资源" { style: "text-xs text-muted-foreground" }
+                        }
+                        for item in .omega_failed_items {
+                            row (style: "w-full items-center gap-1.5 px-2 py-1 rounded border bg-background") {
+                                if item.selected {
+                                    button "☑" { onclick: .OmegaToggleFailedDomain(item.pattern), style: "h-6 w-6 p-0 rounded bg-transparent text-xs text-primary hover:bg-accent" }
+                                } else {
+                                    button "☐" { onclick: .OmegaToggleFailedDomain(item.pattern), style: "h-6 w-6 p-0 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                                }
+                                text f"[${item.count}]" { style: "text-xs font-semibold text-amber-600" }
+                                text item.pattern { style: "flex-1 font-mono text-xs text-foreground truncate" }
+                                text item.last_error { style: "text-xs text-muted-foreground truncate" }
                             }
                         }
-                    }
-                    row (style: "gap-1 flex-wrap") {
-                        if .omega_active_profile == "direct" {
-                            button "直连" { onclick: .OmegaSelectProfile("direct"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                        } else {
-                            button "直连" { onclick: .OmegaSelectProfile("direct"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                        if .omega_feedback != "" {
+                            text .omega_feedback { style: "text-xs text-primary" }
                         }
-                        if .omega_active_profile == "system" {
-                            button "系统" { onclick: .OmegaSelectProfile("system"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                        } else {
-                            button "系统" { onclick: .OmegaSelectProfile("system"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                        row (style: "pt-1 border-t items-center gap-1.5") {
+                            button "选中加入代理并刷新" { onclick: .OmegaAddSelectedFailed("proxy"), style: "h-7 px-2.5 rounded bg-primary text-primary-foreground text-xs" }
+                            button "选中走直连" { onclick: .OmegaAddSelectedFailed("direct"), style: "h-7 px-2 rounded bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                            button "清空" { onclick: .OmegaClearFailed, style: "ml-auto h-7 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                         }
-                        if .omega_active_profile == "proxy" {
-                            button "全局代理" { onclick: .OmegaSelectProfile("proxy"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                        } else {
-                            button "全局代理" { onclick: .OmegaSelectProfile("proxy"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                    } else {
+                        row (style: "items-center gap-1.5") {
+                            text "ZeroOmega 代理分流" { style: "text-sm font-medium" }
+                            text .omega_active_profile { style: "ml-auto text-xs text-primary" }
+                            button "关闭" { onclick: .CloseOmegaPopup, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                         }
-                        if .omega_active_profile == "auto_switch" {
-                            button "自动分流" { onclick: .OmegaSelectProfile("auto_switch"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                        } else {
-                            button "自动分流" { onclick: .OmegaSelectProfile("auto_switch"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                        if .omega_failed_domains > 0 {
+                            button f"⚠ ${.omega_failed_domains} 个失败域名 (${.omega_failed_total} 个失败资源) — 点击加入代理 ›" { onclick: .OpenOmegaFailedView, style: "w-full px-2 py-1.5 rounded border bg-secondary text-xs font-medium text-left text-amber-600 hover:bg-accent" }
                         }
-                        if .omega_has_rulelist {
-                            if .omega_active_profile == "gfwlist" {
-                                button "GFWList" { onclick: .OmegaSelectProfile("gfwlist"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                        if .omega_current_host != "" {
+                            col (style: "p-2 gap-1 rounded border bg-background") {
+                                text f"当前站点: ${.omega_current_host}" { style: "font-mono text-xs font-medium text-foreground" }
+                                text f"当前路由: ${.omega_current_route}" { style: "text-xs text-muted-foreground" }
+                                row (style: "gap-1.5") {
+                                    button "走代理并刷新" { onclick: .OmegaQuickAddTarget("proxy"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                    button "直连并刷新" { onclick: .OmegaQuickAddTarget("direct"), style: "h-6 px-2 rounded bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                                }
+                            }
+                        }
+                        row (style: "gap-1 flex-wrap") {
+                            if .omega_active_profile == "direct" {
+                                button "直连" { onclick: .OmegaSelectProfile("direct"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
                             } else {
-                                button "GFWList" { onclick: .OmegaSelectProfile("gfwlist"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                                button "直连" { onclick: .OmegaSelectProfile("direct"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                            }
+                            if .omega_active_profile == "system" {
+                                button "系统" { onclick: .OmegaSelectProfile("system"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                            } else {
+                                button "系统" { onclick: .OmegaSelectProfile("system"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                            }
+                            if .omega_active_profile == "proxy" {
+                                button "全局代理" { onclick: .OmegaSelectProfile("proxy"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                            } else {
+                                button "全局代理" { onclick: .OmegaSelectProfile("proxy"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                            }
+                            if .omega_active_profile == "auto_switch" {
+                                button "自动分流" { onclick: .OmegaSelectProfile("auto_switch"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                            } else {
+                                button "自动分流" { onclick: .OmegaSelectProfile("auto_switch"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                            }
+                            if .omega_has_rulelist {
+                                if .omega_active_profile == "gfwlist" {
+                                    button "GFWList" { onclick: .OmegaSelectProfile("gfwlist"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                } else {
+                                    button "GFWList" { onclick: .OmegaSelectProfile("gfwlist"), style: "h-6 px-2 rounded bg-transparent border text-xs hover:bg-accent" }
+                                }
                             }
                         }
-                    }
-                    row (style: "gap-1 items-center") {
-                        input {
-                            value: .omega_rule_pattern
-                            placeholder: "添加域名如 *.reddit.com"
-                            oninput: .EditOmegaRulePattern
-                            style: "flex-1 h-7 px-2 rounded border bg-background text-xs text-foreground"
+                        row (style: "gap-1 items-center") {
+                            input {
+                                value: .omega_rule_pattern
+                                placeholder: "添加域名如 *.reddit.com"
+                                oninput: .EditOmegaRulePattern
+                                style: "flex-1 h-7 px-2 rounded border bg-background text-xs text-foreground"
+                            }
+                            button "加入代理" { onclick: .OmegaAddRule("proxy"), style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
                         }
-                        button "加入代理" { onclick: .OmegaAddRule("proxy"), style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                    }
-                    if .omega_feedback != "" {
-                        text .omega_feedback { style: "text-xs text-primary" }
-                    }
-                    row (style: "pt-1 border-t items-center gap-1.5") {
-                        if .proxy_enabled {
-                            button "关闭代理" { onclick: .ToggleProxyEnabled, style: "h-6 px-2 rounded bg-transparent border text-xs text-destructive hover:bg-destructive/10" }
-                        } else {
-                            button "开启代理" { onclick: .ToggleProxyEnabled, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                        if .omega_feedback != "" {
+                            text .omega_feedback { style: "text-xs text-primary" }
                         }
-                        button "管理规则与备份…" { onclick: .OpenProxyPanel, style: "ml-auto h-6 px-2 rounded bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                        row (style: "pt-1 border-t items-center gap-1.5") {
+                            if .proxy_enabled {
+                                button "关闭代理" { onclick: .ToggleProxyEnabled, style: "h-6 px-2 rounded bg-transparent border text-xs text-destructive hover:bg-destructive/10" }
+                            } else {
+                                button "开启代理" { onclick: .ToggleProxyEnabled, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                            }
+                            button "管理规则与备份…" { onclick: .OpenProxyPanel, style: "ml-auto h-6 px-2 rounded bg-secondary text-secondary-foreground border text-xs hover:bg-accent" }
+                        }
                     }
                 }
             }
@@ -3370,6 +3420,44 @@ widget App {
                 kind_label: kind_label,
                 pattern: pattern,
                 target: target
+            })
+        }
+        .OpenOmegaFailedView -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_omega_failed_view"
+        }
+        .CloseOmegaFailedView -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_omega_failed_view"
+        }
+        .OmegaToggleFailedDomain(pattern str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "omega_toggle_failed_domain"
+            .cmd_arg = pattern
+        }
+        .OmegaAddSelectedFailed(target str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "omega_add_selected_failed"
+            .cmd_arg = target
+        }
+        .OmegaClearFailed -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "omega_clear_failed"
+        }
+        .SyncZeroOmegaFailed(failed_view bool, domain_count int, total_count int) -> {
+            .omega_popup_failed_view = failed_view
+            .omega_failed_domains = domain_count
+            .omega_failed_total = total_count
+        }
+        .ClearOmegaFailedItems -> {
+            .omega_failed_items = []
+        }
+        .PushOmegaFailedItem(pattern str, count int, last_error str, selected bool) -> {
+            .omega_failed_items.push(OmegaFailedDomainItem {
+                pattern: pattern,
+                count: count,
+                last_error: last_error,
+                selected: selected
             })
         }
     }

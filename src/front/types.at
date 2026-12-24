@@ -141,3 +141,11 @@ pub type OmegaRuleItem {
     pattern str
     target str
 }
+
+// PLAN-066: ZeroOmega failed subresource domain row.
+pub type OmegaFailedDomainItem {
+    pattern str
+    count int
+    last_error str
+    selected bool
+}

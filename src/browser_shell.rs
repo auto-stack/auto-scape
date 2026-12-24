@@ -663,6 +663,16 @@ pub struct NavFailure {
     pub is_crash: bool,
 }
 
+/// PLAN-066: Aggregated failed subresource domain for ZeroOmega AutoSwitch quick-add.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedResourceDomain {
+    pub pattern: String,
+    pub sample_host: String,
+    pub count: usize,
+    pub last_error: String,
+    pub selected: bool,
+}
+
 /// 一个页签（轻量元数据；与实际驻留会话分离）。
 pub struct ShellTab {
     pub id: usize,
@@ -672,6 +682,8 @@ pub struct ShellTab {
     pub pending: Option<PendingNav>,
     pub failure: Option<NavFailure>,
     pub nav_generation: u64,
+    /// PLAN-066: Failed subresource domains captured for the current navigation.
+    pub failed_resources: std::collections::BTreeMap<String, FailedResourceDomain>,
     /// PLAN-013：惰性恢复目标（后台页签首次选中时才装载）。
     pub deferred_restore: Option<crate::session_store::SavedTab>,
     /// PLAN-013：WebView2 渲染进程或共享浏览器进程故障标记。
@@ -706,6 +718,7 @@ impl ShellTab {
             pending: None,
             failure: None,
             nav_generation: 0,
+            failed_resources: std::collections::BTreeMap::new(),
             deferred_restore: None,
             webview_crashed: false,
             webview_env_gen: 0,
@@ -1040,6 +1053,8 @@ pub struct AutoscapeHost {
     zero_omega: crate::zero_omega::OmegaStore,
     /// PLAN-063：ZeroOmega 快捷浮层、状态反馈、URL 测试结果与最近浏览网页追踪。
     omega_popup_open: bool,
+    /// PLAN-066：快捷浮层是否处于「失败资源域名」批量加规则视图。
+    omega_popup_failed_view: bool,
     omega_feedback: String,
     omega_test_result: String,
     last_web_url: Option<String>,
@@ -1393,6 +1408,7 @@ impl AutoscapeHost {
             proxy_manager,
             zero_omega,
             omega_popup_open: false,
+            omega_popup_failed_view: false,
             omega_feedback: String::new(),
             omega_test_result: String::new(),
             last_web_url: None,
@@ -3843,6 +3859,149 @@ impl AutoscapeHost {
 
     pub fn close_omega_popup(&mut self) {
         self.omega_popup_open = false;
+        self.omega_popup_failed_view = false;
+    }
+
+    pub fn omega_popup_failed_view(&self) -> bool {
+        self.omega_popup_failed_view
+    }
+
+    pub fn open_omega_failed_view(&mut self) {
+        self.vault_panel_open = false;
+        self.clipper_panel_open = false;
+        self.omega_popup_open = true;
+        self.omega_popup_failed_view = true;
+    }
+
+    pub fn close_omega_failed_view(&mut self) {
+        self.omega_popup_failed_view = false;
+    }
+
+    pub fn active_tab_failed_resources(&self) -> Vec<FailedResourceDomain> {
+        let mut items: Vec<FailedResourceDomain> = self
+            .active_tab()
+            .failed_resources
+            .values()
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.pattern.cmp(&b.pattern)));
+        items
+    }
+
+    pub fn active_tab_failed_resource_total(&self) -> usize {
+        self.active_tab()
+            .failed_resources
+            .values()
+            .map(|i| i.count)
+            .sum()
+    }
+
+    pub fn active_tab_failed_domain_count(&self) -> usize {
+        self.active_tab().failed_resources.len()
+    }
+
+    pub fn toggle_failed_resource_selected(&mut self, pattern: &str) {
+        if let Some(entry) = self.tabs[self.active].failed_resources.get_mut(pattern) {
+            entry.selected = !entry.selected;
+        }
+    }
+
+    pub fn clear_active_tab_failed_resources(&mut self) {
+        self.tabs[self.active].failed_resources.clear();
+        self.omega_popup_failed_view = false;
+    }
+
+    fn record_tab_failed_resource(
+        &mut self,
+        tab_id: usize,
+        generation: u64,
+        host: &str,
+        error_text: &str,
+    ) {
+        let clean_host = host.trim().to_ascii_lowercase();
+        if clean_host.is_empty()
+            || matches!(
+                clean_host.as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            )
+        {
+            return;
+        }
+        let pattern = crate::zero_omega::suggest_registrable_pattern(&clean_host);
+        if pattern.is_empty() {
+            return;
+        }
+        let default_selected = self
+            .zero_omega
+            .resolve_url(
+                self.zero_omega.active_profile(),
+                &format!("https://{clean_host}/"),
+            )
+            .map(|m| m.proxy_directive == "DIRECT" || m.proxy_directive == "SYSTEM")
+            .unwrap_or(true);
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.nav_generation != generation {
+            return;
+        }
+        if let Some(entry) = tab.failed_resources.get_mut(&pattern) {
+            entry.count = entry.count.saturating_add(1);
+            if !error_text.trim().is_empty() {
+                entry.last_error = error_text.trim().to_string();
+            }
+        } else if tab.failed_resources.len() < 64 {
+            tab.failed_resources.insert(
+                pattern.clone(),
+                FailedResourceDomain {
+                    pattern,
+                    sample_host: clean_host,
+                    count: 1,
+                    last_error: error_text.trim().to_string(),
+                    selected: default_selected,
+                },
+            );
+        }
+    }
+
+    pub fn zero_omega_add_selected_failed_resources(
+        &mut self,
+        target_profile: &str,
+    ) -> Result<usize, String> {
+        let selected: Vec<String> = self
+            .active_tab()
+            .failed_resources
+            .values()
+            .filter(|i| i.selected)
+            .map(|i| i.pattern.clone())
+            .collect();
+        if selected.is_empty() {
+            let msg = "请先勾选至少一个失败域名".to_string();
+            self.omega_feedback = msg.clone();
+            return Err(msg);
+        }
+        for pat in &selected {
+            self.zero_omega.add_switch_rule(
+                "auto_switch",
+                crate::zero_omega::OmegaCondition::HostWildcardCondition {
+                    pattern: pat.clone(),
+                },
+                target_profile,
+            )?;
+        }
+        let added = selected.len();
+        let _ = self.zero_omega_activate_profile("auto_switch")?;
+        self.tabs[self.active].failed_resources.clear();
+        self.omega_popup_failed_view = false;
+        self.omega_popup_open = false;
+        if self.active_tab().failure.is_some() {
+            let _ = self.retry_failed();
+        } else if Self::tab_web_url(self.active_tab()).is_some() {
+            let _ = self.refresh();
+        }
+        self.omega_feedback =
+            format!("已将 {added} 个失败域名加入 AutoSwitch → {target_profile} 并刷新");
+        Ok(added)
     }
 
     pub fn omega_feedback(&self) -> &str {
@@ -6075,6 +6234,7 @@ impl AutoscapeHost {
             });
         }
         self.tabs[self.active].failure = None;
+        self.tabs[self.active].failed_resources.clear();
         self.tabs[self.active].deferred_restore = None;
         self.tabs[self.active].webview_crashed = false;
         // 目录预览与导航互斥：任何新导航离开目录索引（含重开同页）。
@@ -8614,6 +8774,10 @@ impl AutoscapeHost {
                     if fresh {
                         self.tabs[index].pending.take();
                         self.record_last_web_url(&url);
+                        if Self::is_http_web_url(&url) {
+                            let failed_host = crate::zero_omega::extract_url_host(&url);
+                            self.record_tab_failed_resource(tab_id, generation, &failed_host, &message);
+                        }
                         self.tabs[index].failure = Some(NavFailure {
                             address: url.clone(),
                             message: message.clone(),
@@ -8781,6 +8945,15 @@ impl AutoscapeHost {
                 }
                 crate::webview_probe::WebViewOutcome::FocusAddressBarRequested => {
                     self.request_address_focus();
+                }
+                crate::webview_probe::WebViewOutcome::ResourceLoadFailed {
+                    tab_id,
+                    generation,
+                    url: _,
+                    host,
+                    error_text,
+                } => {
+                    self.record_tab_failed_resource(tab_id, generation, &host, &error_text);
                 }
                 crate::webview_probe::WebViewOutcome::OpenNewTab { opener_tab_id, url } => {
                     if self.tabs.iter().any(|t| t.id == opener_tab_id) {
@@ -9214,6 +9387,7 @@ impl AutoscapeHost {
             | crate::webview_probe::WebViewOutcome::Committed { .. }
             | crate::webview_probe::WebViewOutcome::StateUpdated { .. }
             | crate::webview_probe::WebViewOutcome::Failed { .. }
+            | crate::webview_probe::WebViewOutcome::ResourceLoadFailed { .. }
             | crate::webview_probe::WebViewOutcome::AutoDownHandoff { .. }) => {
                 self.handle_webview_outcome(other);
             }
@@ -10016,6 +10190,7 @@ impl AutoscapeHost {
         self.settings_section = normalized.to_string();
         self.close_menu();
         self.omega_popup_open = false;
+        self.omega_popup_failed_view = false;
         self.devtools_panel_open = false;
         match normalized {
             "proxy" => {
