@@ -67,9 +67,9 @@ use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_T
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HFONT,
-    HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    InvalidateRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL,
+    HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -1204,12 +1204,13 @@ fn menu_popup_needs_update(
     prev: Option<(bool, (i32, i32, i32, i32), bool)>,
     next_rect: (i32, i32, i32, i32),
     dark: bool,
+    host_raised: bool,
 ) -> (bool, bool) {
     let Some((prev_visible, prev_rect, prev_dark)) = prev else {
         return (true, true);
     };
-    let needs_pos = !prev_visible || prev_rect != next_rect;
-    let needs_repaint = needs_pos || prev_dark != dark;
+    let needs_pos = !prev_visible || prev_rect != next_rect || host_raised;
+    let needs_repaint = !prev_visible || prev_rect != next_rect || prev_dark != dark;
     (needs_pos, needs_repaint)
 }
 
@@ -1521,6 +1522,13 @@ fn web_error_name(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> &'static str {
 static FRAMELESS_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 static FRAMELESS_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static FRAMELESS_DRAG_LEFT_DIP_BITS: AtomicU32 = AtomicU32::new(0);
+static WINDOW_ICON_HOST_HWND: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_ICON_BIG: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_ICON_SMALL: AtomicIsize = AtomicIsize::new(0);
+
+fn should_apply_window_icon(applied_hwnd: isize, target_hwnd: isize) -> bool {
+    target_hwnd != 0 && applied_hwnd != target_hwnd
+}
 const TAB_STRIP_HEIGHT_DIP: f64 = 40.0;
 const WINDOW_CONTROLS_WIDTH_DIP: f64 = 118.0;
 
@@ -1686,6 +1694,10 @@ fn create_hicon_from_ico(ico: &[u8], desired_px: i32) -> *mut core::ffi::c_void 
 }
 
 fn apply_window_icon(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if !should_apply_window_icon(WINDOW_ICON_HOST_HWND.load(Ordering::Acquire), raw) {
+        return;
+    }
     extern "system" {
         fn SendMessageW(
             hwnd: *mut core::ffi::c_void,
@@ -1693,6 +1705,7 @@ fn apply_window_icon(hwnd: HWND) {
             wparam: usize,
             lparam: isize,
         ) -> isize;
+        fn DestroyIcon(hicon: *mut core::ffi::c_void) -> i32;
     }
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
@@ -1702,9 +1715,37 @@ fn apply_window_icon(hwnd: HWND) {
     unsafe {
         if !big.is_null() {
             SendMessageW(hwnd.0, WM_SETICON, ICON_BIG, big as isize);
+            let prev = WINDOW_ICON_BIG.swap(big as isize, Ordering::AcqRel);
+            if prev != 0 {
+                DestroyIcon(prev as *mut core::ffi::c_void);
+            }
         }
         if !small.is_null() {
             SendMessageW(hwnd.0, WM_SETICON, ICON_SMALL, small as isize);
+            let prev = WINDOW_ICON_SMALL.swap(small as isize, Ordering::AcqRel);
+            if prev != 0 {
+                DestroyIcon(prev as *mut core::ffi::c_void);
+            }
+        }
+    }
+    WINDOW_ICON_HOST_HWND.store(raw, Ordering::Release);
+}
+
+fn cleanup_window_icons() {
+    extern "system" {
+        fn DestroyIcon(hicon: *mut core::ffi::c_void) -> i32;
+    }
+    WINDOW_ICON_HOST_HWND.store(0, Ordering::Release);
+    let prev_big = WINDOW_ICON_BIG.swap(0, Ordering::AcqRel);
+    if prev_big != 0 {
+        unsafe {
+            DestroyIcon(prev_big as *mut core::ffi::c_void);
+        }
+    }
+    let prev_small = WINDOW_ICON_SMALL.swap(0, Ordering::AcqRel);
+    if prev_small != 0 {
+        unsafe {
+            DestroyIcon(prev_small as *mut core::ffi::c_void);
         }
     }
 }
@@ -1737,6 +1778,7 @@ fn ensure_frameless_titlebar(hwnd: HWND, desktop_mode: bool) {
 }
 
 fn uninstall_frameless_titlebar() {
+    cleanup_window_icons();
     let raw = FRAMELESS_HOST_HWND.swap(0, Ordering::AcqRel);
     let orig = FRAMELESS_ORIG_WNDPROC.swap(0, Ordering::AcqRel);
     if raw != 0 && orig != 0 {
@@ -5371,7 +5413,14 @@ pub fn menu_popup_item_screen_rect(popup_hwnd: HWND, cmd: &str) -> Option<(i32, 
     None
 }
 
-fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32, wv_rect: &RECT) {
+fn sync_menu_popup(
+    hwnd: HWND,
+    layout: &WebViewLayout,
+    scale: f64,
+    client_w: i32,
+    wv_rect: &RECT,
+    host_raised: bool,
+) {
     let show = layout.active_is_webview && layout.open_menu;
     if !show {
         let popup_hwnd = with_probe(|state| {
@@ -5431,7 +5480,8 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
 
     let next_rect = (pt.x, pt.y, menu_w_px, menu_h_px);
     let dark = auto_ui_runtime::ui::style::theme::dark_mode();
-    let (needs_pos, needs_repaint) = menu_popup_needs_update(prev_state, next_rect, dark);
+    let (needs_pos, needs_repaint) =
+        menu_popup_needs_update(prev_state, next_rect, dark, host_raised);
 
     // Update MenuPopupState BEFORE SetWindowPos/ShowWindow so the synchronous first
     // WM_PAINT on HiDPI displays already reads the real DPI scale instead of 1.0.
@@ -5462,6 +5512,9 @@ fn sync_menu_popup(hwnd: HWND, layout: &WebViewLayout, scale: f64, client_w: i32
         }
         if needs_repaint {
             let _ = InvalidateRect(Some(popup_hwnd), None, false);
+        }
+        if needs_pos || needs_repaint {
+            let _ = UpdateWindow(popup_hwnd);
         }
     }
 
@@ -5826,7 +5879,8 @@ fn apply_layout_outside_borrow(layout: WebViewLayout) {
             }
         }
     }
-    sync_menu_popup(hwnd, &layout, scale, client_w, &rect);
+    let host_raised = wv_host.is_some() && host_visible && host_needs_update;
+    sync_menu_popup(hwnd, &layout, scale, client_w, &rect, host_raised);
     permissions::sync_popup(hwnd, &layout, scale, client_w, &rect);
     downloads_popup::sync_popup(hwnd, &layout, scale, client_w, client_h, &rect);
 }
@@ -7470,11 +7524,17 @@ mod plan057_unit_tests {
     fn p060_menu_popup_dirty_check_and_synced_rows() {
         let r1 = (100, 89, 192, 700);
         let r2 = (120, 89, 192, 700);
-        assert_eq!(menu_popup_needs_update(None, r1, false), (true, true));
-        assert_eq!(menu_popup_needs_update(Some((false, r1, false)), r1, false), (true, true));
-        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, false), (false, false));
-        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r2, false), (true, true));
-        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, true), (false, true));
+        assert_eq!(menu_popup_needs_update(None, r1, false, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((false, r1, false)), r1, false, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, false, false), (false, false));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r2, false, false), (true, true));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, true, false), (false, true));
+        assert_eq!(menu_popup_needs_update(Some((true, r1, false)), r1, false, true), (true, false));
+
+        assert!(should_apply_window_icon(0, 1234));
+        assert!(!should_apply_window_icon(1234, 1234));
+        assert!(should_apply_window_icon(1234, 5678));
+        assert!(!should_apply_window_icon(0, 0));
 
         let cmds: Vec<&str> = MENU_ROWS
             .iter()
