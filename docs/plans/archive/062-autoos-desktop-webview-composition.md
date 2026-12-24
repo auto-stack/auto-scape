@@ -2,7 +2,7 @@
 
 > 状态：completed · 工作树：`D:\autostack\.worktree-plan-062` (`plan-062`)
 > 设计文档：[Design 32](../design/32-autoos-desktop-webview-composition.md)
-> 上游依赖：`auto-ui` `PLAN-288`（已合并至 `master`：`11892b2a9`）
+> 上游依赖：`auto-ui` `PLAN-289`（已合并至 `master`：`8bf3b3128`）
 
 ## 目标
 

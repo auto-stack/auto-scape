@@ -52,7 +52,7 @@ auto-scape (无可见顶层 HWND, 离屏 WebView2)
 
 | 波次 | 仓库 | Plan ID | 核心交付 |
 |---|---|---|---|
-| Wave 1 | `auto-ui` | `PLAN-288` | `ControlMsg::Visibility`(21)、`ControlMsg::ScaleChanged`(22)、`bm_shm` 动态扩容、`live-surface://` 稳定原位流式通道、`Component` 桌面 hooks、`desktop_host.rs` `win_ime` IMM 桥接 |
+| Wave 1 | `auto-ui` | `PLAN-289` | `ControlMsg::Visibility`(21)、`ControlMsg::ScaleChanged`(22)、`bm_shm` 动态扩容、`live-surface://` 稳定原位流式通道、`Component` 桌面 hooks、`desktop_host.rs` `win_ime` IMM 桥接 |
 | Wave 2 | `auto-scape` | `PLAN-062` | 离屏 WebView2（零可见顶层 HWND）、CDP screencast/screenshot + 输入/IME 合成、`live-surface://` outlet 同窗渲染、`AUTO_OS_RQ_ENDPOINT`/`AUTO_OS_RQ_ROUTE` 启动接入 |
 | Wave 3 | `auto-os` | `PLAN-113` | `ui-desktop` 对 `launch: "native"` `auto-scape` 的共享虚拟窗派发接入与真实桌面端到端验收 |
 
