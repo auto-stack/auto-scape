@@ -1287,7 +1287,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 origin: p.origin.clone(),
                 username: p.username.clone(),
                 is_update: p.is_update,
-                locked: !host.vault().is_unlocked(),
+                locked: host.vault_save_requires_master_password(),
                 error: host.vault_save_error().to_string(),
             },
             None => VaultSaveSyncRow {
@@ -1295,7 +1295,7 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                 origin: String::new(),
                 username: String::new(),
                 is_update: false,
-                locked: !host.vault().is_unlocked(),
+                locked: host.vault_save_requires_master_password(),
                 error: String::new(),
             },
         },
