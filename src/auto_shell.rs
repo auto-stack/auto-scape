@@ -3068,6 +3068,7 @@ impl AutoShellRuntime {
                 host.vault_dismiss_pending_save();
                 Ok(())
             }
+            "vault_reset_dpapi" => host.vault_reset_to_dpapi_and_save().map(|_| ()),
             "toggle_proxy_enabled" => host.toggle_proxy_enabled().map(|_| ()),
             "install_zero_omega" => host.install_builtin_zero_omega_plugin().map(|_| ()),
             "omega_select_profile" => host.zero_omega_activate_profile(arg).map(|_| ()),
@@ -3374,6 +3375,11 @@ fn project_element(
         let placeholder = prop(element, "placeholder").unwrap_or_default();
         let value = prop(element, "value").unwrap_or_default();
         let mut input = View::input(placeholder).value(value);
+        if prop(element, "password") == Some("true")
+            || prop(element, "type").is_some_and(|t| t.eq_ignore_ascii_case("password"))
+        {
+            input = input.password();
+        }
         if let Some(s) = style_str {
             input = input.style(s);
         }

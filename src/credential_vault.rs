@@ -714,6 +714,58 @@ impl CredentialVault {
         Self::create_or_unlock_with_dpapi(vault_path).ok()
     }
 
+    /// Seals the currently unlocked master passphrase with Windows DPAPI (`vault.dpapi.key`)
+    /// so a legacy manual-master-password vault transparently upgrades to Chrome-style auto-unlock.
+    pub fn seal_current_passphrase_to_dpapi(&mut self) -> Result<(), String> {
+        if !dpapi_supported() {
+            return Err("OS DPAPI key protection unavailable on this platform".into());
+        }
+        let Some(passphrase) = self.master_passphrase.as_deref() else {
+            return Err("vault is locked".into());
+        };
+        let sealed = dpapi_protect(passphrase.as_bytes())?;
+        let key_path = Self::dpapi_key_path(&self.path);
+        if let Some(parent) = key_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create vault dir: {e}"))?;
+        }
+        let tmp = key_path.with_extension("key.tmp");
+        fs::write(&tmp, hex_encode(&sealed)).map_err(|e| format!("write dpapi key tmp: {e}"))?;
+        fs::rename(&tmp, &key_path).map_err(|e| format!("commit dpapi key: {e}"))?;
+        self.auto_lock_timeout_secs = 0;
+        Ok(())
+    }
+
+    /// Safely archives a legacy manual-master-password `vault.enc.json` (without `vault.dpapi.key`)
+    /// to `vault.enc.json.legacy-<secs>.bak`, then creates a fresh DPAPI-protected vault.
+    pub fn archive_legacy_and_create_dpapi(
+        vault_path: PathBuf,
+    ) -> Result<(Self, Option<PathBuf>), String> {
+        if !dpapi_supported() {
+            return Err("OS DPAPI key protection unavailable on this platform".into());
+        }
+        let key_path = Self::dpapi_key_path(&vault_path);
+        if vault_path.exists() && !key_path.exists() {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let mut backup_path =
+                vault_path.with_file_name(format!("vault.enc.json.legacy-{secs}.bak"));
+            let mut suffix = 1u32;
+            while backup_path.exists() {
+                backup_path = vault_path
+                    .with_file_name(format!("vault.enc.json.legacy-{secs}-{suffix}.bak"));
+                suffix += 1;
+            }
+            fs::rename(&vault_path, &backup_path)
+                .map_err(|e| format!("archive legacy vault: {e}"))?;
+            let vault = Self::create_or_unlock_with_dpapi(vault_path)?;
+            return Ok((vault, Some(backup_path)));
+        }
+        let vault = Self::create_or_unlock_with_dpapi(vault_path)?;
+        Ok((vault, None))
+    }
+
     pub fn create_or_unlock(path: PathBuf, master_password: &str) -> Result<Self, String> {
         if master_password.is_empty() {
             return Err("master password must not be empty".into());
@@ -1170,9 +1222,10 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
     const now = Date.now();
     const sig = origin + "\0" + username + "\0" + password;
     if (sig === lastSubmitSig && (now - lastSubmitTs) < 1500) return;
-    lastSubmitSig = sig;
-    lastSubmitTs = now;
-    send({{ type: "login_submit", origin, username, password }});
+    if (send({{ type: "login_submit", origin, username, password }})) {{
+      lastSubmitSig = sig;
+      lastSubmitTs = now;
+    }}
   }};
 
   const captureSubmission = (scope) => {{
@@ -1210,10 +1263,13 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
     if (!btn) return;
     const type = (btn.getAttribute("type") || "").toLowerCase();
     const text = (btn.textContent || btn.value || "").trim().toLowerCase();
-    const inLoginForm = btn.tagName === "A" && btn.closest && btn.closest("form") && visiblePasswordInputs(btn.closest("form")).length > 0;
-    const isSubmitLike = type === "submit" || inLoginForm || /login|log in|sign in|signin|submit|登录|登陆|登 录/.test(text);
+    const form = btn.form || (btn.closest && btn.closest("form"));
+    const formHasPw = !!(form && visiblePasswordInputs(form).length > 0);
+    const isDefaultFormButton = btn.tagName === "BUTTON" && (type === "" || type === "submit") && formHasPw;
+    const inLoginForm = btn.tagName === "A" && formHasPw;
+    const isSubmitLike = type === "submit" || isDefaultFormButton || inLoginForm || /login|log in|sign in|signin|submit|continue|next|登录|登陆|登 录|下一步/.test(text);
     if (!isSubmitLike) return;
-    captureSubmission(btn.form || document);
+    captureSubmission(form || document);
   }}, true);
 
   document.addEventListener("keydown", (e) => {{
