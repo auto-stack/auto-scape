@@ -1183,9 +1183,9 @@ impl OmegaStore {
             return "DIRECT".into();
         };
         let lower = url.to_ascii_lowercase();
-        let chosen = if lower.starts_with("https://") {
+        let chosen = if lower.starts_with("https://") || lower.starts_with("wss://") {
             proxy_for_https.as_ref().or(fallback_proxy.as_ref())
-        } else if lower.starts_with("http://") {
+        } else if lower.starts_with("http://") || lower.starts_with("ws://") {
             proxy_for_http.as_ref().or(fallback_proxy.as_ref())
         } else if lower.starts_with("ftp://") {
             proxy_for_ftp.as_ref().or(fallback_proxy.as_ref())
@@ -1229,13 +1229,13 @@ impl OmegaStore {
                     .unwrap_or_else(|| "DIRECT".into());
                 if let Some(ep) = proxy_for_https {
                     lines.push(format!(
-                        "if (url.indexOf('https:') === 0) return {};",
+                        "if (url.indexOf('https:') === 0 || url.indexOf('wss:') === 0) return {};",
                         js_string_literal(&ep.pac_directive())
                     ));
                 }
                 if let Some(ep) = proxy_for_http {
                     lines.push(format!(
-                        "if (url.indexOf('http:') === 0) return {};",
+                        "if (url.indexOf('http:') === 0 || url.indexOf('ws:') === 0) return {};",
                         js_string_literal(&ep.pac_directive())
                     ));
                 }

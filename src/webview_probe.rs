@@ -28,7 +28,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2Environment,
     ICoreWebView2Environment5, ICoreWebView2Environment8, ICoreWebView2Environment9,
     ICoreWebView2EnvironmentOptions, ICoreWebView2_11, ICoreWebView2_2, ICoreWebView2_7,
-    ICoreWebView2_8, ICoreWebView2NavigationStartingEventArgs3,
+    ICoreWebView2_8, ICoreWebView2NavigationCompletedEventArgs2,
+    ICoreWebView2NavigationStartingEventArgs3,
     COREWEBVIEW2_COLOR,
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
@@ -1679,8 +1680,15 @@ fn fail_all_pending_tabs(state: &mut ProbeState, msg: &str, status_code: i32) {
     }
 }
 
+/// Returns true when WebView2 received a real HTTP response (including 4xx/5xx error
+/// pages such as Reddit 403 login gates or 404 pages) or succeeded normally.
+/// Only transport/DNS/TLS/connection errors (`!is_success && http_status_code == 0`) fail.
+pub fn should_commit_navigation(is_success: bool, http_status_code: i32) -> bool {
+    is_success || http_status_code >= 100
+}
+
 /// PLAN-052: assembles WebView2 `additional_browser_arguments` with proper quoting
-/// for semicolon-containing flags, `--disable-quic` for SOCKS5 proxies (preventing
+/// for semicolon-containing flags, `--disable-quic` for SOCKS5/PAC proxies (preventing
 /// HTTP/3 UDP bypass), and remote DNS `--host-resolver-rules` for global SOCKS5.
 pub fn build_webview2_browser_args(base_args: &str, proxy_args: &[String]) -> String {
     let mut out = base_args.trim().to_string();
@@ -1691,6 +1699,9 @@ pub fn build_webview2_browser_args(base_args: &str, proxy_args: &[String]) -> St
         let arg = raw.trim();
         if arg.is_empty() {
             continue;
+        }
+        if arg.starts_with("--proxy-pac-url=") {
+            has_socks5 = true;
         }
         if let Some(val) = arg.strip_prefix("--proxy-server=") {
             if val.to_ascii_lowercase().contains("socks5://") {
@@ -3316,6 +3327,14 @@ unsafe fn configure_security_and_handlers(
             args.IsSuccess(&mut is_success)?;
             let mut error_status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
             args.WebErrorStatus(&mut error_status)?;
+            let http_status_code = args
+                .cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                .ok()
+                .and_then(|args2| {
+                    let mut code = 0i32;
+                    unsafe { args2.HttpStatusCode(&mut code) }.ok().map(|()| code)
+                })
+                .unwrap_or(0);
             let mut nav_id = 0u64;
             let _ = args.NavigationId(&mut nav_id);
 
@@ -3376,18 +3395,24 @@ unsafe fn configure_security_and_handlers(
                     return;
                 }
                 tab.in_flight_nav = false;
-                if is_success.as_bool() {
-                    tab.pending_url = None;
-                    tab.current_url = url.clone();
+                if should_commit_navigation(is_success.as_bool(), http_status_code) {
+                    let committed_url = if url.is_empty() {
+                        tab.pending_url.take().unwrap_or_default()
+                    } else {
+                        tab.pending_url = None;
+                        url
+                    };
+                    tab.current_url = committed_url.clone();
                     tab.title = if title.is_empty() {
-                        url.clone()
+                        committed_url.clone()
                     } else {
                         title.clone()
                     };
                     tab.can_go_back = can_go_back;
                     tab.can_go_forward = can_go_forward;
-                    if url.starts_with("http://") || url.starts_with("https://") {
-                        committed_probe_url = Some(url.clone());
+                    if committed_url.starts_with("http://") || committed_url.starts_with("https://")
+                    {
+                        committed_probe_url = Some(committed_url.clone());
                     }
                     state.report.callbacks.push(json!({
                         "event": "NavigationCompleted",
@@ -3395,7 +3420,8 @@ unsafe fn configure_security_and_handlers(
                         "generation": generation,
                         "navigation_id": nav_id,
                         "is_success": true,
-                        "url": url,
+                        "http_status_code": http_status_code,
+                        "url": committed_url,
                         "title": tab.title,
                         "can_go_back": can_go_back,
                         "can_go_forward": can_go_forward,
@@ -3403,7 +3429,7 @@ unsafe fn configure_security_and_handlers(
                     push_probe_outcome!(state, WebViewOutcome::Committed {
                         tab_id,
                         generation,
-                        url,
+                        url: committed_url,
                         title: tab.title.clone(),
                         can_go_back,
                         can_go_forward,
@@ -3421,6 +3447,7 @@ unsafe fn configure_security_and_handlers(
                         "generation": generation,
                         "navigation_id": nav_id,
                         "is_success": false,
+                        "http_status_code": http_status_code,
                         "web_error_status": error_status.0,
                         "web_error_name": err_name,
                         "url": failed_url,
