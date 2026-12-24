@@ -21,7 +21,17 @@ fn plan068_vault_autosave_state_machine_and_at_ui() {
     let secret_pw = "SuperSecret#V2SS!2026";
     let updated_pw = "UpdatedSecret#V2SS!9999";
 
-    // 1. Locked submit opens the top inline unlock-and-save banner.
+    // 0. Pre-login form detection does NOT pop a top banner (Chrome-clean before submit).
+    assert!(host.on_login_form_detected("https://shop.v2ss.bid/login", 1, 0));
+    rt.sync_from_host(&host, false).unwrap();
+    let mut pre_texts = Vec::new();
+    collect_frame_texts(rt.frame().unwrap().view(), &mut pre_texts);
+    assert!(
+        !pre_texts.iter().any(|t| t.contains("登录表单") || t.contains("手动保存") || t.contains("解锁填充")),
+        "pre-login page must stay quiet with no top banner: {pre_texts:?}"
+    );
+
+    // 1. Fresh Windows profile submit shows 1-click "保存密码" banner (NO master password prompt).
     assert!(host.on_credential_submit_captured(
         tab_id,
         "https://shop.v2ss.bid/users/clientarea.php",
@@ -34,46 +44,51 @@ fn plan068_vault_autosave_state_machine_and_at_ui() {
     assert_eq!(pending.origin, "https://shop.v2ss.bid");
     assert_eq!(pending.username, "alice@v2ss.bid");
     assert!(!pending.is_update);
+    assert!(!host.vault_save_requires_master_password());
 
     rt.sync_from_host(&host, false).unwrap();
     let mut texts = Vec::new();
     collect_frame_texts(rt.frame().unwrap().view(), &mut texts);
     assert!(
-        texts.iter().any(|t| t.contains("保存 https://shop.v2ss.bid") && t.contains("alice@v2ss.bid")),
-        "expected inline save prompt: {texts:?}"
+        texts.iter().any(|t| t.contains("是否保存 https://shop.v2ss.bid") && t.contains("alice@v2ss.bid")),
+        "expected clean Chrome-style save prompt: {texts:?}"
     );
     assert!(
-        texts.iter().any(|t| t.contains("解锁并保存")),
-        "expected unlock-and-save button: {texts:?}"
+        texts.iter().any(|t| t.contains("保存密码")),
+        "expected 1-click save button: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("解锁并保存")),
+        "fresh Windows profile must NOT demand a master password: {texts:?}"
     );
     assert!(
         !texts.iter().any(|t| t.contains(secret_pw)),
         "plaintext password leaked into UI frame!"
     );
 
-    // 2. Empty master password shows error and keeps pending save.
-    let err = host.vault_confirm_pending_save(Some(""));
-    assert!(err.is_err());
-    assert!(host.pending_credential_save_for_active_tab().is_some());
-
-    // 3. Inline master password unlocks vault (creating vault.enc.json) and saves credential.
-    rt.dispatch_ui_event(
-        &mut host,
-        false,
-        None,
-        "EditVaultSaveMaster",
-        &[AceStateValue::Str("MasterVault#68!".into())],
-    )
-    .unwrap();
+    // 2. Clicking VaultSaveConfirm with NO master password creates DPAPI-protected vault and saves in 1 click.
     rt.dispatch_ui_event(&mut host, false, None, "VaultSaveConfirm", &[])
         .unwrap();
     assert!(host.vault().is_unlocked());
     assert!(host.vault().has_vault_file());
+    assert!(host.vault().has_dpapi_key());
     assert!(host.pending_credential_save_for_active_tab().is_none());
     assert!(host
         .vault()
         .find_by_origin_and_username("https://shop.v2ss.bid", "alice@v2ss.bid")
         .is_some());
+
+    // 3. Reopening AutoscapeHost on the same config dir auto-unlocks transparently via DPAPI.
+    let reopened = AutoscapeHost::with_roots(fixture.clone(), cfg.path().to_path_buf());
+    assert!(reopened.vault().is_unlocked(), "DPAPI vault must auto-unlock on startup");
+    assert_eq!(
+        reopened
+            .vault()
+            .find_by_origin_and_username("https://shop.v2ss.bid", "alice@v2ss.bid")
+            .expect("persisted entry")
+            .password,
+        secret_pw
+    );
 
     // 4. Re-submitting identical credential is suppressed.
     assert!(!host.on_credential_submit_captured(
@@ -112,24 +127,53 @@ fn plan068_vault_autosave_state_machine_and_at_ui() {
     assert_eq!(matches.len(), 1, "must update in place, not duplicate");
     assert_eq!(matches[0].password, updated_pw);
 
-    // 6. Wrong master password after lock fails cleanly without losing pending save.
-    host.vault_lock();
-    assert!(host.on_credential_submit_captured(
-        tab_id,
+    // 6. Legacy manual-master-password vault (no vault.dpapi.key) STILL requires master password.
+    let legacy_cfg = TempDir::new().unwrap();
+    let _ = CredentialVault::create_or_unlock(
+        CredentialVault::vault_path(legacy_cfg.path()),
+        "LegacyMaster#69",
+    )
+    .unwrap();
+    let mut legacy_host = AutoscapeHost::with_roots(fixture.clone(), legacy_cfg.path().to_path_buf());
+    assert!(!legacy_host.vault().is_unlocked());
+    assert!(legacy_host.vault_save_requires_master_password());
+    let legacy_tab = legacy_host.active_tab().id;
+    assert!(legacy_host.on_credential_submit_captured(
+        legacy_tab,
         "https://other.example.test/login",
         "bob@example.test",
         "BobPw#999",
     ));
-    assert!(host.vault_confirm_pending_save(Some("WrongMaster")).is_err());
-    assert!(host.pending_credential_save_for_active_tab().is_some());
-    assert!(host.vault_save_error().contains("解锁失败"));
-    host.vault_dismiss_pending_save();
-    assert!(host.pending_credential_save_for_active_tab().is_none());
+    assert!(legacy_host.vault_confirm_pending_save(Some("WrongMaster")).is_err());
+    assert!(legacy_host.pending_credential_save_for_active_tab().is_some());
+    assert!(legacy_host.vault_save_error().contains("解锁失败"));
+    let mut legacy_rt = AutoShellRuntime::from_host(&legacy_host, false).unwrap();
+    legacy_rt.sync_from_host(&legacy_host, false).unwrap();
+    let mut legacy_texts = Vec::new();
+    collect_frame_texts(legacy_rt.frame().unwrap().view(), &mut legacy_texts);
+    assert!(
+        legacy_texts.iter().any(|t| t.contains("解锁并保存")),
+        "legacy vault must still show unlock-and-save: {legacy_texts:?}"
+    );
+    legacy_rt
+        .dispatch_ui_event(
+            &mut legacy_host,
+            false,
+            None,
+            "EditVaultSaveMaster",
+            &[AceStateValue::Str("LegacyMaster#69".into())],
+        )
+        .unwrap();
+    legacy_rt
+        .dispatch_ui_event(&mut legacy_host, false, None, "VaultSaveConfirm", &[])
+        .unwrap();
+    assert!(legacy_host.vault().is_unlocked());
+    assert!(legacy_host.pending_credential_save_for_active_tab().is_none());
 
-    // 7. InPrivate mode never captures or prompts.
-    let priv_cfg = TempDir::new().unwrap();
-    let mut priv_host = AutoscapeHost::with_roots(fixture, priv_cfg.path().to_path_buf())
+    // 7. InPrivate mode never auto-unlocks DPAPI vault and never captures or prompts.
+    let mut priv_host = AutoscapeHost::with_roots(fixture, cfg.path().to_path_buf())
         .with_in_private(true);
+    assert!(!priv_host.vault().is_unlocked(), "InPrivate must NOT stay auto-unlocked");
     let priv_tab = priv_host.active_tab().id;
     assert!(!priv_host.on_credential_submit_captured(
         priv_tab,

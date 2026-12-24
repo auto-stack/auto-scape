@@ -424,6 +424,150 @@ fn mask_username(u: &str) -> String {
 }
 
 const DEFAULT_AUTO_LOCK_TIMEOUT_SECS: u64 = 300;
+const DPAPI_KEY_FILENAME: &str = "vault.dpapi.key";
+const DPAPI_ENTROPY: &[u8] = b"autoscape-dpapi-v1";
+
+pub fn dpapi_supported() -> bool {
+    cfg!(windows)
+}
+
+#[cfg(windows)]
+fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let in_blob = DataBlob {
+        cb_data: plaintext.len() as u32,
+        pb_data: plaintext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = DataBlob {
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &in_blob,
+            core::ptr::null(),
+            &entropy_blob,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err("CryptProtectData failed".into());
+    }
+    let bytes =
+        unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+            .to_vec();
+    unsafe {
+        let _ = LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut core::ffi::c_void,
+            prompt_struct: *mut core::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(hmem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let in_blob = DataBlob {
+        cb_data: ciphertext.len() as u32,
+        pb_data: ciphertext.as_ptr() as *mut u8,
+    };
+    let entropy_blob = DataBlob {
+        cb_data: DPAPI_ENTROPY.len() as u32,
+        pb_data: DPAPI_ENTROPY.as_ptr() as *mut u8,
+    };
+    let mut out_blob = DataBlob {
+        cb_data: 0,
+        pb_data: core::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &in_blob,
+            core::ptr::null_mut(),
+            &entropy_blob,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        )
+    };
+    if ok == 0 || out_blob.pb_data.is_null() {
+        return Err("CryptUnprotectData failed".into());
+    }
+    let bytes =
+        unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+            .to_vec();
+    unsafe {
+        core::ptr::write_bytes(out_blob.pb_data, 0, out_blob.cb_data as usize);
+        let _ = LocalFree(out_blob.pb_data as *mut core::ffi::c_void);
+    }
+    Ok(bytes)
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("OS DPAPI key protection unavailable on this platform".into())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    Err("OS DPAPI key protection unavailable on this platform".into())
+}
+
+fn zeroize_string(s: &mut String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
 
 /// Strictly redacted credential match metadata safe for UI badges and IPC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +640,78 @@ impl CredentialVault {
 
     pub fn has_vault_file(&self) -> bool {
         self.path.exists()
+    }
+
+    pub fn dpapi_key_path(vault_path: &Path) -> PathBuf {
+        vault_path.with_file_name(DPAPI_KEY_FILENAME)
+    }
+
+    pub fn has_dpapi_key(&self) -> bool {
+        Self::dpapi_key_path(&self.path).exists()
+    }
+
+    /// Creates or unlocks a vault whose random master key is automatically protected
+    /// by the current OS user account via Windows DPAPI (`CryptProtectData`/`CryptUnprotectData`).
+    /// Never touches legacy manual-master-password vaults lacking `vault.dpapi.key`.
+    pub fn create_or_unlock_with_dpapi(vault_path: PathBuf) -> Result<Self, String> {
+        if !dpapi_supported() {
+            return Err("OS DPAPI key protection unavailable on this platform".into());
+        }
+        let key_path = Self::dpapi_key_path(&vault_path);
+        if key_path.exists() {
+            let hex_blob = fs::read_to_string(&key_path)
+                .map_err(|e| format!("read dpapi key: {e}"))?;
+            let blob = hex_decode(&hex_blob)?;
+            let mut raw = dpapi_unprotect(&blob)?;
+            let mut passphrase = String::from_utf8(raw.clone())
+                .map_err(|_| "invalid dpapi key encoding".to_string())?;
+            unsafe {
+                for b in &mut raw {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            let res = Self::create_or_unlock(vault_path, &passphrase);
+            zeroize_string(&mut passphrase);
+            let mut vault = res?;
+            vault.set_auto_lock_timeout(0);
+            return Ok(vault);
+        }
+        if vault_path.exists() {
+            return Err("legacy master-password vault requires manual unlock".into());
+        }
+        let mut h = Sha256::new();
+        h.update(b"autoscape-dpapi-master-v1");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        h.update(nanos.to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        let marker = 0u8;
+        h.update((&marker as *const u8 as usize).to_le_bytes());
+        let key_bytes: [u8; 32] = h.finalize().into();
+        let mut passphrase = hex_encode(&key_bytes);
+        let sealed = dpapi_protect(passphrase.as_bytes())?;
+        if let Some(parent) = key_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create vault dir: {e}"))?;
+        }
+        let tmp = key_path.with_extension("key.tmp");
+        fs::write(&tmp, hex_encode(&sealed)).map_err(|e| format!("write dpapi key tmp: {e}"))?;
+        fs::rename(&tmp, &key_path).map_err(|e| format!("commit dpapi key: {e}"))?;
+        let res = Self::create_or_unlock(vault_path, &passphrase);
+        zeroize_string(&mut passphrase);
+        let mut vault = res?;
+        vault.set_auto_lock_timeout(0);
+        Ok(vault)
+    }
+
+    /// Transparently auto-unlocks a DPAPI-protected vault when `vault.dpapi.key` exists.
+    /// Returns `None` for fresh profiles or legacy manual-master-password vaults.
+    pub fn try_auto_unlock_dpapi(vault_path: PathBuf) -> Option<Self> {
+        if !dpapi_supported() || !Self::dpapi_key_path(&vault_path).exists() {
+            return None;
+        }
+        Self::create_or_unlock_with_dpapi(vault_path).ok()
     }
 
     pub fn create_or_unlock(path: PathBuf, master_password: &str) -> Result<Self, String> {
@@ -931,19 +1147,26 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
     return ac === "username" || ac === "email" || /user|email|login/.test(nm) || /user|email|login/.test(id);
   }};
 
-  // ── 1. Submission capture with 1500ms dedup ──
+  // ── 1. Submission capture with 1500ms dedup + typed-credential fallback ──
   let lastSubmitSig = "";
   let lastSubmitTs = 0;
-  const captureSubmission = (scope) => {{
+  let lastTypedCred = null;
+
+  const rememberTyped = (scope) => {{
     const pws = visiblePasswordInputs(scope || document);
     const pwEl = pws.find((p) => p.value && p.value.length > 0);
     if (!pwEl) return;
     const userEl = findUsernameInput(pwEl);
     const username = userEl && userEl.value ? userEl.value.trim() : "";
     const password = pwEl.value || "";
-    if (!username || !password) return;
     const origin = window.location.origin;
-    if (!origin || !/^https?:\/\//i.test(origin)) return;
+    if (username && password && origin && /^https?:\/\//i.test(origin)) {{
+      lastTypedCred = {{ origin, username, password, ts: Date.now() }};
+    }}
+  }};
+
+  const emitLoginSubmit = (origin, username, password) => {{
+    if (!origin || !/^https?:\/\//i.test(origin) || !username || !password) return;
     const now = Date.now();
     const sig = origin + "\0" + username + "\0" + password;
     if (sig === lastSubmitSig && (now - lastSubmitTs) < 1500) return;
@@ -952,6 +1175,30 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
     send({{ type: "login_submit", origin, username, password }});
   }};
 
+  const captureSubmission = (scope) => {{
+    const pws = visiblePasswordInputs(scope || document);
+    const pwEl = pws.find((p) => p.value && p.value.length > 0);
+    if (!pwEl) {{
+      if (lastTypedCred && (Date.now() - lastTypedCred.ts) < 30000) {{
+        emitLoginSubmit(lastTypedCred.origin, lastTypedCred.username, lastTypedCred.password);
+      }}
+      return;
+    }}
+    const userEl = findUsernameInput(pwEl);
+    const username = userEl && userEl.value ? userEl.value.trim() : "";
+    const password = pwEl.value || "";
+    if (!username || !password) return;
+    lastTypedCred = {{ origin: window.location.origin, username, password, ts: Date.now() }};
+    emitLoginSubmit(window.location.origin, username, password);
+  }};
+
+  document.addEventListener("input", (e) => {{
+    if (e.target && e.target.tagName === "INPUT") rememberTyped(e.target.form || document);
+  }}, true);
+  document.addEventListener("change", (e) => {{
+    if (e.target && e.target.tagName === "INPUT") rememberTyped(e.target.form || document);
+  }}, true);
+
   document.addEventListener("submit", (e) => {{
     captureSubmission(e.target && e.target.querySelectorAll ? e.target : document);
   }}, true);
@@ -959,11 +1206,12 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
   document.addEventListener("click", (e) => {{
     const target = e.target;
     if (!target || !target.closest) return;
-    const btn = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
+    const btn = target.closest('button, input[type="submit"], input[type="button"], [role="button"], a');
     if (!btn) return;
     const type = (btn.getAttribute("type") || "").toLowerCase();
     const text = (btn.textContent || btn.value || "").trim().toLowerCase();
-    const isSubmitLike = type === "submit" || /login|log in|sign in|signin|submit|登录|登陆|登 录/.test(text);
+    const inLoginForm = btn.tagName === "A" && btn.closest && btn.closest("form") && visiblePasswordInputs(btn.closest("form")).length > 0;
+    const isSubmitLike = type === "submit" || inLoginForm || /login|log in|sign in|signin|submit|登录|登陆|登 录/.test(text);
     if (!isSubmitLike) return;
     captureSubmission(btn.form || document);
   }}, true);
@@ -973,6 +1221,14 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
       captureSubmission(e.target.form || document);
     }}
   }}, true);
+
+  const flushOnUnload = () => {{
+    if (lastTypedCred && (Date.now() - lastTypedCred.ts) < 30000) {{
+      emitLoginSubmit(lastTypedCred.origin, lastTypedCred.username, lastTypedCred.password);
+    }}
+  }};
+  window.addEventListener("pagehide", flushOnUnload, true);
+  window.addEventListener("beforeunload", flushOnUnload, true);
 
   // ── 2. Chrome-style Shadow DOM username picker dropdown ──
   const state = {{ locked: true, hasVault: false, items: [] }};
@@ -1075,14 +1331,16 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
       }}
     }} else if (Array.isArray(state.items) && state.items.length > 0) {{
       const isPw = (el.getAttribute("type") || "").toLowerCase() === "password";
-      const q = isPw ? "" : (el.value || "").trim().toLowerCase();
+      const pairedUser = isPw ? findUsernameInput(el) : el;
+      const q = pairedUser && pairedUser.value ? pairedUser.value.trim().toLowerCase() : "";
       const sorted = state.items.slice().sort((a, b) => {{
         const am = q && a.username.toLowerCase().startsWith(q) ? 0 : (q && a.username.toLowerCase().includes(q) ? 1 : 2);
         const bm = q && b.username.toLowerCase().startsWith(q) ? 0 : (q && b.username.toLowerCase().includes(q) ? 1 : 2);
         return am - bm;
       }});
       for (const item of sorted) {{
-        rows.push({{ kind: "cred", id: item.id, label: item.username, sub: item.has_totp ? "含 OTP" : "自动填充" }});
+        const label = isPw ? ("填充 " + item.username + " 的密码") : item.username;
+        rows.push({{ kind: "cred", id: item.id, label, sub: item.has_totp ? "含 OTP" : "自动填充" }});
       }}
     }}
     if (rows.length === 0) {{
@@ -1144,6 +1402,8 @@ pub fn build_vault_document_bridge_script(nonce: &str) -> String {
     }})) : [];
     if (activeInput && document.activeElement === activeInput) {{
       renderDropdown(activeInput);
+    }} else if (document.activeElement && isLikelyUsernameInput(document.activeElement)) {{
+      renderDropdown(document.activeElement);
     }}
   }});
 
@@ -1459,6 +1719,45 @@ mod tests {
         assert!(!update_js.contains("SUPER-SECRET-PW-068"));
         assert!(build_vault_picker_update_script("n", "ftp://bad", false, true, &[]).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plan069_dpapi_seal_unseal_and_auto_unlock() {
+        let dir = std::env::temp_dir().join(format!("autoscape-vault-p069-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let vpath = CredentialVault::vault_path(&dir);
+        let key_path = CredentialVault::dpapi_key_path(&vpath);
+        assert!(CredentialVault::try_auto_unlock_dpapi(vpath.clone()).is_none());
+
+        let mut v = CredentialVault::create_or_unlock_with_dpapi(vpath.clone()).unwrap();
+        assert!(v.is_unlocked());
+        assert!(v.has_dpapi_key());
+        assert_eq!(v.auto_lock_timeout_secs(), 0);
+        v.add_or_update(CredentialEntry {
+            id: "d1".into(),
+            origin: "https://shop.v2ss.bid".into(),
+            username: "alice@v2ss.bid".into(),
+            password: "DPAPI-SECRET-PASSWORD".into(),
+            totp_secret: None,
+            passkey_rp_id: None,
+            notes: String::new(),
+            updated_at_ms: 1,
+        })
+        .unwrap();
+        drop(v);
+
+        let key_raw = fs::read_to_string(&key_path).unwrap();
+        assert!(!key_raw.contains("DPAPI-SECRET-PASSWORD"));
+
+        let v2 = CredentialVault::try_auto_unlock_dpapi(vpath).expect("auto-unlock");
+        assert!(v2.is_unlocked());
+        let found = v2
+            .find_by_origin_and_username("https://shop.v2ss.bid", "alice@v2ss.bid")
+            .expect("entry persisted");
+        assert_eq!(found.password, "DPAPI-SECRET-PASSWORD");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1495,6 +1495,13 @@ impl AutoscapeHost {
             desktop_webview_ime_rect: None,
             desktop_surface_frames: std::collections::HashMap::new(),
         };
+        let vault_path = crate::credential_vault::CredentialVault::vault_path(&config_root);
+        if let Some(unlocked) =
+            crate::credential_vault::CredentialVault::try_auto_unlock_dpapi(vault_path)
+        {
+            shell.vault = unlocked;
+            shell.vault_status = "已解锁（系统保护）".into();
+        }
         let has_settings_file = shell.settings_store.path().exists();
         shell.apply_settings_runtime(&settings, has_settings_file);
         shell.open_initial_start_tab();
@@ -1545,6 +1552,10 @@ impl AutoscapeHost {
 
     pub fn with_in_private(mut self, in_private: bool) -> Self {
         self.in_private = in_private;
+        if in_private {
+            self.vault.lock();
+            self.vault_status = "已锁定".into();
+        }
         self
     }
 
@@ -2653,6 +2664,18 @@ impl AutoscapeHost {
         true
     }
 
+    pub fn vault_save_requires_master_password(&self) -> bool {
+        if self.vault.is_unlocked() {
+            return false;
+        }
+        if crate::credential_vault::dpapi_supported()
+            && (self.vault.has_dpapi_key() || !self.vault.has_vault_file())
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn vault_confirm_pending_save(
         &mut self,
         master_password: Option<&str>,
@@ -2660,14 +2683,30 @@ impl AutoscapeHost {
         self.check_vault_auto_lock();
         if !self.vault.is_unlocked() {
             let pw = master_password.unwrap_or("").trim();
-            if pw.is_empty() {
-                let msg = "请输入主密码以解锁并保存".to_string();
-                self.vault_save_error = msg.clone();
-                return Err(msg);
-            }
-            if let Err(err) = self.vault_unlock(pw) {
-                self.vault_save_error = format!("解锁失败: {err}");
-                return Err(self.vault_save_error.clone());
+            if pw.is_empty() && !self.vault_save_requires_master_password() {
+                let path = self.vault.path().to_path_buf();
+                match crate::credential_vault::CredentialVault::create_or_unlock_with_dpapi(path) {
+                    Ok(v) => {
+                        self.vault = v;
+                        self.vault_totp_preview.clear();
+                        self.vault_status = "已解锁（系统保护）".into();
+                        self.vault_save_error.clear();
+                    }
+                    Err(err) => {
+                        self.vault_save_error = format!("保存失败: {err}");
+                        return Err(self.vault_save_error.clone());
+                    }
+                }
+            } else {
+                if pw.is_empty() {
+                    let msg = "请输入主密码以解锁并保存".to_string();
+                    self.vault_save_error = msg.clone();
+                    return Err(msg);
+                }
+                if let Err(err) = self.vault_unlock(pw) {
+                    self.vault_save_error = format!("解锁失败: {err}");
+                    return Err(self.vault_save_error.clone());
+                }
             }
         }
         let Some(pending) = self.pending_credential_save.take() else {
@@ -8175,8 +8214,7 @@ impl AutoscapeHost {
                 has_pending_banner: active_tab.pending.is_some()
                     && !active_is_webview
                     && !self.fullscreen_active,
-                has_vault_banner: (self.pending_credential_save_for_active_tab().is_some()
-                    || self.login_prompt_visible)
+                has_vault_banner: self.pending_credential_save_for_active_tab().is_some()
                     && !self.fullscreen_active,
                 tab_strip_drag_left_dip: self.estimate_tab_strip_drag_left_dip(narrow),
                 split_active: false,
@@ -8579,8 +8617,7 @@ impl AutoscapeHost {
             has_pending_banner: active_tab.pending.is_some()
                 && !active_is_webview
                 && !self.fullscreen_active,
-            has_vault_banner: (self.pending_credential_save_for_active_tab().is_some()
-                || self.login_prompt_visible)
+            has_vault_banner: self.pending_credential_save_for_active_tab().is_some()
                 && !self.fullscreen_active,
             tab_strip_drag_left_dip: drag_left_dip,
             split_active,
