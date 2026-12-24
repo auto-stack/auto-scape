@@ -198,6 +198,7 @@ struct SyncSnapshot {
     settings_section: String,
     window_chrome: WindowChromeSyncRow,
     login_prompt: LoginPromptSyncRow,
+    vault_save: VaultSaveSyncRow,
     loading_view: LoadingViewSyncRow,
     proxy_quick: ProxyQuickSyncRow,
     zero_omega: ZeroOmegaSyncRow,
@@ -291,6 +292,16 @@ struct LoginPromptSyncRow {
     origin: String,
     matched_count: i32,
     vault_locked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VaultSaveSyncRow {
+    visible: bool,
+    origin: String,
+    username: String,
+    is_update: bool,
+    locked: bool,
+    error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1270,6 +1281,24 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             matched_count: host.login_prompt_matched_count() as i32,
             vault_locked: !host.vault().is_unlocked(),
         },
+        vault_save: match host.pending_credential_save_for_active_tab() {
+            Some(p) => VaultSaveSyncRow {
+                visible: true,
+                origin: p.origin.clone(),
+                username: p.username.clone(),
+                is_update: p.is_update,
+                locked: !host.vault().is_unlocked(),
+                error: host.vault_save_error().to_string(),
+            },
+            None => VaultSaveSyncRow {
+                visible: false,
+                origin: String::new(),
+                username: String::new(),
+                is_update: false,
+                locked: !host.vault().is_unlocked(),
+                error: String::new(),
+            },
+        },
         loading_view: {
             const SPINNER: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
             let frame = SPINNER[(host.tick_no() / 2) % SPINNER.len()];
@@ -2117,6 +2146,21 @@ impl AutoShellRuntime {
                     AceStateValue::Str(snap.login_prompt.origin.clone()),
                     AceStateValue::Int(snap.login_prompt.matched_count),
                     AceStateValue::Bool(snap.login_prompt.vault_locked),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.vault_save != snap.vault_save) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncVaultSave",
+                &[
+                    AceStateValue::Bool(snap.vault_save.visible),
+                    AceStateValue::Str(snap.vault_save.origin.clone()),
+                    AceStateValue::Str(snap.vault_save.username.clone()),
+                    AceStateValue::Bool(snap.vault_save.is_update),
+                    AceStateValue::Bool(snap.vault_save.locked),
+                    AceStateValue::Str(snap.vault_save.error.clone()),
                 ],
             )?;
         }
@@ -3014,6 +3058,14 @@ impl AutoShellRuntime {
             "login_prompt_fill" => host.login_prompt_fill_or_open_vault().map(|_| ()),
             "login_prompt_dismiss" => {
                 host.dismiss_login_prompt();
+                Ok(())
+            }
+            "vault_save_confirm" => {
+                let mp = (!arg.trim().is_empty()).then_some(arg);
+                host.vault_confirm_pending_save(mp).map(|_| ())
+            }
+            "vault_save_dismiss" => {
+                host.vault_dismiss_pending_save();
                 Ok(())
             }
             "toggle_proxy_enabled" => host.toggle_proxy_enabled().map(|_| ()),

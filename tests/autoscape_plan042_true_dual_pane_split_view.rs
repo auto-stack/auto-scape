@@ -53,6 +53,7 @@ fn plan042_split_geometry_and_webview_pane_rects() {
             find_open: false,
             has_failure_banner: false,
             has_pending_banner: false,
+            has_vault_banner: false,
             tab_strip_drag_left_dip: 0.0,
             split_active: false,
             split_primary_tab_id: None,

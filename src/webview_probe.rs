@@ -243,6 +243,22 @@ pub enum WebViewCommand {
         tab_id: usize,
         event: DesktopWebInput,
     },
+    /// PLAN-068: Execute a trusted host-generated credential vault script (autofill / picker sync).
+    /// Unlike `Eval`, this is allowed outside `--webview-probe` because script bodies come solely
+    /// from `credential_vault::build_*` builders with double origin checks and JSON escaping.
+    ExecuteVaultScript {
+        tab_id: usize,
+        script: String,
+    },
+    /// PLAN-068: Push redacted `{ id, username, has_totp }` summaries (ZERO passwords) to the
+    /// tab's nonce-scoped CDP vault picker closure.
+    SyncVaultPicker {
+        tab_id: usize,
+        origin: String,
+        locked: bool,
+        has_vault_file: bool,
+        items: Vec<crate::credential_vault::AutofillMatchSummary>,
+    },
 }
 
 /// PLAN-062: Pure desktop surface key for `live-surface://<key>` and `media_poster`.
@@ -542,6 +558,25 @@ pub enum WebViewOutcome {
         host: String,
         error_text: String,
     },
+    /// PLAN-068: Login form submission captured via the private nonce-scoped CDP bridge.
+    /// NEVER written to `state.report`.
+    CredentialSubmitCaptured {
+        tab_id: usize,
+        origin: String,
+        username: String,
+        password: String,
+    },
+    /// PLAN-068: User selected a saved username from the in-page Shadow DOM picker dropdown.
+    VaultPickCredential {
+        tab_id: usize,
+        origin: String,
+        entry_id: String,
+    },
+    /// PLAN-068: User clicked the locked-vault row inside the in-page picker dropdown.
+    VaultUnlockRequested {
+        tab_id: usize,
+        origin: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -556,6 +591,7 @@ pub struct WebViewLayout {
     pub find_open: bool,
     pub has_failure_banner: bool,
     pub has_pending_banner: bool,
+    pub has_vault_banner: bool,
     pub tab_strip_drag_left_dip: f32,
     pub split_active: bool,
     pub split_primary_tab_id: Option<usize>,
@@ -588,6 +624,9 @@ pub fn compute_bounds_from_client(
     }
     if layout.has_pending_banner {
         top_dip += 32.0;
+    }
+    if layout.has_vault_banner {
+        top_dip += 38.0;
     }
     let bottom_dip = 26.0; // status bar
     let base_right = if layout.favorites_panel_open {
@@ -953,6 +992,177 @@ fn install_network_failure_tracker(
 }
 
 #[derive(Clone)]
+struct VaultBridgeReceiver {
+    receiver: ICoreWebView2DevToolsProtocolEventReceiver,
+    token: i64,
+    nonce: String,
+}
+
+impl VaultBridgeReceiver {
+    fn detach(&self) {
+        let _ = unsafe { self.receiver.remove_DevToolsProtocolEventReceived(self.token) };
+    }
+}
+
+fn generate_vault_bridge_nonce(tab_id: usize, env_gen: u64, ctrl_gen: u64) -> String {
+    use sha2::{Digest, Sha256};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut h = Sha256::new();
+    h.update(b"autoscape-vault-bridge-v1");
+    h.update(std::process::id().to_le_bytes());
+    h.update(tab_id.to_le_bytes());
+    h.update(env_gen.to_le_bytes());
+    h.update(ctrl_gen.to_le_bytes());
+    h.update(nanos.to_le_bytes());
+    let d = h.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &d[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn install_vault_bridge(
+    tab_id: usize,
+    env_gen: u64,
+    ctrl_gen: u64,
+    webview: &ICoreWebView2,
+) -> Option<VaultBridgeReceiver> {
+    let ev_name = HSTRING::from("Runtime.bindingCalled");
+    let receiver = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_name.as_ptr()))
+    }
+    .ok()?;
+    let nonce = generate_vault_bridge_nonce(tab_id, env_gen, ctrl_gen);
+    let expected_nonce = nonce.clone();
+    let mut token = 0i64;
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw = PWSTR::null();
+        if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+            return Ok(());
+        }
+        let outer_str = take_pwstr(raw);
+        let Ok(outer) = serde_json::from_str::<serde_json::Value>(&outer_str) else {
+            return Ok(());
+        };
+        if outer.get("name").and_then(|v| v.as_str()) != Some("__autoscapeVault") {
+            return Ok(());
+        }
+        let Some(payload_str) = outer.get("payload").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_str) else {
+            return Ok(());
+        };
+        if payload.get("nonce").and_then(|v| v.as_str()) != Some(expected_nonce.as_str()) {
+            return Ok(());
+        }
+        let msg_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match msg_type {
+            "login_submit" => {
+                let origin = payload
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let username = payload
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let password = payload
+                    .get("password")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !origin.is_empty() && !username.trim().is_empty() && !password.is_empty() {
+                    with_probe(|state| {
+                        // Security invariant: NEVER write credential payloads into `state.report`.
+                        state.outcomes.push_back(WebViewOutcome::CredentialSubmitCaptured {
+                            tab_id,
+                            origin,
+                            username,
+                            password,
+                        });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                    });
+                }
+            }
+            "pick_credential" => {
+                let origin = payload
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let entry_id = payload
+                    .get("entry_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !origin.is_empty() && !entry_id.is_empty() {
+                    with_probe(|state| {
+                        state.outcomes.push_back(WebViewOutcome::VaultPickCredential {
+                            tab_id,
+                            origin,
+                            entry_id,
+                        });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                    });
+                }
+            }
+            "request_unlock" => {
+                let origin = payload
+                    .get("origin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !origin.is_empty() {
+                    with_probe(|state| {
+                        state
+                            .outcomes
+                            .push_back(WebViewOutcome::VaultUnlockRequested { tab_id, origin });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }));
+    if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.is_err() {
+        return None;
+    }
+
+    send_cdp_fire_and_forget(webview, "Runtime.enable", "{}");
+    send_cdp_fire_and_forget(
+        webview,
+        "Runtime.addBinding",
+        r#"{"name":"__autoscapeVault"}"#,
+    );
+    send_cdp_fire_and_forget(webview, "Page.enable", "{}");
+    let bridge_src = crate::credential_vault::build_vault_document_bridge_script(&nonce);
+    let add_script_params = json!({ "source": bridge_src }).to_string();
+    send_cdp_fire_and_forget(
+        webview,
+        "Page.addScriptToEvaluateOnNewDocument",
+        &add_script_params,
+    );
+
+    Some(VaultBridgeReceiver {
+        receiver,
+        token,
+        nonce,
+    })
+}
+
+#[derive(Clone)]
 struct TabComHandle {
     controller: ICoreWebView2Controller,
     webview: ICoreWebView2,
@@ -961,6 +1171,7 @@ struct TabComHandle {
     screencast_receiver: Option<ICoreWebView2DevToolsProtocolEventReceiver>,
     screencast_token: i64,
     net_receivers: Option<NetworkFailureReceivers>,
+    vault_bridge: Option<VaultBridgeReceiver>,
 }
 
 #[derive(Clone)]
@@ -3140,6 +3351,7 @@ fn attach_ready_controller(
     }
 
     let net_receivers = install_network_failure_tracker(tab_id, &webview);
+    let vault_bridge = install_vault_bridge(tab_id, env_gen, ctrl_gen, &webview);
 
     let already_audited = with_probe(|state| {
         state.last_controller_closed_at = None;
@@ -3160,6 +3372,7 @@ fn attach_ready_controller(
                 screencast_receiver,
                 screencast_token,
                 net_receivers,
+                vault_bridge,
             },
         );
         audited
@@ -4006,6 +4219,21 @@ unsafe fn configure_security_and_handlers(
                     );
                 }
 
+                let vault_nonce = with_probe(|state| {
+                    state
+                        .com_tabs
+                        .get(&tab_id)
+                        .and_then(|c| c.vault_bridge.as_ref().map(|b| b.nonce.clone()))
+                })
+                .flatten();
+                if let Some(nonce) = vault_nonce {
+                    let bridge_js = HSTRING::from(
+                        crate::credential_vault::build_vault_document_bridge_script(&nonce),
+                    );
+                    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = wv.ExecuteScript(PCWSTR::from_raw(bridge_js.as_ptr()), &noop);
+                }
+
                 let probe_script =
                     HSTRING::from(crate::credential_vault::build_login_form_probe_script());
                 let fallback_origin = probe_url;
@@ -4577,6 +4805,9 @@ unsafe fn configure_security_and_handlers(
                     "event": "webview_got_focus",
                     "tab_id": tab_id,
                 }));
+                if state.last_layout.is_some_and(|l| l.open_menu) {
+                    push_probe_outcome!(state, WebViewOutcome::MenuDismissed);
+                }
             });
             Ok(())
         })),
@@ -6012,6 +6243,10 @@ enum DeferredComAction {
         tab_id: usize,
         webview: ICoreWebView2,
     },
+    ExecuteVaultScript {
+        webview: ICoreWebView2,
+        script: String,
+    },
 }
 
 /// UI 线程 tick 驱动：执行宿主发出的 WebView2 命令、同步视口几何与菜单叠加观测，并
@@ -6309,6 +6544,12 @@ pub fn sync_on_ui_thread(
                         let coms = std::mem::take(&mut state.com_tabs);
                         state.apply_cache.clear();
                         for (_, com) in coms {
+                            if let Some(net) = &com.net_receivers {
+                                net.detach();
+                            }
+                            if let Some(vb) = &com.vault_bridge {
+                                vb.detach();
+                            }
                             let _ = unsafe { com.controller.Close() };
                         }
                         if let Some(spare) = state.spare_controller.take() {
@@ -6506,6 +6747,40 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::ExecuteVaultScript { tab_id, script } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::ExecuteVaultScript {
+                            webview: com.webview.clone(),
+                            script,
+                        });
+                    }
+                }
+                WebViewCommand::SyncVaultPicker {
+                    tab_id,
+                    origin,
+                    locked,
+                    has_vault_file,
+                    items,
+                } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        if let Some(vb) = &com.vault_bridge {
+                            if let Ok(script) =
+                                crate::credential_vault::build_vault_picker_update_script(
+                                    &vb.nonce,
+                                    &origin,
+                                    locked,
+                                    has_vault_file,
+                                    &items,
+                                )
+                            {
+                                actions.push(DeferredComAction::ExecuteVaultScript {
+                                    webview: com.webview.clone(),
+                                    script,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
         if state.pending_crash_renderer {
@@ -6584,6 +6859,9 @@ pub fn sync_on_ui_thread(
             DeferredComAction::CloseTab(com) => {
                 if let Some(net) = &com.net_receivers {
                     net.detach();
+                }
+                if let Some(vb) = &com.vault_bridge {
+                    vb.detach();
                 }
                 if let Some(receiver) = &com.screencast_receiver {
                     let _ = unsafe {
@@ -7072,6 +7350,13 @@ pub fn sync_on_ui_thread(
             DeferredComAction::DesktopKickScreenshot { tab_id, webview } => {
                 request_desktop_screenshot_kick(tab_id, &webview);
             }
+            DeferredComAction::ExecuteVaultScript { webview, script } => {
+                let hscript = HSTRING::from(script.as_str());
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = unsafe {
+                    webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
+                };
+            }
         }
     }
 
@@ -7231,6 +7516,9 @@ pub fn close_all_on_ui_thread() {
     for (_, com) in coms {
         if let Some(net) = &com.net_receivers {
             net.detach();
+        }
+        if let Some(vb) = &com.vault_bridge {
+            vb.detach();
         }
         if let Some(receiver) = &com.screencast_receiver {
             let _ = unsafe { receiver.remove_DevToolsProtocolEventReceived(com.screencast_token) };

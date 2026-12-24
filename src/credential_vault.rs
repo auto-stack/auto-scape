@@ -444,6 +444,29 @@ pub struct AutofillAuditRecord {
     pub outcome: String,
 }
 
+/// Pending login submission captured from a WebView2 form submit, held only in memory
+/// until the user confirms save/update or dismisses the prompt. Password bytes are zeroized on Drop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingCredentialSave {
+    pub tab_id: usize,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+    pub is_update: bool,
+    pub existing_id: Option<String>,
+}
+
+impl Drop for PendingCredentialSave {
+    fn drop(&mut self) {
+        unsafe {
+            for b in self.password.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        self.password.clear();
+    }
+}
+
 pub struct CredentialVault {
     path: PathBuf,
     master_passphrase: Option<String>,
@@ -469,6 +492,10 @@ impl CredentialVault {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn has_vault_file(&self) -> bool {
+        self.path.exists()
     }
 
     pub fn create_or_unlock(path: PathBuf, master_password: &str) -> Result<Self, String> {
@@ -706,6 +733,20 @@ impl CredentialVault {
         }
         self.entries.iter().find(|e| e.id == id)
     }
+
+    pub fn find_by_origin_and_username(&self, origin: &str, username: &str) -> Option<&CredentialEntry> {
+        if !self.is_unlocked() {
+            return None;
+        }
+        let norm = normalize_exact_origin(origin).ok()?;
+        let user_l = username.trim().to_ascii_lowercase();
+        if user_l.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.origin == norm && e.username.trim().to_ascii_lowercase() == user_l)
+    }
 }
 
 /// Builds a safe, double-origin-checked WebView2 DOM autofill script.
@@ -756,7 +797,7 @@ pub fn build_webview_autofill_script(
   let userEl = null;
   const form = pwEl ? pwEl.form : null;
   const scope = form || document;
-  userEl = Array.from(scope.querySelectorAll('input[autocomplete="username"], input[autocomplete="email"], input[type="email"]')).find(isVisible) || null;
+  userEl = Array.from(scope.querySelectorAll('input[autocomplete="username"], input[autocomplete="email"], input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[id*="user" i], input[id*="email" i]')).find(isVisible) || null;
   if (!userEl && pwEl) {{
     const all = Array.from(scope.querySelectorAll('input[type="text"], input:not([type])')).filter(isVisible);
     for (let i = all.length - 1; i >= 0; i--) {{
@@ -799,6 +840,406 @@ pub fn build_login_form_probe_script() -> &'static str {
   const otp_inputs = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="totp" i], input[name*="code" i]')).filter(isVisible).length;
   return { origin: window.location.origin, password_inputs, otp_inputs };
 })()"#
+}
+
+/// Builds the private CDP-backed per-document script for:
+/// 1. Capturing login submissions (`submit`, submit-button `click`, password `Enter`)
+/// 2. Showing a Chrome-style Shadow DOM username picker dropdown under focused login inputs.
+///
+/// Security invariants:
+/// - NEVER enables WebMessage or host objects.
+/// - Captures & deletes `window.__autoscapeVault` binding if present; authenticates every
+///   message with `nonce`.
+/// - Stores ONLY redacted `{ id, username, has_totp }` summaries — NEVER holds plaintext passwords.
+pub fn build_vault_document_bridge_script(nonce: &str) -> String {
+    let nonce_js = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    let key_js = serde_json::to_string(&format!("__as_vb_{nonce}")).unwrap_or_else(|_| "\"__as_vb\"".to_string());
+    let ev_js = serde_json::to_string(&format!("__as_vu_{nonce}")).unwrap_or_else(|_| "\"__as_vu\"".to_string());
+    format!(
+        r#"(function() {{
+  const NONCE = {nonce_js};
+  const GUARD_KEY = {key_js};
+  const UPDATE_EVENT = {ev_js};
+  if (window[GUARD_KEY]) return;
+  try {{ Object.defineProperty(window, GUARD_KEY, {{ value: true, enumerable: false, configurable: false }}); }} catch (_) {{ window[GUARD_KEY] = true; }}
+
+  let bindingFn = null;
+  const grabBinding = () => {{
+    if (bindingFn) return bindingFn;
+    try {{
+      if (typeof window.__autoscapeVault === "function") {{
+        bindingFn = window.__autoscapeVault;
+        try {{ delete window.__autoscapeVault; }} catch (_) {{}}
+      }}
+    }} catch (_) {{}}
+    return bindingFn;
+  }};
+  grabBinding();
+
+  const send = (payload) => {{
+    const fn = grabBinding();
+    if (!fn) return false;
+    try {{
+      fn(JSON.stringify(Object.assign({{ nonce: NONCE }}, payload)));
+      return true;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+
+  const isVisible = (el) => {{
+    if (!el || el.disabled || el.readOnly) return false;
+    const t = (el.getAttribute("type") || "").toLowerCase();
+    if (t === "hidden" || t === "checkbox" || t === "radio" || t === "submit" || t === "button" || t === "reset" || t === "file") return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }};
+
+  const visiblePasswordInputs = (scope) =>
+    Array.from((scope || document).querySelectorAll('input[type="password"]')).filter(isVisible);
+
+  const findUsernameInput = (pwEl) => {{
+    const form = pwEl && pwEl.form ? pwEl.form : null;
+    const scope = form || document;
+    const preferred = Array.from(scope.querySelectorAll(
+      'input[autocomplete="username"], input[autocomplete="email"], input[type="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[id*="user" i], input[id*="email" i]'
+    )).filter(isVisible);
+    if (preferred.length > 0) return preferred[0];
+    if (pwEl) {{
+      const all = Array.from(scope.querySelectorAll('input[type="text"], input:not([type])')).filter(isVisible);
+      for (let i = all.length - 1; i >= 0; i--) {{
+        if (all[i].compareDocumentPosition(pwEl) & Node.DOCUMENT_POSITION_FOLLOWING) {{
+          return all[i];
+        }}
+      }}
+    }}
+    return null;
+  }};
+
+  const isLikelyUsernameInput = (el) => {{
+    if (!el || el.tagName !== "INPUT" || !isVisible(el)) return false;
+    const t = (el.getAttribute("type") || "text").toLowerCase();
+    if (t === "password") return true;
+    if (t !== "text" && t !== "email" && t !== "tel" && t !== "search" && t !== "") return false;
+    const pwList = visiblePasswordInputs(el.form || document);
+    if (pwList.length === 0) return false;
+    const matched = findUsernameInput(pwList[0]);
+    if (matched === el) return true;
+    const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+    const nm = (el.getAttribute("name") || "").toLowerCase();
+    const id = (el.getAttribute("id") || "").toLowerCase();
+    return ac === "username" || ac === "email" || /user|email|login/.test(nm) || /user|email|login/.test(id);
+  }};
+
+  // ── 1. Submission capture with 1500ms dedup ──
+  let lastSubmitSig = "";
+  let lastSubmitTs = 0;
+  const captureSubmission = (scope) => {{
+    const pws = visiblePasswordInputs(scope || document);
+    const pwEl = pws.find((p) => p.value && p.value.length > 0);
+    if (!pwEl) return;
+    const userEl = findUsernameInput(pwEl);
+    const username = userEl && userEl.value ? userEl.value.trim() : "";
+    const password = pwEl.value || "";
+    if (!username || !password) return;
+    const origin = window.location.origin;
+    if (!origin || !/^https?:\/\//i.test(origin)) return;
+    const now = Date.now();
+    const sig = origin + "\0" + username + "\0" + password;
+    if (sig === lastSubmitSig && (now - lastSubmitTs) < 1500) return;
+    lastSubmitSig = sig;
+    lastSubmitTs = now;
+    send({{ type: "login_submit", origin, username, password }});
+  }};
+
+  document.addEventListener("submit", (e) => {{
+    captureSubmission(e.target && e.target.querySelectorAll ? e.target : document);
+  }}, true);
+
+  document.addEventListener("click", (e) => {{
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const btn = target.closest('button, input[type="submit"], input[type="button"], [role="button"]');
+    if (!btn) return;
+    const type = (btn.getAttribute("type") || "").toLowerCase();
+    const text = (btn.textContent || btn.value || "").trim().toLowerCase();
+    const isSubmitLike = type === "submit" || /login|log in|sign in|signin|submit|登录|登陆|登 录/.test(text);
+    if (!isSubmitLike) return;
+    captureSubmission(btn.form || document);
+  }}, true);
+
+  document.addEventListener("keydown", (e) => {{
+    if (e.key === "Enter" && e.target && e.target.tagName === "INPUT" && (e.target.type || "").toLowerCase() === "password") {{
+      captureSubmission(e.target.form || document);
+    }}
+  }}, true);
+
+  // ── 2. Chrome-style Shadow DOM username picker dropdown ──
+  const state = {{ locked: true, hasVault: false, items: [] }};
+  let hostEl = null;
+  let listEl = null;
+  let activeInput = null;
+  let highlightedIdx = -1;
+  let visibleRows = [];
+
+  const ensureDropdown = () => {{
+    if (hostEl && hostEl.isConnected) return;
+    hostEl = document.createElement("div");
+    hostEl.setAttribute("data-autoscape-vault-picker", "1");
+    hostEl.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;display:none;pointer-events:auto;";
+    const shadow = hostEl.attachShadow({{ mode: "closed" }});
+    const style = document.createElement("style");
+    style.textContent = `
+      .panel {{
+        box-sizing: border-box;
+        min-width: 220px;
+        max-width: 360px;
+        max-height: 240px;
+        overflow-y: auto;
+        background: #ffffff;
+        color: #1f2328;
+        border: 1px solid #d0d7de;
+        border-radius: 8px;
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+        font-family: "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+        font-size: 13px;
+        padding: 4px;
+      }}
+      .hdr {{
+        padding: 4px 8px;
+        font-size: 11px;
+        color: #57606a;
+        border-bottom: 1px solid #eaeef2;
+        margin-bottom: 2px;
+      }}
+      .row {{
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        user-select: none;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }}
+      .row:hover, .row.active {{
+        background: #eef2ff;
+        color: #1e3a8a;
+      }}
+      .sub {{
+        margin-left: auto;
+        font-size: 11px;
+        color: #6b7280;
+      }}
+    `;
+    listEl = document.createElement("div");
+    listEl.className = "panel";
+    shadow.appendChild(style);
+    shadow.appendChild(listEl);
+    (document.documentElement || document.body).appendChild(hostEl);
+  }};
+
+  const hideDropdown = () => {{
+    if (hostEl) hostEl.style.display = "none";
+    highlightedIdx = -1;
+    visibleRows = [];
+  }};
+
+  const positionDropdown = (el) => {{
+    if (!hostEl || !listEl || !el) return;
+    const r = el.getBoundingClientRect();
+    const width = Math.max(220, Math.min(360, r.width));
+    listEl.style.width = width + "px";
+    const left = Math.max(4, Math.min(window.innerWidth - width - 4, r.left));
+    const top = Math.min(window.innerHeight - 8, r.bottom + 2);
+    hostEl.style.left = left + "px";
+    hostEl.style.top = top + "px";
+  }};
+
+  const renderDropdown = (el) => {{
+    if (!el || !isLikelyUsernameInput(el)) {{
+      hideDropdown();
+      return;
+    }}
+    const hasPw = visiblePasswordInputs(el.form || document).length > 0;
+    if (!hasPw) {{
+      hideDropdown();
+      return;
+    }}
+    const rows = [];
+    if (state.locked) {{
+      if (state.hasVault) {{
+        rows.push({{ kind: "unlock", label: "🔒 AutoScape 凭据保险库已锁定 · 点击解锁填充", sub: "" }});
+      }}
+    }} else if (Array.isArray(state.items) && state.items.length > 0) {{
+      const isPw = (el.getAttribute("type") || "").toLowerCase() === "password";
+      const q = isPw ? "" : (el.value || "").trim().toLowerCase();
+      const sorted = state.items.slice().sort((a, b) => {{
+        const am = q && a.username.toLowerCase().startsWith(q) ? 0 : (q && a.username.toLowerCase().includes(q) ? 1 : 2);
+        const bm = q && b.username.toLowerCase().startsWith(q) ? 0 : (q && b.username.toLowerCase().includes(q) ? 1 : 2);
+        return am - bm;
+      }});
+      for (const item of sorted) {{
+        rows.push({{ kind: "cred", id: item.id, label: item.username, sub: item.has_totp ? "含 OTP" : "自动填充" }});
+      }}
+    }}
+    if (rows.length === 0) {{
+      hideDropdown();
+      return;
+    }}
+    ensureDropdown();
+    activeInput = el;
+    visibleRows = rows;
+    if (highlightedIdx >= rows.length) highlightedIdx = -1;
+    listEl.innerHTML = "";
+    const hdr = document.createElement("div");
+    hdr.className = "hdr";
+    hdr.textContent = "AutoScape 凭据保险库";
+    listEl.appendChild(hdr);
+    rows.forEach((row, idx) => {{
+      const div = document.createElement("div");
+      div.className = "row" + (idx === highlightedIdx ? " active" : "");
+      div.setAttribute("data-vault-idx", String(idx));
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = row.label;
+      div.appendChild(labelSpan);
+      if (row.sub) {{
+        const subSpan = document.createElement("span");
+        subSpan.className = "sub";
+        subSpan.textContent = row.sub;
+        div.appendChild(subSpan);
+      }}
+      div.addEventListener("mousedown", (ev) => {{
+        ev.preventDefault();
+        ev.stopPropagation();
+        selectRow(row);
+      }});
+      listEl.appendChild(div);
+    }});
+    positionDropdown(el);
+    hostEl.style.display = "block";
+  }};
+
+  const selectRow = (row) => {{
+    hideDropdown();
+    if (!row) return;
+    if (row.kind === "cred") {{
+      send({{ type: "pick_credential", origin: window.location.origin, entry_id: row.id }});
+    }} else if (row.kind === "unlock") {{
+      send({{ type: "request_unlock", origin: window.location.origin }});
+    }}
+  }};
+
+  window.addEventListener(UPDATE_EVENT, (ev) => {{
+    const d = ev && ev.detail;
+    if (!d) return;
+    state.locked = !!d.locked;
+    state.hasVault = !!d.hasVault;
+    state.items = Array.isArray(d.items) ? d.items.map((x) => ({{
+      id: String(x.id || ""),
+      username: String(x.username || ""),
+      has_totp: !!x.has_totp
+    }})) : [];
+    if (activeInput && document.activeElement === activeInput) {{
+      renderDropdown(activeInput);
+    }}
+  }});
+
+  document.addEventListener("focusin", (e) => {{
+    if (isLikelyUsernameInput(e.target)) {{
+      renderDropdown(e.target);
+    }} else {{
+      hideDropdown();
+    }}
+  }}, true);
+
+  document.addEventListener("click", (e) => {{
+    if (hostEl && (e.target === hostEl || hostEl.contains(e.target))) return;
+    if (isLikelyUsernameInput(e.target)) {{
+      renderDropdown(e.target);
+    }} else {{
+      hideDropdown();
+    }}
+  }}, true);
+
+  document.addEventListener("input", (e) => {{
+    if (activeInput === e.target && isLikelyUsernameInput(e.target)) {{
+      renderDropdown(e.target);
+    }}
+  }}, true);
+
+  document.addEventListener("keydown", (e) => {{
+    if (!hostEl || hostEl.style.display === "none") return;
+    if (e.key === "Escape") {{
+      hideDropdown();
+      return;
+    }}
+    if (e.key === "ArrowDown" && visibleRows.length > 0) {{
+      e.preventDefault();
+      highlightedIdx = (highlightedIdx + 1) % visibleRows.length;
+      renderDropdown(activeInput);
+      return;
+    }}
+    if (e.key === "ArrowUp" && visibleRows.length > 0) {{
+      e.preventDefault();
+      highlightedIdx = highlightedIdx <= 0 ? visibleRows.length - 1 : highlightedIdx - 1;
+      renderDropdown(activeInput);
+      return;
+    }}
+    if (e.key === "Enter" && highlightedIdx >= 0 && highlightedIdx < visibleRows.length) {{
+      e.preventDefault();
+      selectRow(visibleRows[highlightedIdx]);
+    }}
+  }}, true);
+
+  window.addEventListener("scroll", () => {{
+    if (hostEl && hostEl.style.display === "block" && activeInput) positionDropdown(activeInput);
+  }}, true);
+  window.addEventListener("resize", () => {{
+    if (hostEl && hostEl.style.display === "block" && activeInput) positionDropdown(activeInput);
+  }}, true);
+}})()"#
+    )
+}
+
+/// Builds a strictly redacted JS dispatch script that pushes ONLY `{ id, username, has_totp }`
+/// summaries (zero passwords) into the page's nonce-scoped vault picker closure.
+pub fn build_vault_picker_update_script(
+    nonce: &str,
+    expected_origin: &str,
+    locked: bool,
+    has_vault_file: bool,
+    items: &[AutofillMatchSummary],
+) -> Result<String, String> {
+    let norm_origin = normalize_exact_origin(expected_origin)?;
+    let origin_js = serde_json::to_string(&norm_origin).map_err(|e| e.to_string())?;
+    let ev_js = serde_json::to_string(&format!("__as_vu_{nonce}")).map_err(|e| e.to_string())?;
+    let redacted: Vec<serde_json::Value> = items
+        .iter()
+        .map(|it| {
+            serde_json::json!({
+                "id": it.id,
+                "username": it.username,
+                "has_totp": it.has_totp,
+            })
+        })
+        .collect();
+    let detail_js = serde_json::to_string(&serde_json::json!({
+        "locked": locked,
+        "hasVault": has_vault_file,
+        "items": redacted,
+    }))
+    .map_err(|e| e.to_string())?;
+    Ok(format!(
+        r#"(function() {{
+  const expectedOrigin = {origin_js};
+  if (window.location.origin !== expectedOrigin) return false;
+  window.dispatchEvent(new CustomEvent({ev_js}, {{ detail: {detail_js} }}));
+  return true;
+}})()"#
+    ))
 }
 
 pub fn generate_strong_password(len: usize, seed_entropy: &[u8]) -> String {
@@ -951,6 +1392,73 @@ mod tests {
         assert!(!vault.check_auto_lock(59_999));
         assert!(vault.check_auto_lock(61_000));
         assert!(!vault.is_unlocked());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan068_find_by_origin_username_and_bridge_scripts() {
+        let dir = std::env::temp_dir().join(format!("autoscape-vault-p068-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = CredentialVault::vault_path(&dir);
+        let mut vault = CredentialVault::create_or_unlock(path, "Master!68").unwrap();
+        assert!(vault.has_vault_file());
+        vault
+            .add_or_update(CredentialEntry {
+                id: "u1".into(),
+                origin: "https://shop.example.test".into(),
+                username: "Alice@Example.Test".into(),
+                password: "SUPER-SECRET-PW-068".into(),
+                totp_secret: None,
+                passkey_rp_id: None,
+                notes: String::new(),
+                updated_at_ms: 0,
+            })
+            .unwrap();
+        assert!(vault
+            .find_by_origin_and_username("https://shop.example.test/login", "alice@example.test")
+            .is_some());
+        assert!(vault
+            .find_by_origin_and_username("http://shop.example.test/login", "alice@example.test")
+            .is_none());
+        assert!(vault
+            .find_by_origin_and_username("https://evil.shop.example.test", "alice@example.test")
+            .is_none());
+
+        let pending = PendingCredentialSave {
+            tab_id: 1,
+            origin: "https://shop.example.test".into(),
+            username: "alice@example.test".into(),
+            password: "temp".into(),
+            is_update: false,
+            existing_id: None,
+        };
+        drop(pending);
+
+        let bridge = build_vault_document_bridge_script("nonce-xyz");
+        assert!(bridge.contains("window.__autoscapeVault"));
+        assert!(bridge.contains("delete window.__autoscapeVault"));
+        assert!(bridge.contains("nonce-xyz"));
+        assert!(bridge.contains("login_submit"));
+        assert!(bridge.contains("pick_credential"));
+        assert!(bridge.contains("request_unlock"));
+        assert!(bridge.contains("attachShadow"));
+
+        let summaries = vault.matched_summaries_for_url("https://shop.example.test/login", 10);
+        let update_js = build_vault_picker_update_script(
+            "nonce-xyz",
+            "https://shop.example.test/login",
+            false,
+            true,
+            &summaries,
+        )
+        .unwrap();
+        assert!(update_js.contains("window.location.origin !== expectedOrigin"));
+        assert!(update_js.contains("\"__as_vu_nonce-xyz\""));
+        assert!(update_js.contains("Alice@Example.Test"));
+        assert!(!update_js.contains("SUPER-SECRET-PW-068"));
+        assert!(build_vault_picker_update_script("n", "ftp://bad", false, true, &[]).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

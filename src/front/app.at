@@ -242,6 +242,10 @@ widget App {
         LoginPromptFill,
         LoginPromptDismiss,
         SyncLoginPrompt(bool, str, int, bool),
+        EditVaultSaveMaster(str),
+        VaultSaveConfirm,
+        VaultSaveDismiss,
+        SyncVaultSave(bool, str, str, bool, bool, str),
         SyncLoadingView(bool, str, str, bool),
         ToggleProxyEnabled,
         SyncProxyQuick(bool, str, str),
@@ -483,6 +487,13 @@ widget App {
         var login_prompt_origin str = ""
         var login_prompt_matched int = 0
         var login_prompt_locked bool = true
+        var vault_save_visible bool = false
+        var vault_save_origin str = ""
+        var vault_save_user str = ""
+        var vault_save_is_update bool = false
+        var vault_save_locked bool = true
+        var vault_save_error str = ""
+        var vault_save_master_input str = ""
         var loading_view_visible bool = false
         var loading_view_url str = ""
         var loading_view_label str = "⠋ 正在加载页面..."
@@ -769,6 +780,53 @@ widget App {
                             if .failure_web_host != "" {
                                 button f"${.failure_web_host} 加入代理并重试" { onclick: .OmegaQuickAddAndRetry, style: "px-2 py-1 rounded-md bg-secondary text-secondary-foreground border text-sm hover:bg-accent" }
                             }
+                        }
+                    }
+                    if .vault_save_visible {
+                        row (style: "w-full h-[38px] px-3 gap-2 items-center bg-background border-b") {
+                            if .vault_save_locked {
+                                text f"🔑 保存 ${.vault_save_origin} (${.vault_save_user})：" { style: "text-xs font-medium text-foreground truncate" }
+                                input {
+                                    value: .vault_save_master_input
+                                    placeholder: "输入保险库主密码…"
+                                    oninput: .EditVaultSaveMaster
+                                    onenter: .VaultSaveConfirm
+                                    style: "w-44 h-6 px-2 rounded border bg-muted text-xs text-foreground"
+                                }
+                                button "解锁并保存" { onclick: .VaultSaveConfirm, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                                button "暂不保存" { onclick: .VaultSaveDismiss, style: "h-6 px-2 rounded bg-transparent border text-xs text-muted-foreground hover:bg-accent shrink-0" }
+                                if .vault_save_error != "" {
+                                    text .vault_save_error { style: "text-xs text-destructive truncate" }
+                                }
+                            } else if .vault_save_is_update {
+                                text f"🔑 是否更新 ${.vault_save_origin} (${.vault_save_user}) 的密码到保险库？" { style: "text-xs font-medium text-foreground truncate" }
+                                button "更新密码" { onclick: .VaultSaveConfirm, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                                button "暂不保存" { onclick: .VaultSaveDismiss, style: "h-6 px-2 rounded bg-transparent border text-xs text-muted-foreground hover:bg-accent shrink-0" }
+                                if .vault_save_error != "" {
+                                    text .vault_save_error { style: "text-xs text-destructive truncate" }
+                                }
+                            } else {
+                                text f"🔑 是否保存 ${.vault_save_origin} (${.vault_save_user}) 的密码到保险库？" { style: "text-xs font-medium text-foreground truncate" }
+                                button "保存密码" { onclick: .VaultSaveConfirm, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                                button "暂不保存" { onclick: .VaultSaveDismiss, style: "h-6 px-2 rounded bg-transparent border text-xs text-muted-foreground hover:bg-accent shrink-0" }
+                                if .vault_save_error != "" {
+                                    text .vault_save_error { style: "text-xs text-destructive truncate" }
+                                }
+                            }
+                        }
+                    } else if .login_prompt_visible {
+                        row (style: "w-full h-[38px] px-3 gap-2 items-center bg-background border-b") {
+                            text f"🔑 登录表单 ${.login_prompt_origin}" { style: "text-xs font-medium text-foreground truncate" }
+                            if .login_prompt_locked {
+                                button "解锁填充" { onclick: .LoginPromptFill, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                            }
+                            if !.login_prompt_locked && .login_prompt_matched > 0 {
+                                button f"一键填充(${.login_prompt_matched})" { onclick: .LoginPromptFill, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                            }
+                            if !.login_prompt_locked && .login_prompt_matched == 0 {
+                                button "手动保存" { onclick: .LoginPromptFill, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs shrink-0" }
+                            }
+                            button "×" { onclick: .LoginPromptDismiss, style: "h-6 px-1.5 rounded bg-transparent text-xs hover:bg-accent shrink-0" }
                         }
                     }
                     if .pending && !.loading_view_visible && !.suppress_pending_banner {
@@ -1684,21 +1742,6 @@ widget App {
                     button .vault_badge { onclick: .ToggleVaultPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                     button "剪藏" { onclick: .ToggleClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-foreground hover:bg-accent" }
                     button .bilingual_status { onclick: .ToggleBilingualTranslate, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
-                    if .login_prompt_visible {
-                        row (style: "items-center gap-1 px-1.5 rounded bg-secondary text-secondary-foreground text-xs") {
-                            text f"登录表单 ${.login_prompt_origin}" { style: "text-xs font-medium" }
-                            if .login_prompt_locked {
-                                button "解锁填充" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                            }
-                            if !.login_prompt_locked && .login_prompt_matched > 0 {
-                                button f"一键填充(${.login_prompt_matched})" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                            }
-                            if !.login_prompt_locked && .login_prompt_matched == 0 {
-                                button "保存凭据" { onclick: .LoginPromptFill, style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
-                            }
-                            button "×" { onclick: .LoginPromptDismiss, style: "h-5 px-1 rounded bg-transparent text-xs hover:bg-accent" }
-                        }
-                    }
                     if .in_private {
                         text "无痕" { style: "px-1.5 py-0.5 rounded bg-secondary text-secondary-foreground text-xs font-medium" }
                     }
@@ -1922,7 +1965,13 @@ widget App {
                     }
                     if !.vault_unlocked {
                         row (style: "gap-1") {
-                            input .vault_master_input { placeholder: "输入主密码解锁...", oninput: .EditVaultMaster, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                            input {
+                                value: .vault_master_input
+                                placeholder: "输入主密码解锁..."
+                                oninput: .EditVaultMaster
+                                onenter: .VaultUnlock
+                                style: "flex-1 h-7 px-2 rounded border bg-background text-xs"
+                            }
                             button "解锁" { onclick: .VaultUnlock, style: "h-7 px-2 rounded bg-primary text-primary-foreground text-xs" }
                         }
                     } else {
@@ -3261,6 +3310,30 @@ widget App {
             .login_prompt_origin = origin
             .login_prompt_matched = matched
             .login_prompt_locked = locked
+        }
+        .EditVaultSaveMaster(text str) -> {
+            .vault_save_master_input = text
+        }
+        .VaultSaveConfirm -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_save_confirm"
+            .cmd_arg = .vault_save_master_input
+        }
+        .VaultSaveDismiss -> {
+            .vault_save_master_input = ""
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "vault_save_dismiss"
+        }
+        .SyncVaultSave(visible bool, origin str, user str, is_update bool, locked bool, error str) -> {
+            .vault_save_visible = visible
+            .vault_save_origin = origin
+            .vault_save_user = user
+            .vault_save_is_update = is_update
+            .vault_save_locked = locked
+            .vault_save_error = error
+            if !visible {
+                .vault_save_master_input = ""
+            }
         }
         .SyncLoadingView(visible bool, target_url str, label str, suppress_banner bool) -> {
             .loading_view_visible = visible
