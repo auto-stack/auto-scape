@@ -1654,7 +1654,40 @@ impl AutoShellRuntime {
             )?;
         }
 
-        if prev.is_none_or(|p| p.history_state != snap.history_state) {
+        let history_changed = prev.is_none_or(|p| p.history != snap.history);
+        let temp_hide_history = history_changed
+            && snap.history.len() > 10
+            && prev.is_some_and(|p| p.history_state.visible);
+        if temp_hide_history {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncHistory",
+                &[
+                    AceStateValue::Bool(false),
+                    AceStateValue::Str(snap.history_state.filter.clone()),
+                    AceStateValue::Bool(snap.history_state.has_more),
+                    AceStateValue::Bool(snap.history_state.clear_confirm),
+                ],
+            )?;
+        }
+        if history_changed {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearHistoryItems")?;
+            for h in &snap.history {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushHistoryItem",
+                    &[
+                        AceStateValue::Int(h.id),
+                        AceStateValue::Str(h.title.clone()),
+                        AceStateValue::Str(h.address.clone()),
+                        AceStateValue::Str(h.display.clone()),
+                        AceStateValue::Str(h.visited.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        if temp_hide_history || prev.is_none_or(|p| p.history_state != snap.history_state) {
             self.engine.dispatch_with_args(
                 SHELL_INSTANCE_ID,
                 "SyncHistory",
@@ -1725,23 +1758,6 @@ impl AutoShellRuntime {
                         ],
                     )?;
                 }
-            }
-        }
-
-        if prev.is_none_or(|p| p.history != snap.history) {
-            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearHistoryItems")?;
-            for h in &snap.history {
-                self.engine.dispatch_with_args(
-                    SHELL_INSTANCE_ID,
-                    "PushHistoryItem",
-                    &[
-                        AceStateValue::Int(h.id),
-                        AceStateValue::Str(h.title.clone()),
-                        AceStateValue::Str(h.address.clone()),
-                        AceStateValue::Str(h.display.clone()),
-                        AceStateValue::Str(h.visited.clone()),
-                    ],
-                )?;
             }
         }
 
@@ -2337,7 +2353,9 @@ impl AutoShellRuntime {
             } else {
                 self.execute_host_command(host, &kind, &arg, index, &proxy_input)
             };
-            let _ = self.sync_from_host(host, narrow);
+            if let Err(err) = self.sync_from_host(host, narrow) {
+                record_sync_error(host, &err);
+            }
             return exec_res;
         }
 
@@ -3513,6 +3531,21 @@ fn project_element(
         };
     }
 
+    if element.tag != "row"
+        && style_str.is_some_and(|s| {
+            s.split_whitespace()
+                .any(|tok| matches!(tok, "overflow-y-auto" | "overflow-auto"))
+        })
+    {
+        let inner = View::col().children(children).build();
+        let mut sb =
+            View::scrollable(inner).axes(auto_ui_runtime::ui::scroll::ScrollAxes::Y);
+        if let Some(style) = parsed_style {
+            sb = sb.with_style(style);
+        }
+        return sb.build();
+    }
+
     let builder = if element.tag == "row" {
         View::row()
     } else {
@@ -3524,6 +3557,13 @@ fn project_element(
         builder
     };
     builder.children(children).build()
+}
+
+fn record_sync_error(host: &mut AutoscapeHost, err: &str) {
+    let msg = format!("auto-shell sync: {err}");
+    if host.errors.last().map(String::as_str) != Some(msg.as_str()) {
+        host.errors.push(msg);
+    }
 }
 
 fn render_single_tab_content(
@@ -3866,7 +3906,11 @@ impl Component for AutoscapeAutoWindow {
                             h.execute_script_action(action)
                         }
                     });
-                    let _ = with_auto_shell(|rt| rt.sync_from_host(host, narrow));
+                    let _ = with_auto_shell(|rt| {
+                        if let Err(err) = rt.sync_from_host(host, narrow) {
+                            record_sync_error(host, &err);
+                        }
+                    });
                 });
             }
         }

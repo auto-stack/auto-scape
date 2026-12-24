@@ -766,7 +766,7 @@ widget App {
 
             // ── Region 4/5: Main content + collapsible favorites panel ──
             row (style: "flex-1 w-full gap-0") {
-                col (style: "flex-1 h-full gap-2 overflow-auto bg-muted") {
+                col (style: "flex-1 h-full gap-2 bg-muted") {
                     if .in_reader_mode {
                         row (style: "w-full px-3 py-2 gap-2 items-center bg-background border-b") {
                             text "AutoDown 阅读模式" { style: "text-sm font-medium text-primary" }
@@ -830,84 +830,89 @@ widget App {
                         }
                     }
                     if .devtools_open {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text "开发者工具 · ADP v1" { style: "text-lg font-semibold text-foreground" }
-                                row (style: "gap-1") {
-                                    button "刷新" { onclick: .RefreshDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
-                                    button "关闭" { onclick: .CloseDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full p-5 gap-3") {
+                                row (style: "w-full items-center justify-between") {
+                                    text "开发者工具 · ADP v1" { style: "text-lg font-semibold text-foreground" }
+                                    row (style: "gap-1") {
+                                        button "刷新" { onclick: .RefreshDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                        button "关闭" { onclick: .CloseDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
+                                    }
                                 }
-                            }
-                            row (style: "gap-1") {
-                                button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                            }
-                            text f"当前域: ${.devtools_domain}" { style: "text-xs text-muted-foreground" }
-                            col (style: "w-full p-3 rounded-lg border bg-card") {
-                                text .devtools_snapshot { style: "font-mono text-xs text-foreground" }
+                                row (style: "gap-1") {
+                                    button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                }
+                                text f"当前域: ${.devtools_domain}" { style: "text-xs text-muted-foreground" }
+                                col (style: "w-full p-3 rounded-lg border bg-card") {
+                                    text .devtools_snapshot { style: "font-mono text-xs text-foreground" }
+                                }
                             }
                         }
                     } else if .show_history {
-                        col (style: "p-5 gap-3") {
-                            row (style: "w-full items-center justify-between") {
-                                text "浏览历史" { style: "text-lg font-semibold text-foreground" }
-                                row (style: "gap-1") {
-                                    button "清 1 小时" { onclick: .HistoryClearRange("hour"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
-                                    button "清 24 小时" { onclick: .HistoryClearRange("day"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
-                                    button "清 7 天" { onclick: .HistoryClearRange("week"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
-                                    button "清空全部" { onclick: .HistoryClearAll, style: "px-2 py-1 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
-                                }
-                            }
-                            if .top_sites.len() > 0 {
-                                row (style: "w-full gap-1 items-center flex-wrap") {
-                                    text "最常访问:" { style: "text-xs text-muted-foreground" }
-                                    for site in .top_sites {
-                                        button f"${site.title} (${site.visits})" { onclick: .OpenAddress(site.address), style: "px-2 py-0.5 rounded-md border bg-card text-xs hover:bg-accent" }
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full p-5 gap-3") {
+                                row (style: "w-full items-center justify-between") {
+                                    text "浏览历史" { style: "text-lg font-semibold text-foreground" }
+                                    row (style: "gap-1") {
+                                        button "清 1 小时" { onclick: .HistoryClearRange("hour"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        button "清 24 小时" { onclick: .HistoryClearRange("day"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        button "清 7 天" { onclick: .HistoryClearRange("week"), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        button "清空全部" { onclick: .HistoryClearAll, style: "px-2 py-1 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
                                     }
                                 }
-                            }
-                            if .history_clear_confirm {
-                                row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
-                                    text "确认清空全部浏览历史？此操作不可撤销。" { style: "text-sm text-foreground" }
-                                    row (style: "gap-2") {
-                                        button "确认清空" { onclick: .HistoryClearConfirm, style: "px-3 py-1.5 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90" }
-                                        button "取消" { onclick: .HistoryClearCancel, style: "px-2.5 py-1.5 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
-                                    }
-                                }
-                            }
-                            input {
-                                value: .history_filter
-                                placeholder: "搜索标题或地址"
-                                oninput: .HistorySearch
-                                style: "w-64 h-8 px-3 rounded-md border bg-background text-sm text-foreground"
-                            }
-                            if .history_items.len() == 0 {
-                                text "无匹配记录" { style: "text-sm text-muted-foreground" }
-                            }
-                            for item in .history_items {
-                                row (style: "w-full p-2 gap-2 items-center rounded-md border bg-card") {
-                                    col (style: "flex-1 gap-0.5") {
-                                        text item.title { style: "text-sm font-medium text-foreground" }
-                                        text item.address { style: "text-xs text-muted-foreground" }
-                                        row (style: "gap-2") {
-                                            text item.visited { style: "text-xs text-muted-foreground" }
-                                            text item.display { style: "text-xs text-muted-foreground" }
+                                if .top_sites.len() > 0 {
+                                    row (style: "w-full gap-1 items-center flex-wrap") {
+                                        text "最常访问:" { style: "text-xs text-muted-foreground" }
+                                        for site in .top_sites {
+                                            button f"${site.title} (${site.visits})" { onclick: .OpenAddress(site.address), style: "px-2 py-0.5 rounded-md border bg-card text-xs hover:bg-accent" }
                                         }
                                     }
-                                    button "打开" { onclick: .HistoryOpen(item.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
-                                    button "删除" { onclick: .HistoryDelete(item.id), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
                                 }
-                            }
-                            if .history_has_more {
-                                button "加载更早记录" { onclick: .HistoryLoadMore, style: "px-3 py-1.5 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
+                                if .history_clear_confirm {
+                                    row (style: "w-full p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
+                                        text "确认清空全部浏览历史？此操作不可撤销。" { style: "text-sm text-foreground" }
+                                        row (style: "gap-2") {
+                                            button "确认清空" { onclick: .HistoryClearConfirm, style: "px-3 py-1.5 rounded-md bg-destructive text-destructive-foreground text-sm hover:bg-destructive/90" }
+                                            button "取消" { onclick: .HistoryClearCancel, style: "px-2.5 py-1.5 rounded-md bg-transparent text-sm text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        }
+                                    }
+                                }
+                                input {
+                                    value: .history_filter
+                                    placeholder: "搜索标题或地址"
+                                    oninput: .HistorySearch
+                                    style: "w-64 h-8 px-3 rounded-md border bg-background text-sm text-foreground"
+                                }
+                                if .history_items.len() == 0 {
+                                    text "无匹配记录" { style: "text-sm text-muted-foreground" }
+                                }
+                                for item in .history_items {
+                                    row (style: "w-full p-2 gap-2 items-center rounded-md border bg-card") {
+                                        col (style: "flex-1 gap-0.5") {
+                                            text item.title { style: "text-sm font-medium text-foreground" }
+                                            text item.address { style: "text-xs text-muted-foreground" }
+                                            row (style: "gap-2") {
+                                                text item.visited { style: "text-xs text-muted-foreground" }
+                                                text item.display { style: "text-xs text-muted-foreground" }
+                                            }
+                                        }
+                                        button "打开" { onclick: .HistoryOpen(item.id), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
+                                        button "删除" { onclick: .HistoryDelete(item.id), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                    }
+                                }
+                                if .history_has_more {
+                                    button "加载更早记录" { onclick: .HistoryLoadMore, style: "px-3 py-1.5 rounded-md bg-transparent text-sm text-foreground hover:bg-accent hover:text-accent-foreground" }
+                                }
                             }
                         }
                     } else if .show_settings {
-                        col (style: "p-5 gap-3") {
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full p-5 gap-3") {
                             row (style: "w-full items-center justify-between") {
                                 text "浏览器设置" { style: "text-lg font-semibold text-foreground" }
                                 if .settings_section == "general" {
@@ -1427,6 +1432,7 @@ widget App {
                                 }
                             }
                         }
+                        }
                     } else if .loading_view_visible {
                         col (style: "flex-1 w-full h-full items-center justify-center p-8 gap-3 bg-background") {
                             text .loading_view_label { style: "text-base font-semibold text-primary" }
@@ -1436,7 +1442,8 @@ widget App {
                     } else if .show_outlet {
                         outlet
                     } else if .show_start {
-                        col (style: "w-full px-8 py-10 gap-6 items-center") {
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full px-8 py-10 gap-6 items-center") {
                             if .session_recovery_visible {
                                 row (style: "w-full max-w-[1040px] p-3 gap-2 items-center justify-between rounded-lg border bg-card shadow-sm") {
                                     col (style: "gap-0.5") {
@@ -1591,8 +1598,10 @@ widget App {
                                 }
                             }
                         }
+                        }
                     } else if .show_gallery {
-                        col (style: "p-5 gap-3") {
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full p-5 gap-3") {
                             if .bookmarks.len() > 0 {
                                 row (style: "w-full gap-1.5 items-center flex-wrap") {
                                     text "收藏快捷:" { style: "text-xs text-muted-foreground" }
@@ -1673,24 +1682,29 @@ widget App {
                                 }
                             }
                         }
+                        }
                     } else {
                         col (style: "w-full h-full bg-background") {}
                     }
                 }
 
                 if .favorites_panel_open {
-                    col (style: "w-56 h-full shrink-0 p-3 gap-2 overflow-auto border-l bg-card") {
-                        text "收藏" { style: "text-sm font-semibold text-foreground" }
-                        if .bookmarks.len() == 0 {
-                            text "（空）" { style: "text-xs text-muted-foreground" }
-                        }
-                        for bm in .bookmarks {
-                            col (style: "w-full gap-1 p-2 rounded-md border bg-background") {
-                                text bm.title { style: "text-sm text-foreground" }
-                                text bm.address { style: "text-xs text-muted-foreground" }
-                                row (style: "gap-1") {
-                                    button "打开" { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
-                                    button "删除" { onclick: .FavoriteDelete(bm.index), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                    col (style: "w-56 h-full shrink-0 border-l bg-card") {
+                        col (style: "flex-1 w-full h-full overflow-y-auto") {
+                            col (style: "w-full p-3 gap-2") {
+                                text "收藏" { style: "text-sm font-semibold text-foreground" }
+                                if .bookmarks.len() == 0 {
+                                    text "（空）" { style: "text-xs text-muted-foreground" }
+                                }
+                                for bm in .bookmarks {
+                                    col (style: "w-full gap-1 p-2 rounded-md border bg-background") {
+                                        text bm.title { style: "text-sm text-foreground" }
+                                        text bm.address { style: "text-xs text-muted-foreground" }
+                                        row (style: "gap-1") {
+                                            button "打开" { onclick: .FavoriteOpen(bm.index), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs hover:bg-primary/90" }
+                                            button "删除" { onclick: .FavoriteDelete(bm.index), style: "px-2 py-1 rounded-md bg-transparent text-xs text-muted-foreground hover:bg-accent hover:text-foreground" }
+                                        }
+                                    }
                                 }
                             }
                         }
