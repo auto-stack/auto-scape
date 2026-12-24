@@ -18,6 +18,9 @@ fn has_grid_cols(view: &View<ShellAutoMsg>, expected_cols: usize) -> bool {
             children.iter().any(|c| has_grid_cols(c, expected_cols))
         }
         View::MouseArea { content, .. } => has_grid_cols(content, expected_cols),
+        View::Scrollable { child, .. } | View::Container { child, .. } => {
+            has_grid_cols(child, expected_cols)
+        }
         View::Overlay { base, content, .. } => {
             has_grid_cols(base, expected_cols) || has_grid_cols(content, expected_cols)
         }
@@ -33,6 +36,9 @@ fn has_image_src(view: &View<ShellAutoMsg>, expected_src: &str) -> bool {
             children.iter().any(|c| has_image_src(c, expected_src))
         }
         View::MouseArea { content, .. } => has_image_src(content, expected_src),
+        View::Scrollable { child, .. } | View::Container { child, .. } => {
+            has_image_src(child, expected_src)
+        }
         View::Overlay { base, content, .. } => {
             has_image_src(base, expected_src) || has_image_src(content, expected_src)
         }

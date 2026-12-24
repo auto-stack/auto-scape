@@ -1590,3 +1590,184 @@ fn p014_v04_real_menu_click_opens_history() {
     assert_eq!(records[0]["address"], page1.as_str());
     assert!(started.elapsed() < Duration::from_secs(30), "browsing-history case exceeded 30s budget: {:?}", started.elapsed());
 }
+
+// ---------------------------------------------------------------------------
+// PLAN-071: History page empty / refresh / 105-item sync & scroll projection
+// ---------------------------------------------------------------------------
+
+fn view_has_scrollable_wrapping_text<M: Clone + std::fmt::Debug>(
+    view: &auto_ui_runtime::ui::View<M>,
+    needle: &str,
+    under_scrollable: bool,
+) -> bool {
+    use auto_ui_runtime::ui::View;
+    match view {
+        View::Text { content, .. } => under_scrollable && content.contains(needle),
+        View::Scrollable { child, .. } => view_has_scrollable_wrapping_text(child, needle, true),
+        View::Column { children, .. }
+        | View::Row { children, .. }
+        | View::List {
+            items: children, ..
+        }
+        | View::Grid {
+            cells: children, ..
+        } => children
+            .iter()
+            .any(|c| view_has_scrollable_wrapping_text(c, needle, under_scrollable)),
+        View::Container { child, .. } => {
+            view_has_scrollable_wrapping_text(child, needle, under_scrollable)
+        }
+        View::MouseArea { content, .. } => {
+            view_has_scrollable_wrapping_text(content, needle, under_scrollable)
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn p071_navigate_and_tab_switch_populate_history_view() {
+    let tmp = scratch("p071-nav");
+    let cfg = tmp.path().join("cfg");
+    let zhihu_title = "(1 封私信 / 2 条消息) 首页 - 知乎";
+
+    let mut host = AutoscapeHost::with_roots(fixture_root(), cfg.clone());
+    host.record_visit(HistoryRoute::WebView, "webview", "Alpha", "https://alpha.test/");
+    host.record_visit(HistoryRoute::WebView, "webview", "Beta", "https://beta.test/");
+    host.record_visit(HistoryRoute::WebView, "webview", "Gamma", "https://gamma.test/");
+    host.record_visit(HistoryRoute::WebView, "webview", "Delta", "https://delta.test/");
+    host.record_visit(HistoryRoute::WebView, "webview", zhihu_title, "https://www.zhihu.com/");
+    assert_eq!(host.history_records().len(), 5);
+
+    // 1. Navigate without trailing slash via address bar / omnibox path.
+    host.navigate("app://auto.history")
+        .expect("app://auto.history without trailing slash should resolve");
+    step_until(&mut host, 600, |h| {
+        h.active_tab().pending.is_none() && AutoscapeHost::tab_is_history(h.active_tab())
+    });
+    assert_eq!(
+        host.history_view_records().len(),
+        5,
+        "navigating directly to app://auto.history must populate history_view_records"
+    );
+    let rt = AutoShellRuntime::from_host(&host, false).expect("init shell");
+    let frame = rt.frame().expect("frame");
+    let mut texts = Vec::new();
+    auto_scape::auto_shell::collect_frame_texts(frame.view(), &mut texts);
+    assert!(texts.iter().any(|t| t.contains("浏览历史")), "texts: {texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains(zhihu_title)),
+        "expected CJK history title in frame: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("无匹配记录")),
+        "history page must not display empty state: {texts:?}"
+    );
+
+    // 2. Switch away to new tab, record a 6th visit, switch back -> refreshed!
+    host.new_tab();
+    host.record_visit(HistoryRoute::WebView, "webview", "New Site", "https://new.test/");
+    assert_eq!(host.history_records().len(), 6);
+    host.select_tab(0).expect("select history tab");
+    assert_eq!(
+        host.history_view_records().len(),
+        6,
+        "switching back to History tab must refresh history_view_records"
+    );
+    assert_eq!(host.history_view_records()[0].title, "New Site");
+
+    // 3. Session restore of a History tab populates history_view_records.
+    // Make History tab active before closing so restore activates it.
+    host.close_all().expect("flush session and history");
+
+    let mut host2 = AutoscapeHost::with_roots(fixture_root(), cfg);
+    assert!(host2.recovery_candidate().is_some(), "expected recovery candidate");
+    host2.restore_session().expect("restore session");
+    step_until(&mut host2, 600, |h| {
+        h.active_tab().pending.is_none() && AutoscapeHost::tab_is_history(h.active_tab())
+    });
+    assert_eq!(
+        host2.history_view_records().len(),
+        6,
+        "restoring a History tab must populate history_view_records"
+    );
+    host2.close_all().expect("close restored host");
+}
+
+#[test]
+fn p071_history_105_items_sync_and_scrollable_projection() {
+    use auto_scape::auto_shell::project_auto_view;
+    use auto_ui_runtime::ui::View;
+
+    let tmp = scratch("p071-105");
+    let cfg = tmp.path().join("cfg");
+    let mut host = AutoscapeHost::with_roots(fixture_root(), cfg);
+    for i in 0..105 {
+        let title = if i % 3 == 0 {
+            format!("(1 封私信 / {i} 条消息) 首页 - 知乎")
+        } else if i % 3 == 1 {
+            format!("YouTube 视频 #{i} —  rust/auto")
+        } else {
+            format!("Example Docs Page {i:03}")
+        };
+        let host_idx = i % 6;
+        let url = format!("https://site{host_idx}.example.com/watch?v=item_{i}&tab=history&p={i}");
+        host.record_visit(HistoryRoute::WebView, "webview", &title, &url);
+    }
+
+    let mut rt = AutoShellRuntime::from_host(&host, false).expect("init shell");
+    host.open_history();
+    let t0 = std::time::Instant::now();
+    rt.sync_from_host(&host, false)
+        .expect("sync_from_host with 100 visible history items must succeed");
+    let elapsed = t0.elapsed();
+    eprintln!("[p071] sync_from_host(100 items) took {elapsed:?}");
+
+    let frame = rt.frame().expect("frame");
+    let mut texts = Vec::new();
+    auto_scape::auto_shell::collect_frame_texts(frame.view(), &mut texts);
+    assert!(texts.iter().any(|t| t.contains("浏览历史")), "texts missing title");
+    assert!(
+        texts.iter().any(|t| t.contains("Example Docs Page 104")),
+        "missing newest item in frame"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains("加载更早记录")),
+        "missing load-more button"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("无匹配记录")),
+        "must not display empty state"
+    );
+
+    let outlet = View::text("OUTLET_SENTINEL");
+    let projected = project_auto_view(&frame, &outlet);
+    assert!(
+        view_has_scrollable_wrapping_text(&projected, "Example Docs Page 104", false),
+        "history list must be wrapped inside a View::Scrollable"
+    );
+
+    // Trigger an update while already on the History tab (search filter -> full list).
+    let t1 = std::time::Instant::now();
+    host.history_search("site0".to_string());
+    rt.sync_from_host(&host, false).expect("search sync ok");
+    host.history_search(String::new());
+    rt.sync_from_host(&host, false).expect("clear search sync ok");
+    eprintln!("[p071] search + clear sync took {:?}", t1.elapsed());
+
+    // Switch to a gallery/outlet tab and verify OUTLET_SENTINEL is NOT wrapped in Scrollable.
+    host.new_tab();
+    host.navigate("app://auto.demo.counter/").unwrap();
+    step_until(&mut host, 600, |h| {
+        h.active_tab().pending.is_none()
+            && h.active_tab().committed_address() == Some("app://auto.demo.counter/")
+    });
+    rt.sync_from_host(&host, false).expect("outlet tab sync ok");
+    let frame_outlet = rt.frame().expect("outlet frame");
+    let projected_outlet = project_auto_view(&frame_outlet, &outlet);
+    assert!(
+        !view_has_scrollable_wrapping_text(&projected_outlet, "OUTLET_SENTINEL", false),
+        "<outlet> must NOT be wrapped in a View::Scrollable"
+    );
+
+    host.close_all().expect("close");
+}

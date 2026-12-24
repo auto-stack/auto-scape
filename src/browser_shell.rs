@@ -250,7 +250,7 @@ pub fn resolve_address_with_webview(
             add: None,
         });
     }
-    if input.eq_ignore_ascii_case(SHELL_ADDRESS_HISTORY) {
+    if input.trim_end_matches('/').eq_ignore_ascii_case("app://auto.history") {
         return Ok(ResolvedTarget {
             identity: "auto.history".to_string(),
             display: "浏览历史".to_string(),
@@ -5060,6 +5060,9 @@ impl AutoscapeHost {
         if self.devtools_panel_open {
             self.refresh_devtools_snapshot();
         }
+        if Self::tab_is_history(&self.tabs[index]) {
+            self.reload_history_view();
+        }
     }
 
     /// 关闭页签：释放其 guest 会话（引擎 owner 释放）；活动权交给相邻
@@ -6764,6 +6767,10 @@ impl AutoscapeHost {
             }
         }
         tab.failure = None;
+        if matches!(target.kind, ShellAppKind::History) {
+            self.history_clear_confirm = false;
+            self.reload_history_view();
+        }
         if let Some((display, record_title, record_address)) = visit_record {
             self.record_visit(HistoryRoute::App, display, &record_title, &record_address);
         }
@@ -8212,6 +8219,7 @@ impl AutoscapeHost {
             || self.vault_panel_open
             || self.omega_popup_open
             || self.copilot_open
+            || Self::tab_is_history(self.active_tab())
             || Self::tab_is_settings(self.active_tab())
     }
 
@@ -8664,6 +8672,9 @@ impl AutoscapeHost {
         };
         let prev_vault_banner = layout.has_vault_banner;
         let prev_failure_banner = layout.has_failure_banner;
+        let prev_active_tab_id = layout.active_tab_id;
+        let prev_active_is_webview = layout.active_is_webview;
+        let prev_open_menu = layout.open_menu;
         let outcomes = crate::webview_probe::sync_on_ui_thread(&opts, commands, layout);
         let had_outcomes = !outcomes.is_empty();
         for outcome in outcomes {
@@ -8673,9 +8684,30 @@ impl AutoscapeHost {
             self.pending_credential_save_for_active_tab().is_some() && !self.fullscreen_active;
         let now_failure_banner =
             self.active_tab().failure.is_some() && !self.fullscreen_active;
-        if now_vault_banner != prev_vault_banner || now_failure_banner != prev_failure_banner {
+        let now_active_tab = self.active_tab();
+        let now_active_tab_id = now_active_tab.id;
+        let now_active_is_webview = self.tab_is_webview_visible(now_active_tab);
+        let now_open_menu = self.open_menu.is_some();
+        if now_vault_banner != prev_vault_banner
+            || now_failure_banner != prev_failure_banner
+            || now_active_tab_id != prev_active_tab_id
+            || now_active_is_webview != prev_active_is_webview
+            || now_open_menu != prev_open_menu
+        {
             layout.has_vault_banner = now_vault_banner;
             layout.has_failure_banner = now_failure_banner;
+            layout.active_tab_id = now_active_tab_id;
+            layout.active_is_webview = now_active_is_webview;
+            layout.open_menu = now_open_menu;
+            layout.permission_tab = (!self.site_permission_panel()
+                && now_active_tab
+                    .pending
+                    .as_ref()
+                    .map_or(now_active_is_webview, |pending| pending.is_webview))
+            .then_some(now_active_tab_id);
+            layout.has_pending_banner = now_active_tab.pending.is_some()
+                && !now_active_is_webview
+                && !self.fullscreen_active;
             let extra_outcomes =
                 crate::webview_probe::sync_on_ui_thread(&opts, Vec::new(), layout);
             for outcome in extra_outcomes {
