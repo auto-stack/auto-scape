@@ -1119,11 +1119,18 @@ pub struct AutoscapeHost {
     pending_credential_save: Option<crate::credential_vault::PendingCredentialSave>,
     vault_save_error: String,
     autofill_audit: Vec<crate::credential_vault::AutofillAuditRecord>,
-    /// PLAN-043：离线网页剪藏、高亮批注与 AutoNotes FeaturePack (`notes.fpack/1`) 桥接。
+    /// PLAN-043 / PLAN-072：离线网页剪藏、高亮批注、富 AutoDown 与 AutoNotes OS (`notes.fpack/1`) 桥接。
     clipper: crate::web_clipper::WebClipperStore,
     clipper_panel_open: bool,
     clipper_status: String,
     notes_fp_url: String,
+    clip_mode: crate::web_clipper::ClipMode,
+    clip_tags_input: String,
+    clip_note_input: String,
+    clip_download_media: bool,
+    clip_auto_sync_notes: bool,
+    notes_fp_online: bool,
+    notes_fp_status_label: String,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1467,10 +1474,15 @@ impl AutoscapeHost {
             clipper: crate::web_clipper::WebClipperStore::open(&config_root),
             clipper_panel_open: false,
             clipper_status: "就绪".into(),
-            notes_fp_url: std::env::var("AUTOSCAPE_NOTES_FP_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| crate::web_clipper::DEFAULT_NOTES_FP_URL.to_string()),
+            notes_fp_url: crate::web_clipper::NotesCapabilityConfig::discover("", &config_root)
+                .base_url,
+            clip_mode: crate::web_clipper::ClipMode::Article,
+            clip_tags_input: String::new(),
+            clip_note_input: String::new(),
+            clip_download_media: true,
+            clip_auto_sync_notes: false,
+            notes_fp_online: false,
+            notes_fp_status_label: "AutoNotes 未检测".into(),
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -3239,17 +3251,314 @@ impl AutoscapeHost {
         &self.notes_fp_url
     }
 
+    pub fn clip_mode(&self) -> crate::web_clipper::ClipMode {
+        self.clip_mode
+    }
+
+    pub fn set_clip_mode(&mut self, mode: crate::web_clipper::ClipMode) {
+        self.clip_mode = mode;
+    }
+
+    pub fn clip_tags_input(&self) -> &str {
+        &self.clip_tags_input
+    }
+
+    pub fn set_clip_tags_input(&mut self, tags: impl Into<String>) {
+        self.clip_tags_input = tags.into();
+    }
+
+    pub fn clip_note_input(&self) -> &str {
+        &self.clip_note_input
+    }
+
+    pub fn set_clip_note_input(&mut self, note: impl Into<String>) {
+        self.clip_note_input = note.into();
+    }
+
+    pub fn clip_download_media(&self) -> bool {
+        self.clip_download_media
+    }
+
+    pub fn set_clip_download_media(&mut self, enabled: bool) {
+        self.clip_download_media = enabled;
+    }
+
+    pub fn clip_auto_sync_notes(&self) -> bool {
+        self.clip_auto_sync_notes
+    }
+
+    pub fn set_clip_auto_sync_notes(&mut self, enabled: bool) {
+        self.clip_auto_sync_notes = enabled;
+    }
+
+    pub fn notes_fp_online(&self) -> bool {
+        self.notes_fp_online
+    }
+
+    pub fn notes_fp_status_label(&self) -> &str {
+        &self.notes_fp_status_label
+    }
+
+    pub fn parse_clip_tags(&self) -> Vec<String> {
+        self.clip_tags_input
+            .split([',', '，', ';', '；'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn notes_capability_config(&self) -> crate::web_clipper::NotesCapabilityConfig {
+        crate::web_clipper::NotesCapabilityConfig::discover(&self.notes_fp_url, self.config_root())
+    }
+
+    pub fn probe_notes_capability(
+        &mut self,
+    ) -> Result<crate::web_clipper::NotesHealthReport, String> {
+        let cfg = self.notes_capability_config();
+        let client = crate::web_clipper::NotesFeaturePackClient::new(cfg.base_url)
+            .with_timeout(std::time::Duration::from_millis(350));
+        match client.probe_health() {
+            Ok(report) => {
+                self.notes_fp_online = report.compatible;
+                self.notes_fp_status_label = if report.compatible {
+                    "AutoNotes 在线".to_string()
+                } else {
+                    format!("AutoNotes 协议不匹配 ({})", report.interface)
+                };
+                Ok(report)
+            }
+            Err(err) => {
+                self.notes_fp_online = false;
+                self.notes_fp_status_label = "AutoNotes 离线".to_string();
+                Err(err)
+            }
+        }
+    }
+
+    pub fn open_autonotes_app(&mut self) -> Result<(), String> {
+        match crate::app_link::open_app("auto-notes") {
+            Ok(()) => {
+                self.clipper_status = "已请求打开 AutoNotes".to_string();
+                Ok(())
+            }
+            Err(err) => {
+                self.clipper_status = format!("无法打开 AutoNotes：{err}");
+                Err(err)
+            }
+        }
+    }
+
     pub fn toggle_clipper_panel(&mut self) -> bool {
         self.clipper_panel_open = !self.clipper_panel_open;
         if self.clipper_panel_open {
             self.omega_popup_open = false;
             self.vault_panel_open = false;
+            let _ = self.probe_notes_capability();
         }
         self.clipper_panel_open
     }
 
     pub fn close_clipper_panel(&mut self) {
         self.clipper_panel_open = false;
+    }
+
+    pub fn clip_from_html(
+        &mut self,
+        source_url: &str,
+        raw_html: &str,
+        mode: crate::web_clipper::ClipMode,
+        author_hint: &str,
+        site_hint: &str,
+        published_hint: &str,
+        personal_note: &str,
+        tags: Vec<String>,
+        download_media: bool,
+        extra_stripped_count: usize,
+    ) -> Result<crate::web_clipper::ClipRecord, String> {
+        let extracted = crate::web_clipper::extract_clip_autodown(
+            source_url,
+            raw_html,
+            mode,
+            author_hint,
+            site_hint,
+            published_hint,
+            personal_note,
+            &tags,
+            extra_stripped_count,
+        );
+        let proxy_url = self.proxy_manager.reqwest_proxy_url();
+        let rec = self.clipper.clip_autodown_article(
+            &extracted,
+            personal_note,
+            tags,
+            download_media,
+            proxy_url.as_deref(),
+        )?;
+        let _ = self.page_memory.index_typed_document(
+            &rec.url,
+            &rec.title,
+            "clip-autodown",
+            &extracted.plain_text,
+            self.in_private,
+            crate::hybrid_memory::MemorySourceKind::Clip,
+        );
+        self.clipper_status = format!(
+            "已剪藏 {}（净化 {} 处，媒体 {} 项）",
+            rec.clip_id,
+            rec.stripped_noise_count,
+            rec.media.len()
+        );
+        if self.clip_auto_sync_notes {
+            let _ = self.sync_clip_with_offline_fallback(&rec.clip_id, "");
+        }
+        Ok(self
+            .clipper
+            .get_clip(&rec.clip_id)
+            .cloned()
+            .unwrap_or(rec))
+    }
+
+    pub fn start_live_clip_active_page(&mut self) -> Result<(), String> {
+        let is_webview = matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        if is_webview {
+            #[cfg(windows)]
+            if self.webview_probe_enabled() {
+                let tab_id = self.active_tab().id;
+                let mode = self.clip_mode;
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::ExtractClip { tab_id, mode });
+                self.clipper_status = format!("正在以「{}」模式净化提取…", mode.label_zh());
+                return Ok(());
+            }
+        }
+        let tags = self.parse_clip_tags();
+        let _ = self.clip_active_page(tags)?;
+        if self.clip_auto_sync_notes {
+            if let Some(latest) = self.clipper.list_clips(None).first().cloned() {
+                let _ = self.sync_clip_with_offline_fallback(&latest.clip_id, "");
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_extracted_clip(
+        &mut self,
+        _tab_id: usize,
+        source_url: &str,
+        title_fallback: &str,
+        author_hint: &str,
+        site_hint: &str,
+        published_hint: &str,
+        html: &str,
+        selection_html: &str,
+        stripped_noise_count: usize,
+        mode: crate::web_clipper::ClipMode,
+    ) -> Result<crate::web_clipper::ClipRecord, String> {
+        let chosen_html = if mode == crate::web_clipper::ClipMode::Selection
+            && !selection_html.trim().is_empty()
+        {
+            selection_html
+        } else {
+            html
+        };
+        let wrapped_html = if !title_fallback.trim().is_empty()
+            && !chosen_html.to_ascii_lowercase().contains("<title")
+            && !chosen_html.to_ascii_lowercase().contains("og:title")
+        {
+            format!(
+                "<html><head><title>{}</title></head><body>{chosen_html}</body></html>",
+                crate::page_tools::html_escape(title_fallback)
+            )
+        } else {
+            chosen_html.to_string()
+        };
+        let tags = self.parse_clip_tags();
+        let note = self.clip_note_input.clone();
+        let download_media = self.clip_download_media;
+        let rec = self.clip_from_html(
+            source_url,
+            &wrapped_html,
+            mode,
+            author_hint,
+            site_hint,
+            published_hint,
+            &note,
+            tags,
+            download_media,
+            stripped_noise_count,
+        )?;
+        self.clip_note_input.clear();
+        Ok(rec)
+    }
+
+    pub fn open_clip_in_tab(&mut self, clip_id: &str) -> Result<usize, String> {
+        let clip = self
+            .clipper
+            .get_clip(clip_id)
+            .cloned()
+            .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
+        let body = if !clip.autodown_body.trim().is_empty() {
+            clip.autodown_body.clone()
+        } else if !clip.autodown_path.is_empty() {
+            std::fs::read_to_string(&clip.autodown_path).unwrap_or_else(|_| clip.markdown_body.clone())
+        } else {
+            clip.markdown_body.clone()
+        };
+        let canonical = format!("clip://{}/clip.ad", clip.clip_id);
+        let page = WebDocPage {
+            address: canonical.clone(),
+            canonical: canonical.clone(),
+            title: format!("剪藏 · {}", clip.title),
+            release: "web-clip".to_string(),
+            app_id: "autoscape.clipper".to_string(),
+            body,
+            sha256_hex: clip.source_hash.clone(),
+        };
+        let mut tab = ShellTab::new_gallery(self.next_tab_id);
+        self.next_tab_id += 1;
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: format!("clip.{}", clip.clip_id),
+                display: page.title.clone(),
+                canonical: canonical.clone(),
+                kind: ShellAppKind::WebDoc,
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: Some(page.clone()),
+        });
+        tab.history.push(HistoryEntry {
+            address: canonical,
+            title: page.title,
+            route: HistoryRoute::App,
+        });
+        tab.cursor = 0;
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        self.clipper_panel_open = false;
+        self.activate_tab_index(idx);
+        Ok(idx)
+    }
+
+    pub fn delete_clip(&mut self, clip_id: &str) -> Result<bool, String> {
+        let removed = self.clipper.delete_clip(clip_id)?;
+        if removed {
+            self.clipper_status = format!("已删除剪藏 {clip_id}");
+        }
+        Ok(removed)
+    }
+
+    pub fn export_clip_to_jade_default(&mut self, clip_id: &str) -> Result<PathBuf, String> {
+        let cfg = self.notes_capability_config();
+        let export_id = format!("exp-{clip_id}");
+        let pkg = self.export_clip_to_jade(clip_id, &cfg.export_dir, &export_id)?;
+        self.clipper_status = format!("已导出 Jade 快照 {}", pkg.display());
+        Ok(pkg)
     }
 
     pub fn clip_active_page(
@@ -3302,12 +3611,23 @@ impl AutoscapeHost {
         clip_id: &str,
         cred: &str,
     ) -> Result<crate::web_clipper::NotesSyncReceipt, String> {
+        self.sync_clip_to_notes_fp_with_options(clip_id, cred, true)
+    }
+
+    pub fn sync_clip_to_notes_fp_with_options(
+        &mut self,
+        clip_id: &str,
+        cred_override: &str,
+        sync_assets_and_tags: bool,
+    ) -> Result<crate::web_clipper::NotesSyncReceipt, String> {
         let clip = self
             .clipper
             .get_clip(clip_id)
             .cloned()
             .ok_or_else(|| format!("clip `{clip_id}` not found"))?;
-        let text = self.clipper.render_annotated_markdown(clip_id)?;
+        let full_text = self.clipper.render_annotated_markdown(clip_id)?;
+        let (body_text, was_truncated) =
+            crate::web_clipper::prepare_notes_sync_body(&full_text);
         let source = crate::web_clipper::build_scape_source_snapshot(
             &clip.url,
             &clip.title,
@@ -3318,15 +3638,152 @@ impl AutoscapeHost {
             &clip.url,
         )?;
         let op_id = format!("scape-{}-{}", clip.clip_id, &clip.source_hash[..12]);
-        let client = crate::web_clipper::NotesFeaturePackClient::new(self.notes_fp_url.clone());
-        let receipt = client.capture_source_adapter(cred, "scape", &op_id, &source, &text, "", "")?;
+        let cfg = self.notes_capability_config();
+        let cred = if !cred_override.trim().is_empty() {
+            cred_override.trim().to_string()
+        } else {
+            cfg.cred
+        };
+        let client = crate::web_clipper::NotesFeaturePackClient::new(cfg.base_url);
+        let mut receipt =
+            client.capture_source_adapter(&cred, "scape", &op_id, &source, &body_text, "", "")?;
+
+        if sync_assets_and_tags {
+            if let Some(note_id_num) = receipt.note_id {
+                let mut asset_count = 0usize;
+                for (idx, media) in clip.media.iter().enumerate() {
+                    let p = Path::new(&media.local_path);
+                    if !p.exists() {
+                        continue;
+                    }
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("asset");
+                    let asset_op = format!("{op_id}-a{}", idx + 1);
+                    if client
+                        .import_asset(
+                            &asset_op,
+                            note_id_num,
+                            p,
+                            name,
+                            media.kind.as_str(),
+                            &media.mime,
+                            "scape",
+                        )
+                        .is_ok()
+                    {
+                        asset_count += 1;
+                    }
+                }
+                if was_truncated && !clip.autodown_path.is_empty() {
+                    let ad_path = Path::new(&clip.autodown_path);
+                    if ad_path.exists() {
+                        let ad_op = format!("{op_id}-ad");
+                        if client
+                            .import_asset(
+                                &ad_op,
+                                note_id_num,
+                                ad_path,
+                                "clip.ad",
+                                "file",
+                                "text/markdown",
+                                "scape",
+                            )
+                            .is_ok()
+                        {
+                            asset_count += 1;
+                        }
+                    }
+                }
+                receipt.synced_assets = asset_count;
+            }
+
+            if !clip.tags.is_empty() {
+                if let (Some(note_id_str), Some(rev)) =
+                    (receipt.note_id_str.as_deref(), receipt.revision)
+                {
+                    let tag_op = format!("{op_id}-tags");
+                    let tag_attempt = format!("{op_id}-ta1");
+                    if let Ok(applied) = client.set_tags(
+                        &cred,
+                        &tag_attempt,
+                        note_id_str,
+                        rev,
+                        &clip.tags,
+                        &tag_op,
+                    ) {
+                        receipt.synced_tags = applied;
+                    }
+                }
+            }
+        }
+
+        self.notes_fp_online = true;
+        self.notes_fp_status_label = "AutoNotes 在线".to_string();
         self.clipper.set_notes_receipt(clip_id, receipt.clone())?;
         self.clipper_status = if receipt.replayed {
             format!("已同步（幂等重放）{clip_id}")
+        } else if receipt.synced_assets > 0 || !receipt.synced_tags.is_empty() {
+            format!(
+                "已同步至 AutoNotes {clip_id}（附件 {}，标签 {}）",
+                receipt.synced_assets,
+                receipt.synced_tags.len()
+            )
         } else {
             format!("已同步至 AutoNotes {clip_id}")
         };
         Ok(receipt)
+    }
+
+    pub fn sync_clip_with_offline_fallback(
+        &mut self,
+        clip_id: &str,
+        cred_override: &str,
+    ) -> Result<crate::web_clipper::NotesSyncReceipt, String> {
+        match self.sync_clip_to_notes_fp_with_options(clip_id, cred_override, true) {
+            Ok(r) => Ok(r),
+            Err(err) if crate::web_clipper::is_offline_notes_error(&err) => {
+                self.notes_fp_online = false;
+                self.notes_fp_status_label = "AutoNotes 离线".to_string();
+                let cfg = self.notes_capability_config();
+                let handoff_path = self.export_clip_to_handoff(clip_id, &cfg.handoff_dir)?;
+                let op_id = self
+                    .clipper
+                    .get_clip(clip_id)
+                    .map(|c| format!("scape-{}-{}", c.clip_id, &c.source_hash[..12]))
+                    .unwrap_or_else(|| format!("scape-{clip_id}"));
+                let receipt = crate::web_clipper::NotesSyncReceipt {
+                    ok: true,
+                    operation_id: op_id,
+                    note_id: None,
+                    revision: None,
+                    replayed: false,
+                    endpoint: "handoff://incoming".to_string(),
+                    raw_json: serde_json::json!({
+                        "ok": true,
+                        "handoff": true,
+                        "path": handoff_path.to_string_lossy(),
+                    })
+                    .to_string(),
+                    synced_at_ms: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                    note_id_str: None,
+                    synced_assets: 0,
+                    synced_tags: Vec::new(),
+                    handoff_path: Some(handoff_path.to_string_lossy().to_string()),
+                };
+                self.clipper.set_notes_receipt(clip_id, receipt.clone())?;
+                self.clipper_status = format!("AutoNotes 离线，已写入交接包 {clip_id}");
+                Ok(receipt)
+            }
+            Err(err) => {
+                self.clipper_status = format!("同步失败：{err}");
+                Err(err)
+            }
+        }
     }
 
     pub fn export_clip_to_handoff(
@@ -9510,6 +9967,33 @@ impl AutoscapeHost {
                 } => {
                     if let Err(err) = self.apply_reader_html(tab_id, &url, &html) {
                         self.last_export_status = format!("阅读模式提取失败: {err}");
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::ClipExtracted {
+                    tab_id,
+                    title,
+                    url,
+                    author,
+                    site_name,
+                    published_at,
+                    html,
+                    selection_html,
+                    stripped_noise_count,
+                    mode,
+                } => {
+                    if let Err(err) = self.apply_extracted_clip(
+                        tab_id,
+                        &url,
+                        &title,
+                        &author,
+                        &site_name,
+                        &published_at,
+                        &html,
+                        &selection_html,
+                        stripped_noise_count,
+                        mode,
+                    ) {
+                        self.clipper_status = format!("剪藏失败：{err}");
                     }
                 }
                 crate::webview_probe::WebViewOutcome::ThumbnailCaptured {

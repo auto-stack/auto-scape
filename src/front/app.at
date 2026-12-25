@@ -167,9 +167,19 @@ widget App {
         EditHighlightNote(str),
         AddClipHighlight(str),
         SyncClipNotes(str),
-        SyncClipper(bool, str, int),
+        SyncClipperRich(bool, str, int, str, str, bool, bool, bool, str),
         ClearClips,
-        PushClip(str, str, str, int, bool),
+        PushClip(str, str, str, int, bool, str, str),
+        SetClipMode(str),
+        EditClipTags(str),
+        EditClipNote(str),
+        ToggleClipDownloadMedia,
+        ToggleClipAutoSync,
+        OpenClipPreview(str),
+        ExportClipJade(str),
+        DeleteClip(str),
+        OpenAutoNotesApp,
+        ProbeAutoNotes,
         ClearTopSites,
         PushTopSite(str, str, str, int, bool, str, str),
         TopSitePin(str, str),
@@ -335,6 +345,7 @@ widget App {
         "Ctrl+," -> .OpenSettings
         "Ctrl+K" -> .OpenCommandPalette
         "Ctrl+Shift+A" -> .ToggleTabSearch
+        "Ctrl+Shift+S" -> .ToggleClipperPanel
         "Ctrl+\\" -> .ToggleSplitView
         "Escape" -> .EscapeOverlay
     }
@@ -457,6 +468,13 @@ widget App {
         var clipper_panel_open bool = false
         var clipper_status str = "就绪"
         var clipper_count int = 0
+        var clip_mode str = "article"
+        var clip_tags_input str = ""
+        var clip_note_input str = ""
+        var clip_download_media bool = true
+        var clip_auto_sync_notes bool = false
+        var notes_fp_online bool = false
+        var notes_fp_status_label str = "AutoNotes 未检测"
         var highlight_quote_input str = ""
         var highlight_note_input str = ""
         var clips List<ClipItem> = []
@@ -2018,22 +2036,80 @@ widget App {
                 }
             }
             if .clipper_panel_open {
-                col (style: "absolute bottom-8 right-2 w-[380px] p-2.5 gap-1.5 rounded-lg border bg-popover shadow-lg z-50") {
+                col (style: "absolute bottom-8 right-2 w-[380px] max-h-[540px] p-2.5 gap-1.5 rounded-lg border bg-popover shadow-lg z-50") {
                     row (style: "items-center gap-1") {
-                        text "离线剪藏与批注" { style: "text-sm font-medium" }
-                        text .clipper_status { style: "ml-auto text-xs text-muted-foreground" }
-                        button "剪藏当前页" { onclick: .ClipActivePage, style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
-                        button "关闭" { onclick: .CloseClipperPanel, style: "h-6 px-2 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                        text "网页剪藏 · AutoNotes" { style: "text-sm font-medium" }
+                        if .notes_fp_online {
+                            button .notes_fp_status_label { onclick: .ProbeAutoNotes, style: "ml-auto h-5 px-1.5 rounded bg-emerald-600/15 text-emerald-700 text-xs" }
+                        } else {
+                            button .notes_fp_status_label { onclick: .ProbeAutoNotes, style: "ml-auto h-5 px-1.5 rounded bg-muted text-muted-foreground text-xs" }
+                        }
+                        button "打开 AutoNotes" { onclick: .OpenAutoNotesApp, style: "h-5 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                        button "关闭" { onclick: .CloseClipperPanel, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
                     }
+                    row (style: "items-center gap-1") {
+                        if .clip_mode == "article" {
+                            button "正文精简" { onclick: .SetClipMode("article"), style: "flex-1 h-6 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        } else {
+                            button "正文精简" { onclick: .SetClipMode("article"), style: "flex-1 h-6 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                        }
+                        if .clip_mode == "full_page" {
+                            button "整页" { onclick: .SetClipMode("full_page"), style: "flex-1 h-6 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        } else {
+                            button "整页" { onclick: .SetClipMode("full_page"), style: "flex-1 h-6 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                        }
+                        if .clip_mode == "selection" {
+                            button "选区" { onclick: .SetClipMode("selection"), style: "flex-1 h-6 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        } else {
+                            button "选区" { onclick: .SetClipMode("selection"), style: "flex-1 h-6 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                        }
+                        if .clip_mode == "bookmark" {
+                            button "书签" { onclick: .SetClipMode("bookmark"), style: "flex-1 h-6 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                        } else {
+                            button "书签" { onclick: .SetClipMode("bookmark"), style: "flex-1 h-6 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                        }
+                    }
+                    row (style: "gap-1") {
+                        input .clip_tags_input { placeholder: "标签（逗号分隔）...", oninput: .EditClipTags, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                        input .clip_note_input { placeholder: "剪藏笔记...", oninput: .EditClipNote, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                    }
+                    row (style: "items-center gap-1") {
+                        if .clip_download_media {
+                            button "✓ 缓存图/视频" { onclick: .ToggleClipDownloadMedia, style: "h-6 px-2 rounded border border-primary bg-primary/10 text-xs" }
+                        } else {
+                            button "缓存图/视频" { onclick: .ToggleClipDownloadMedia, style: "h-6 px-2 rounded border bg-background text-muted-foreground text-xs" }
+                        }
+                        if .clip_auto_sync_notes {
+                            button "✓ 自动同步" { onclick: .ToggleClipAutoSync, style: "h-6 px-2 rounded border border-primary bg-primary/10 text-xs" }
+                        } else {
+                            button "自动同步" { onclick: .ToggleClipAutoSync, style: "h-6 px-2 rounded border bg-background text-muted-foreground text-xs" }
+                        }
+                        button "剪藏当前页" { onclick: .ClipActivePage, style: "ml-auto h-6 px-2.5 rounded bg-primary text-primary-foreground text-xs font-medium" }
+                    }
+                    text .clipper_status { style: "text-xs text-muted-foreground" }
                     row (style: "gap-1") {
                         input .highlight_quote_input { placeholder: "摘录原句...", oninput: .EditHighlightQuote, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
                         input .highlight_note_input { placeholder: "批注...", oninput: .EditHighlightNote, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
                     }
-                    for clip in .clips {
-                        row (style: "items-center gap-1 h-7 px-1.5 rounded border bg-background") {
-                            text f"${clip.title} (${clip.highlights})" { style: "flex-1 text-xs" }
-                            button "批注" { onclick: .AddClipHighlight(clip.id), style: "h-5 px-1.5 rounded bg-secondary text-secondary-foreground text-xs" }
-                            button "同步" { onclick: .SyncClipNotes(clip.id), style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                    col (style: "gap-1 max-h-[260px] overflow-y-auto") {
+                        for clip in .clips {
+                            col (style: "gap-1 p-1.5 rounded border bg-background") {
+                                row (style: "items-center gap-1") {
+                                    text f"${clip.title}" { style: "flex-1 text-xs font-medium" }
+                                    text f"${clip.mode_label}" { style: "text-xs text-muted-foreground" }
+                                    if clip.synced {
+                                        text "已同步" { style: "text-xs text-emerald-700" }
+                                    }
+                                }
+                                row (style: "items-center gap-1") {
+                                    text f"${clip.domain} · ${clip.media_badge} · 批注 ${clip.highlights}" { style: "flex-1 text-xs text-muted-foreground" }
+                                    button "预览" { onclick: .OpenClipPreview(clip.id), style: "h-5 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                                    button "批注" { onclick: .AddClipHighlight(clip.id), style: "h-5 px-1.5 rounded bg-secondary text-secondary-foreground text-xs" }
+                                    button "同步" { onclick: .SyncClipNotes(clip.id), style: "h-5 px-1.5 rounded bg-primary text-primary-foreground text-xs" }
+                                    button "导出" { onclick: .ExportClipJade(clip.id), style: "h-5 px-1.5 rounded border bg-background text-xs hover:bg-accent" }
+                                    button "删" { onclick: .DeleteClip(clip.id), style: "h-5 px-1.5 rounded border bg-background text-xs text-destructive hover:bg-accent" }
+                                }
+                            }
                         }
                     }
                 }
@@ -2934,21 +3010,78 @@ widget App {
             .cmd_kind = "sync_clip_notes"
             .cmd_arg = clip_id
         }
-        .SyncClipper(open bool, status str, count int) -> {
+        .SetClipMode(mode str) -> {
+            .clip_mode = mode
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_clip_mode"
+            .cmd_arg = mode
+        }
+        .EditClipTags(text str) -> {
+            .clip_tags_input = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_clip_tags"
+            .cmd_arg = text
+        }
+        .EditClipNote(text str) -> {
+            .clip_note_input = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_clip_note"
+            .cmd_arg = text
+        }
+        .ToggleClipDownloadMedia -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_clip_download_media"
+        }
+        .ToggleClipAutoSync -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_clip_auto_sync"
+        }
+        .OpenClipPreview(clip_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_clip_preview"
+            .cmd_arg = clip_id
+        }
+        .ExportClipJade(clip_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "export_clip_jade"
+            .cmd_arg = clip_id
+        }
+        .DeleteClip(clip_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "delete_clip"
+            .cmd_arg = clip_id
+        }
+        .OpenAutoNotesApp -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_autonotes_app"
+        }
+        .ProbeAutoNotes -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "probe_autonotes"
+        }
+        .SyncClipperRich(open bool, status str, count int, mode str, notes_label str, notes_online bool, dl_media bool, auto_sync bool, tags_input str) -> {
             .clipper_panel_open = open
             .clipper_status = status
             .clipper_count = count
+            .clip_mode = mode
+            .notes_fp_status_label = notes_label
+            .notes_fp_online = notes_online
+            .clip_download_media = dl_media
+            .clip_auto_sync_notes = auto_sync
+            .clip_tags_input = tags_input
         }
         .ClearClips -> {
             .clips = []
         }
-        .PushClip(id str, title str, domain str, highlights int, synced bool) -> {
+        .PushClip(id str, title str, domain str, highlights int, synced bool, media_badge str, mode_label str) -> {
             .clips.push(ClipItem {
                 id: id,
                 title: title,
                 domain: domain,
                 highlights: highlights,
-                synced: synced
+                synced: synced,
+                media_badge: media_badge,
+                mode_label: mode_label
             })
         }
         .ClearTopSites -> {
