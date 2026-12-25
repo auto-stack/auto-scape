@@ -15,3 +15,10 @@ desktop_render: "queue"
 # starts it, then delivers its address and this app's managed credential to
 # this process. The app's own entry in apps.manifest carries no `daemon`.
 daemon: "auto-get"
+
+pacs {
+    id: "auto-scape"
+    repository: "https://github.com/auto-stack/auto-scape"
+    delivery: "user-zip"
+    keywords: ["browser", "workspace", "浏览器"]
+}
