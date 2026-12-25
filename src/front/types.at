@@ -105,13 +105,15 @@ pub type VaultEntryItem {
     totp_rem int
 }
 
-// PLAN-043: Offline web clip & AutoNotes FeaturePack sync row.
+// PLAN-043 / PLAN-072: Offline web clip & AutoNotes OS (`notes.fpack/1`) sync row.
 pub type ClipItem {
     id str
     title str
     domain str
     highlights int
     synced bool
+    media_badge str
+    mode_label str
 }
 
 // PLAN-045 / PLAN-058: Start Page Top Site shortcut card row.

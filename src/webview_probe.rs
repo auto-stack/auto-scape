@@ -215,6 +215,11 @@ pub enum WebViewCommand {
     ExtractReader {
         tab_id: usize,
     },
+    /// PLAN-072：从当前 WebView2 页签离屏净化并提取富 AutoDown 网页剪藏内容。
+    ExtractClip {
+        tab_id: usize,
+        mode: crate::web_clipper::ClipMode,
+    },
     /// PLAN-027：通用 WebView2 CDP 协议透传。
     CdpSend {
         request_id: u64,
@@ -493,6 +498,18 @@ pub enum WebViewOutcome {
         title: String,
         url: String,
         html: String,
+    },
+    ClipExtracted {
+        tab_id: usize,
+        title: String,
+        url: String,
+        author: String,
+        site_name: String,
+        published_at: String,
+        html: String,
+        selection_html: String,
+        stripped_noise_count: usize,
+        mode: crate::web_clipper::ClipMode,
     },
     ThumbnailCaptured {
         url: String,
@@ -6238,6 +6255,11 @@ enum DeferredComAction {
         tab_id: usize,
         webview: ICoreWebView2,
     },
+    ExtractClip {
+        tab_id: usize,
+        mode: crate::web_clipper::ClipMode,
+        webview: ICoreWebView2,
+    },
     CdpSend {
         request_id: u64,
         tab_id: usize,
@@ -6672,6 +6694,15 @@ pub fn sync_on_ui_thread(
                         });
                     }
                 }
+                WebViewCommand::ExtractClip { tab_id, mode } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::ExtractClip {
+                            tab_id,
+                            mode,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
                 WebViewCommand::CdpSend {
                     request_id,
                     tab_id,
@@ -7086,6 +7117,48 @@ pub fn sync_on_ui_thread(
                                         title,
                                         url,
                                         html,
+                                    });
+                                });
+                            }
+                        }
+                        Ok(())
+                    },
+                ));
+                let _ = unsafe {
+                    webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
+                };
+            }
+            DeferredComAction::ExtractClip {
+                tab_id,
+                mode,
+                webview,
+            } => {
+                let script = crate::web_clipper::build_clip_extract_script(mode);
+                let hscript = HSTRING::from(script.as_str());
+                let handler = ExecuteScriptCompletedHandler::create(Box::new(
+                    move |err, result_json| {
+                        if err.is_ok() {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&result_json) {
+                                let title = v.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let url = v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let author = v.get("author").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let site_name = v.get("site_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let published_at = v.get("published_at").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let html = v.get("html").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let selection_html = v.get("selection_html").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let stripped_noise_count = v.get("stripped_noise_count").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+                                with_probe(|state| {
+                                    push_probe_outcome!(state, WebViewOutcome::ClipExtracted {
+                                        tab_id,
+                                        title,
+                                        url,
+                                        author,
+                                        site_name,
+                                        published_at,
+                                        html,
+                                        selection_html,
+                                        stripped_noise_count,
+                                        mode,
                                     });
                                 });
                             }

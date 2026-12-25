@@ -348,6 +348,12 @@ struct ClipperSyncRow {
     open: bool,
     status: String,
     count: i32,
+    clip_mode: String,
+    notes_fp_status_label: String,
+    notes_fp_online: bool,
+    download_media: bool,
+    auto_sync_notes: bool,
+    tags_input: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,6 +363,8 @@ struct ClipSyncRow {
     domain: String,
     highlights: i32,
     synced: bool,
+    media_badge: String,
+    mode_label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1167,17 +1175,43 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             open: host.clipper_panel_open(),
             status: host.clipper_status().to_string(),
             count: host.clipper().list_clips(None).len() as i32,
+            clip_mode: host.clip_mode().as_str().to_string(),
+            notes_fp_status_label: host.notes_fp_status_label().to_string(),
+            notes_fp_online: host.notes_fp_online(),
+            download_media: host.clip_download_media(),
+            auto_sync_notes: host.clip_auto_sync_notes(),
+            tags_input: host.clip_tags_input().to_string(),
         },
         clips: if host.clipper_panel_open() {
             host.clipper()
                 .list_clips(None)
                 .into_iter()
-                .map(|c| ClipSyncRow {
-                    id: c.clip_id,
-                    title: c.title,
-                    domain: c.domain,
-                    highlights: c.highlights.len() as i32,
-                    synced: c.notes_receipt.as_ref().is_some_and(|r| r.ok),
+                .map(|c| {
+                    let img_n = c
+                        .media
+                        .iter()
+                        .filter(|m| m.kind == crate::web_clipper::ClipMediaKind::Image)
+                        .count();
+                    let vid_n = c
+                        .media
+                        .iter()
+                        .filter(|m| m.kind == crate::web_clipper::ClipMediaKind::Video)
+                        .count();
+                    let media_badge = match (img_n, vid_n) {
+                        (0, 0) => "纯文".to_string(),
+                        (i, 0) => format!("{i}图"),
+                        (0, v) => format!("{v}视频"),
+                        (i, v) => format!("{i}图{v}视频"),
+                    };
+                    ClipSyncRow {
+                        id: c.clip_id,
+                        title: c.title,
+                        domain: c.domain,
+                        highlights: c.highlights.len() as i32,
+                        synced: c.notes_receipt.as_ref().is_some_and(|r| r.ok),
+                        media_badge,
+                        mode_label: c.clip_mode.label_zh().to_string(),
+                    }
                 })
                 .collect()
         } else {
@@ -2020,11 +2054,17 @@ impl AutoShellRuntime {
         if prev.is_none_or(|p| p.clipper != snap.clipper) {
             self.engine.dispatch_with_args(
                 SHELL_INSTANCE_ID,
-                "SyncClipper",
+                "SyncClipperRich",
                 &[
                     AceStateValue::Bool(snap.clipper.open),
                     AceStateValue::Str(snap.clipper.status.clone()),
                     AceStateValue::Int(snap.clipper.count),
+                    AceStateValue::Str(snap.clipper.clip_mode.clone()),
+                    AceStateValue::Str(snap.clipper.notes_fp_status_label.clone()),
+                    AceStateValue::Bool(snap.clipper.notes_fp_online),
+                    AceStateValue::Bool(snap.clipper.download_media),
+                    AceStateValue::Bool(snap.clipper.auto_sync_notes),
+                    AceStateValue::Str(snap.clipper.tags_input.clone()),
                 ],
             )?;
         }
@@ -2042,6 +2082,8 @@ impl AutoShellRuntime {
                         AceStateValue::Str(c.domain.clone()),
                         AceStateValue::Int(c.highlights),
                         AceStateValue::Bool(c.synced),
+                        AceStateValue::Str(c.media_badge.clone()),
+                        AceStateValue::Str(c.mode_label.clone()),
                     ],
                 )?;
             }
@@ -2845,7 +2887,40 @@ impl AutoShellRuntime {
                 host.close_clipper_panel();
                 Ok(())
             }
-            "clip_active_page" => host.clip_active_page(Vec::new()).map(|_| ()),
+            "clip_active_page" => host.start_live_clip_active_page(),
+            "set_clip_mode" => {
+                host.set_clip_mode(crate::web_clipper::ClipMode::from_str_lossy(arg));
+                Ok(())
+            }
+            "edit_clip_tags" => {
+                host.set_clip_tags_input(arg);
+                Ok(())
+            }
+            "edit_clip_note" => {
+                host.set_clip_note_input(arg);
+                Ok(())
+            }
+            "toggle_clip_download_media" => {
+                let next = !host.clip_download_media();
+                host.set_clip_download_media(next);
+                Ok(())
+            }
+            "toggle_clip_auto_sync" => {
+                let next = !host.clip_auto_sync_notes();
+                host.set_clip_auto_sync_notes(next);
+                Ok(())
+            }
+            "open_clip_preview" => host.open_clip_in_tab(arg).map(|_| ()),
+            "export_clip_jade" => host.export_clip_to_jade_default(arg).map(|_| ()),
+            "delete_clip" => host.delete_clip(arg).map(|_| ()),
+            "open_autonotes_app" => {
+                let _ = host.open_autonotes_app();
+                Ok(())
+            }
+            "probe_autonotes" => {
+                let _ = host.probe_notes_capability();
+                Ok(())
+            }
             "edit_highlight_quote" => {
                 self.pending_hl_quote = arg.to_string();
                 Ok(())
@@ -2867,7 +2942,7 @@ impl AutoShellRuntime {
                 self.pending_hl_note.clear();
                 res
             }
-            "sync_clip_notes" => host.sync_clip_to_notes_fp(arg, "scape-local").map(|_| ()),
+            "sync_clip_notes" => host.sync_clip_with_offline_fallback(arg, "").map(|_| ()),
             "top_site_pin" => {
                 let (title, addr) = match arg.split_once('\n') {
                     Some((t, a)) => (t, a),

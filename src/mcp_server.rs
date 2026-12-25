@@ -103,10 +103,10 @@ impl McpSession {
                 tool_def("task_manager_list", "List browser shell, multi-kernel tabs, APE extensions, and AI headless contexts with estimated memory.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
                 tool_def("page_capture_full", "Capture a full-page annotated SVG (native kernels) or queue CDP full-page PNG screenshot (WebView2).", json!({"type":"object","properties":{"context_id":{"type":"string"},"path":{"type":"string"},"annotations":{"type":"array","items":{"type":"object"}}}})),
                 tool_def("browser_split_view", "Control dual-pane split view (open, close, swap, set_ratio, status).", json!({"type":"object","required":["action"],"properties":{"context_id":{"type":"string"},"action":{"type":"string","enum":["open","close","swap","set_ratio","status"]},"primary_tab_id":{"type":"integer"},"secondary_tab_id":{"type":"integer"},"ratio":{"type":"number"}}})),
-                tool_def("clip_save_page", "Save active page as a permanent offline Markdown clip with SHA-256 source_hash.", json!({"type":"object","properties":{"context_id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}})),
+                tool_def("clip_save_page", "Save active page (or supplied HTML) as a purified rich AutoDown clip with optional offline media caching and AutoNotes sync.", json!({"type":"object","properties":{"context_id":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"mode":{"type":"string","enum":["article","full_page","selection","bookmark"]},"html":{"type":"string"},"url":{"type":"string"},"note":{"type":"string"},"download_media":{"type":"boolean"},"auto_sync_notes":{"type":"boolean"}}})),
                 tool_def("clip_add_highlight", "Attach a persistent highlight quote and annotation note to a saved clip.", json!({"type":"object","required":["clip_id","quote"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"quote":{"type":"string"},"note":{"type":"string"},"color":{"type":"string"}}})),
                 tool_def("clip_list", "List offline clips and their highlights/sync receipts.", json!({"type":"object","properties":{"context_id":{"type":"string"},"domain":{"type":"string"}}})),
-                tool_def("clip_sync_notes", "Sync a saved clip to the local AutoNotes FeaturePack (notes.fpack/1) service.", json!({"type":"object","required":["clip_id"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"cred":{"type":"string"},"notes_url":{"type":"string"}}})),
+                tool_def("clip_sync_notes", "Sync a saved clip to the local AutoNotes FeaturePack (notes.fpack/1) service (with optional offline handoff fallback).", json!({"type":"object","required":["clip_id"],"properties":{"context_id":{"type":"string"},"clip_id":{"type":"string"},"cred":{"type":"string"},"notes_url":{"type":"string"},"offline_fallback":{"type":"boolean"}}})),
                 tool_def("memory_hybrid_search", "Hybrid BM25 + dense semantic vector RRF search across pages, clips, highlights, and AutoLens captures.", json!({"type":"object","required":["query"],"properties":{"context_id":{"type":"string"},"query":{"type":"string"},"domain":{"type":"string"},"limit":{"type":"integer"},"mode":{"type":"string","enum":["hybrid","bm25_only","vector_only"]}}})),
                 tool_def("memory_related_docs", "Find semantically related indexed pages/clips/lens captures via cosine similarity.", json!({"type":"object","required":["doc_id"],"properties":{"context_id":{"type":"string"},"doc_id":{"type":"integer"},"limit":{"type":"integer"}}})),
                 tool_def("lens_extract_context", "Extract structured headings, links, fenced code blocks, keywords, and capability report from the active page.", json!({"type":"object","properties":{"context_id":{"type":"string"}}})),
@@ -986,8 +986,56 @@ impl McpSession {
                     .get("tags")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(crate::web_clipper::ClipMode::from_str_lossy)
+                    .unwrap_or(crate::web_clipper::ClipMode::Article);
+                let html_opt = args.get("html").and_then(|v| v.as_str()).map(str::to_string);
+                let url_opt = args.get("url").and_then(|v| v.as_str()).map(str::to_string);
+                let note = args.get("note").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let download_media = args
+                    .get("download_media")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let auto_sync_notes = args
+                    .get("auto_sync_notes")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 self.pool
-                    .with_context_mut(&context_id, |ctx| ctx.host.clip_active_page(tags))
+                    .with_context_mut(&context_id, |ctx| {
+                        let prev_auto = ctx.host.clip_auto_sync_notes();
+                        ctx.host.set_clip_auto_sync_notes(auto_sync_notes);
+                        let res = if let Some(raw_html) = html_opt.as_deref() {
+                            let snap = crate::ai_snapshot::capture_host_snapshot(&ctx.host, 0);
+                            let url = url_opt
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    if snap.url.trim().is_empty() {
+                                        "https://local.clip/"
+                                    } else {
+                                        snap.url.as_str()
+                                    }
+                                });
+                            ctx.host.clip_from_html(
+                                url,
+                                raw_html,
+                                mode,
+                                "",
+                                "",
+                                "",
+                                &note,
+                                tags,
+                                download_media,
+                                0,
+                            )
+                        } else {
+                            ctx.host.clip_active_page(tags)
+                        };
+                        ctx.host.set_clip_auto_sync_notes(prev_auto);
+                        res
+                    })
                     .and_then(|r| r)
                     .map(|c| serde_json::to_value(c).unwrap_or(json!({})))
             }
@@ -1010,14 +1058,22 @@ impl McpSession {
             }
             "clip_sync_notes" => {
                 let clip_id = args.get("clip_id").and_then(|v| v.as_str()).unwrap_or("");
-                let cred = args.get("cred").and_then(|v| v.as_str()).unwrap_or("scape-local");
+                let cred = args.get("cred").and_then(|v| v.as_str()).unwrap_or("");
                 let notes_url = args.get("notes_url").and_then(|v| v.as_str());
+                let offline_fallback = args
+                    .get("offline_fallback")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 self.pool
                     .with_context_mut(&context_id, |ctx| {
                         if let Some(u) = notes_url {
                             ctx.host.set_notes_fp_url(u);
                         }
-                        ctx.host.sync_clip_to_notes_fp(clip_id, cred)
+                        if offline_fallback {
+                            ctx.host.sync_clip_with_offline_fallback(clip_id, cred)
+                        } else {
+                            ctx.host.sync_clip_to_notes_fp(clip_id, cred)
+                        }
                     })
                     .and_then(|r| r)
                     .map(|rec| serde_json::to_value(rec).unwrap_or(json!({})))
