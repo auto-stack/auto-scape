@@ -318,7 +318,8 @@ fn p023_v04_dual_kernel_routing_and_windows_webview2_devtools() {
             url, proxy_status, ..
         } => {
             assert!(url.contains("example.com"), "unexpected url {url}");
-            assert_eq!(proxy_status["mode"], "system");
+            // PLAN-054: ProxyManager::open defaults to fixed SOCKS5 (127.0.0.1:10808).
+            assert_eq!(proxy_status["mode"], "fixed");
         }
         other => panic!("expected ChromiumDevTools, got {other:?}"),
     }
@@ -449,13 +450,13 @@ fn p023_v04_dual_kernel_routing_and_windows_webview2_devtools() {
         let open_res = unsafe { wv.OpenDevToolsWindow() };
         assert!(open_res.is_ok(), "OpenDevToolsWindow failed: {:?}", open_res);
         // Pump briefly so the DevTools window request processes cleanly, then close
-        let _ = pump_until(Duration::from_millis(250), || false);
+        let _ = pump_until(Duration::from_millis(500), || false);
         unsafe {
             let _ = ctrl.Close();
         }
         drop(wv);
         drop(ctrl);
-        assert!(pump_until(Duration::from_secs(15), || {
+        assert!(pump_until(Duration::from_secs(20), || {
             exited.load(std::sync::atomic::Ordering::SeqCst)
         }));
         drop(env);

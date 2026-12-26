@@ -8,7 +8,7 @@ use auto_scape::auto_shell::{
 };
 use auto_scape::browser_shell::{
     resolve_address_with_search, resolve_address_with_webview, resolve_fixture_root,
-    AutoscapeHost, ShellAppKind, SHELL_ADDRESS_BLANK,
+    AutoscapeHost, ShellAppKind,
 };
 use auto_scape::daily_browsing::{OmniboxSuggestionKind, SearchEngine};
 use auto_scape::webview_probe::WebViewProbeOptions;

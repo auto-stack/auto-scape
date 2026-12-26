@@ -1115,7 +1115,7 @@ fn p1118_window_e2e_navigation_normal_and_narrow() {
         assert_eq!(
             history,
             vec![
-                "app://auto.gallery/",
+                "about:start",
                 "app://auto.demo.counter/",
                 "app://auto.demo.clock/"
             ],
