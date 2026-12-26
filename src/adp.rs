@@ -509,6 +509,45 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                 err: String::new(),
             };
         }
+        "adp.highlights.for_url" => {
+            let url = req
+                .params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if host.tabs().is_empty() {
+                        String::new()
+                    } else {
+                        let tab = match req.tab_id {
+                            Some(id) => host.tabs().iter().find(|t| t.id == id),
+                            None => Some(host.active_tab()),
+                        };
+                        tab.and_then(|t| {
+                            t.webview_url
+                                .as_deref()
+                                .or_else(|| t.committed_address())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default()
+                    }
+                });
+            let normalized = crate::web_clipper::normalize_clip_url_for_match(&url);
+            let highlights = host.clipper().highlights_for_url(&url);
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "url": url,
+                    "normalized_url": normalized,
+                    "count": highlights.len(),
+                    "highlights": highlights,
+                }),
+                err: String::new(),
+            };
+        }
         _ => {}
     }
 

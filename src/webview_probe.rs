@@ -220,6 +220,11 @@ pub enum WebViewCommand {
         tab_id: usize,
         mode: crate::web_clipper::ClipMode,
     },
+    /// PLAN-074：向当前 WebView2 页签重放已持久化的划词高亮。
+    ReplayHighlights {
+        tab_id: usize,
+        items_json: String,
+    },
     /// PLAN-027：通用 WebView2 CDP 协议透传。
     CdpSend {
         request_id: u64,
@@ -535,6 +540,21 @@ pub enum WebViewOutcome {
         selection_text: String,
         page_url: String,
         page_title: String,
+    },
+    /// PLAN-074: User triggered an action from the in-page Shadow-DOM selection popover.
+    SelectionPopoverAction {
+        tab_id: usize,
+        action: String,
+        quote: String,
+        selection_html: String,
+        color: String,
+        note: String,
+        prefix: String,
+        suffix: String,
+        page_url: String,
+        page_title: String,
+        clip_id: String,
+        highlight_id: String,
     },
     /// PLAN-048: Post-navigation login/OTP form probe detected visible fields (values never read).
     LoginFormDetected {
@@ -1051,11 +1071,21 @@ fn ensure_vault_bridge_for_current_document(webview: &ICoreWebView2, nonce: &str
         "Runtime.addBinding",
         r#"{"name":"__autoscapeVault"}"#,
     );
+    send_cdp_fire_and_forget(
+        webview,
+        "Runtime.addBinding",
+        r#"{"name":"__autoscapeSelection"}"#,
+    );
     let bridge_js = HSTRING::from(crate::credential_vault::build_vault_document_bridge_script(
         nonce,
     ));
     let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
     let _ = unsafe { webview.ExecuteScript(PCWSTR::from_raw(bridge_js.as_ptr()), &noop) };
+    let sel_js = HSTRING::from(crate::web_clipper::build_selection_popover_bridge_script(
+        nonce,
+    ));
+    let sel_noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe { webview.ExecuteScript(PCWSTR::from_raw(sel_js.as_ptr()), &sel_noop) };
 }
 
 fn install_vault_bridge(
@@ -1084,7 +1114,8 @@ fn install_vault_bridge(
         let Ok(outer) = serde_json::from_str::<serde_json::Value>(&outer_str) else {
             return Ok(());
         };
-        if outer.get("name").and_then(|v| v.as_str()) != Some("__autoscapeVault") {
+        let binding_name = outer.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if binding_name != "__autoscapeVault" && binding_name != "__autoscapeSelection" {
             return Ok(());
         }
         let Some(payload_str) = outer.get("payload").and_then(|v| v.as_str()) else {
@@ -1094,6 +1125,40 @@ fn install_vault_bridge(
             return Ok(());
         };
         if payload.get("nonce").and_then(|v| v.as_str()) != Some(expected_nonce.as_str()) {
+            return Ok(());
+        }
+        if binding_name == "__autoscapeSelection" {
+            let action = payload
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !action.is_empty() {
+                let s = |k: &str| {
+                    payload
+                        .get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                with_probe(|state| {
+                    state.outcomes.push_back(WebViewOutcome::SelectionPopoverAction {
+                        tab_id,
+                        action,
+                        quote: s("quote"),
+                        selection_html: s("selection_html"),
+                        color: s("color"),
+                        note: s("note"),
+                        prefix: s("prefix"),
+                        suffix: s("suffix"),
+                        page_url: s("url"),
+                        page_title: s("title"),
+                        clip_id: s("clip_id"),
+                        highlight_id: s("highlight_id"),
+                    });
+                    auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                });
+            }
             return Ok(());
         }
         let msg_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -1178,6 +1243,11 @@ fn install_vault_bridge(
         "Runtime.addBinding",
         r#"{"name":"__autoscapeVault"}"#,
     );
+    send_cdp_fire_and_forget(
+        webview,
+        "Runtime.addBinding",
+        r#"{"name":"__autoscapeSelection"}"#,
+    );
     send_cdp_fire_and_forget(webview, "Page.enable", "{}");
     let bridge_src = crate::credential_vault::build_vault_document_bridge_script(&nonce);
     let add_script_params = json!({ "source": bridge_src }).to_string();
@@ -1193,6 +1263,22 @@ fn install_vault_bridge(
         webview.AddScriptToExecuteOnDocumentCreated(
             PCWSTR::from_raw(doc_script.as_ptr()),
             &doc_handler,
+        )
+    };
+    let sel_src = crate::web_clipper::build_selection_popover_bridge_script(&nonce);
+    let sel_params = json!({ "source": sel_src }).to_string();
+    send_cdp_fire_and_forget(
+        webview,
+        "Page.addScriptToEvaluateOnNewDocument",
+        &sel_params,
+    );
+    let sel_doc_script = HSTRING::from(sel_src);
+    let sel_doc_handler =
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+    let _ = unsafe {
+        webview.AddScriptToExecuteOnDocumentCreated(
+            PCWSTR::from_raw(sel_doc_script.as_ptr()),
+            &sel_doc_handler,
         )
     };
 
@@ -6260,6 +6346,10 @@ enum DeferredComAction {
         mode: crate::web_clipper::ClipMode,
         webview: ICoreWebView2,
     },
+    ReplayHighlights {
+        items_json: String,
+        webview: ICoreWebView2,
+    },
     CdpSend {
         request_id: u64,
         tab_id: usize,
@@ -6699,6 +6789,14 @@ pub fn sync_on_ui_thread(
                         actions.push(DeferredComAction::ExtractClip {
                             tab_id,
                             mode,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::ReplayHighlights { tab_id, items_json } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::ReplayHighlights {
+                            items_json,
                             webview: com.webview.clone(),
                         });
                     }
@@ -7169,6 +7267,21 @@ pub fn sync_on_ui_thread(
                 let _ = unsafe {
                     webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &handler)
                 };
+            }
+            DeferredComAction::ReplayHighlights {
+                items_json,
+                webview,
+            } => {
+                if serde_json::from_str::<serde_json::Value>(&items_json).is_ok() {
+                    let script = format!(
+                        "(() => {{ if (typeof window.__autoscapeReplayHighlights === 'function') {{ return window.__autoscapeReplayHighlights({items_json}); }} return 0; }})();"
+                    );
+                    let hscript = HSTRING::from(script.as_str());
+                    let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                    let _ = unsafe {
+                        webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &noop)
+                    };
+                }
             }
             DeferredComAction::CdpSend {
                 request_id,

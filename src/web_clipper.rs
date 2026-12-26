@@ -1893,6 +1893,286 @@ pub fn extract_clip_autodown(
 }
 
 // ============================================================================
+// 2B. URL-Normalized Highlight Replay & In-Page Selection Popover Bridge (PLAN-074)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HighlightReplayItem {
+    pub clip_id: String,
+    pub highlight_id: String,
+    pub quote: String,
+    pub note: String,
+    pub color: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+/// Normalizes a URL for highlight matching: trims whitespace, drops `#fragment`,
+/// lowercases scheme & host, and strips redundant trailing `/` on non-root paths.
+pub fn normalize_clip_url_for_match(url: &str) -> String {
+    let raw = url.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    let Some((scheme, rest)) = no_frag.split_once("://") else {
+        return no_frag.to_string();
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let authority_lc = authority.to_ascii_lowercase();
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let clean_path = if path.is_empty() {
+        "/"
+    } else if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    match query {
+        Some(q) => format!("{scheme_lc}://{authority_lc}{clean_path}?{q}"),
+        None => format!("{scheme_lc}://{authority_lc}{clean_path}"),
+    }
+}
+
+/// Returns an idempotent, Shadow-DOM-isolated WebView2 script that:
+/// - Shows a floating selection popover with 4 highlight colors, `剪藏选区`, `翻译`, and `问 AI`.
+/// - Exposes `window.__autoscapeReplayHighlights(items)` using a TreeWalker with prefix/suffix matching.
+/// - Sends nonce-authenticated actions via `window.__autoscapeSelection(JSON.stringify(payload))`.
+pub fn build_selection_popover_bridge_script(nonce: &str) -> String {
+    let nonce_json = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r##"(() => {{
+  if (window.__autoscapeSelBridgeInstalled) return;
+  window.__autoscapeSelBridgeInstalled = true;
+  const NONCE = {nonce_json};
+
+  const emit = (payload) => {{
+    try {{
+      if (typeof window.__autoscapeSelection === "function") {{
+        window.__autoscapeSelection(JSON.stringify(Object.assign({{ nonce: NONCE }}, payload)));
+      }}
+    }} catch (_) {{}}
+  }};
+
+  const injectStyle = () => {{
+    if (document.getElementById("__autoscape-hl-style")) return;
+    const st = document.createElement("style");
+    st.id = "__autoscape-hl-style";
+    st.textContent = `
+      mark.autoscape-hl {{ border-radius: 3px; padding: 0 1px; cursor: pointer; color: inherit; }}
+      mark.autoscape-hl[data-color="yellow"] {{ background: rgba(254, 240, 138, 0.85); }}
+      mark.autoscape-hl[data-color="green"] {{ background: rgba(187, 247, 208, 0.85); }}
+      mark.autoscape-hl[data-color="blue"] {{ background: rgba(191, 219, 254, 0.85); }}
+      mark.autoscape-hl[data-color="pink"] {{ background: rgba(251, 207, 232, 0.85); }}
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }};
+  injectStyle();
+
+  let host = document.getElementById("__autoscape-sel-popover");
+  if (!host) {{
+    host = document.createElement("div");
+    host.id = "__autoscape-sel-popover";
+    host.style.cssText = "position:fixed;z-index:2147483647;display:none;pointer-events:auto;";
+    (document.documentElement || document.body).appendChild(host);
+  }}
+  const shadow = host.shadowRoot || host.attachShadow({{ mode: "open" }});
+  shadow.innerHTML = `
+    <style>
+      .bar {{ display:flex; align-items:center; gap:5px; padding:5px 8px; background:#18181b; color:#fafafa;
+        border:1px solid #3f3f46; border-radius:8px; box-shadow:0 8px 24px rgba(0,0,0,.28);
+        font:12px/1.2 system-ui,-apple-system,sans-serif; user-select:none; }}
+      .dot {{ width:16px; height:16px; border-radius:999px; border:1px solid rgba(255,255,255,.35);
+        cursor:pointer; padding:0; }}
+      .dot[data-color="yellow"] {{ background:#fde047; }}
+      .dot[data-color="green"] {{ background:#86efac; }}
+      .dot[data-color="blue"] {{ background:#93c5fd; }}
+      .dot[data-color="pink"] {{ background:#f9a8d4; }}
+      .btn {{ background:#27272a; color:#fafafa; border:1px solid #52525b; border-radius:5px;
+        padding:3px 7px; font-size:11px; cursor:pointer; white-space:nowrap; }}
+      .btn:hover {{ background:#3f3f46; }}
+      .sep {{ width:1px; height:14px; background:#3f3f46; }}
+    </style>
+    <div class="bar" role="toolbar">
+      <button class="dot" data-color="yellow" title="黄色高亮"></button>
+      <button class="dot" data-color="green" title="绿色高亮"></button>
+      <button class="dot" data-color="blue" title="蓝色高亮"></button>
+      <button class="dot" data-color="pink" title="粉色高亮"></button>
+      <span class="sep"></span>
+      <button class="btn" data-action="clip_selection">剪藏选区</button>
+      <button class="btn" data-action="translate">翻译</button>
+      <button class="btn" data-action="ask_ai">问 AI</button>
+    </div>
+  `;
+
+  let currentSel = null;
+  const hide = () => {{ host.style.display = "none"; }};
+
+  const isEditable = (el) => {{
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || el.isContentEditable;
+  }};
+
+  const captureSelection = () => {{
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    if (isEditable(document.activeElement)) return null;
+    const quote = String(sel.toString() || "").trim();
+    if (quote.length < 2) return null;
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+    let prefix = "", suffix = "";
+    try {{
+      const pre = range.cloneRange();
+      pre.collapse(true);
+      const startNode = range.startContainer;
+      if (startNode && startNode.nodeType === 3) {{
+        const t = startNode.nodeValue || "";
+        prefix = t.slice(Math.max(0, range.startOffset - 40), range.startOffset);
+      }}
+      const endNode = range.endContainer;
+      if (endNode && endNode.nodeType === 3) {{
+        const t = endNode.nodeValue || "";
+        suffix = t.slice(range.endOffset, range.endOffset + 40);
+      }}
+    }} catch (_) {{}}
+    let selectionHtml = "";
+    try {{
+      const box = document.createElement("div");
+      box.appendChild(range.cloneContents());
+      selectionHtml = box.innerHTML || "";
+    }} catch (_) {{}}
+    return {{ quote, prefix, suffix, selectionHtml, rect }};
+  }};
+
+  const show = () => {{
+    const info = captureSelection();
+    if (!info) {{ hide(); return; }}
+    currentSel = info;
+    const top = Math.max(8, info.rect.top - 42);
+    const left = Math.min(window.innerWidth - 320, Math.max(8, info.rect.left));
+    host.style.top = top + "px";
+    host.style.left = left + "px";
+    host.style.display = "block";
+  }};
+
+  shadow.addEventListener("mousedown", (e) => {{ e.stopPropagation(); }});
+  shadow.addEventListener("click", (e) => {{
+    const target = e.target;
+    if (!target || !currentSel) return;
+    const color = target.getAttribute("data-color");
+    const action = target.getAttribute("data-action");
+    const url = String(location.href || "");
+    const title = String(document.title || "");
+    if (color) {{
+      emit({{ type: "highlight", color, quote: currentSel.quote, prefix: currentSel.prefix, suffix: currentSel.suffix, url, title }});
+      hide();
+    }} else if (action) {{
+      emit({{ type: action, quote: currentSel.quote, selection_html: currentSel.selectionHtml, url, title }});
+      hide();
+    }}
+  }});
+
+  document.addEventListener("mouseup", () => setTimeout(show, 10), true);
+  document.addEventListener("keyup", (e) => {{
+    if (e.key === "Escape") hide();
+    else setTimeout(show, 10);
+  }}, true);
+  document.addEventListener("mousedown", (e) => {{ if (e.target !== host) hide(); }}, true);
+  window.addEventListener("scroll", hide, true);
+
+  document.addEventListener("click", (e) => {{
+    const mark = e.target && e.target.closest ? e.target.closest("mark.autoscape-hl") : null;
+    if (!mark) return;
+    const hlId = mark.getAttribute("data-autoscape-hl") || "";
+    const clipId = mark.getAttribute("data-clip-id") || "";
+    if (!hlId || !clipId) return;
+    const parent = mark.parentNode;
+    if (parent && confirm("移除此高亮批注？")) {{
+      emit({{ type: "delete_highlight", clip_id: clipId, highlight_id: hlId }});
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+    }}
+  }}, false);
+
+  window.__autoscapeReplayHighlights = (items) => {{
+    injectStyle();
+    if (!Array.isArray(items) || !document.body) return 0;
+    const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT"]);
+    let applied = 0;
+    for (const item of items) {{
+      if (!item || !item.highlight_id || !item.quote) continue;
+      if (document.querySelector('mark.autoscape-hl[data-autoscape-hl="' + CSS.escape(item.highlight_id) + '"]')) {{
+        continue;
+      }}
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let best = null, bestScore = -1;
+      let node;
+      while ((node = walker.nextNode())) {{
+        const p = node.parentElement;
+        if (!p || SKIP.has(p.tagName) || p.closest("mark.autoscape-hl")) continue;
+        const val = node.nodeValue || "";
+        let idx = val.indexOf(item.quote);
+        while (idx !== -1) {{
+          let score = 1;
+          if (item.prefix) {{
+            const before = val.slice(Math.max(0, idx - item.prefix.length), idx);
+            if (before.endsWith(item.prefix)) score += 4;
+          }}
+          if (item.suffix) {{
+            const after = val.slice(idx + item.quote.length, idx + item.quote.length + item.suffix.length);
+            if (after.startsWith(item.suffix)) score += 4;
+          }}
+          if (score > bestScore) {{
+            bestScore = score;
+            best = {{ node, idx }};
+          }}
+          idx = val.indexOf(item.quote, idx + 1);
+        }}
+      }}
+      if (best) {{
+        try {{
+          const range = document.createRange();
+          range.setStart(best.node, best.idx);
+          range.setEnd(best.node, best.idx + item.quote.length);
+          const mark = document.createElement("mark");
+          mark.className = "autoscape-hl";
+          mark.setAttribute("data-autoscape-hl", item.highlight_id);
+          mark.setAttribute("data-clip-id", item.clip_id || "");
+          mark.setAttribute("data-color", item.color || "yellow");
+          if (item.note) mark.setAttribute("title", item.note);
+          range.surroundContents(mark);
+          applied++;
+        }} catch (_) {{}}
+      }}
+    }}
+    return applied;
+  }};
+}})();"##
+    )
+}
+
+/// Returns a tiny JS snippet that replays `items` into the active document via
+/// `window.__autoscapeReplayHighlights(...)`.
+pub fn build_highlight_replay_script(items: &[HighlightReplayItem]) -> String {
+    let payload = serde_json::to_string(items).unwrap_or_else(|_| "[]".into());
+    format!(
+        "(() => {{ if (typeof window.__autoscapeReplayHighlights === 'function') {{ return window.__autoscapeReplayHighlights({payload}); }} return 0; }})();"
+    )
+}
+
+// ============================================================================
 // 3. Offline Web Clipper & Highlight Store
 // ============================================================================
 
@@ -2454,6 +2734,125 @@ impl WebClipperStore {
             self.save()?;
         }
         Ok(removed)
+    }
+
+    /// Returns all persisted highlights across clips matching `url` (normalized),
+    /// ready for idempotent DOM replay in WebView2.
+    pub fn highlights_for_url(&self, url: &str) -> Vec<HighlightReplayItem> {
+        let target = normalize_clip_url_for_match(url);
+        if target.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for clip in self.clips.values() {
+            if normalize_clip_url_for_match(&clip.url) != target {
+                continue;
+            }
+            for hl in &clip.highlights {
+                let (prefix, suffix) = if hl.locator.kind == "text_quote" {
+                    serde_json::from_str::<serde_json::Value>(&hl.locator.value)
+                        .ok()
+                        .map(|v| {
+                            (
+                                v.get("prefix")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                                v.get("suffix")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .to_string(),
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    (String::new(), String::new())
+                };
+                out.push(HighlightReplayItem {
+                    clip_id: clip.clip_id.clone(),
+                    highlight_id: hl.highlight_id.clone(),
+                    quote: hl.quote.clone(),
+                    note: hl.note.clone(),
+                    color: hl.color.clone(),
+                    prefix,
+                    suffix,
+                });
+            }
+        }
+        out
+    }
+
+    /// Finds an existing clip for `url` (normalized) or creates a new selection clip,
+    /// then appends a highlight with a bounded `text_quote` locator (`exact`, `prefix`, `suffix`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_or_append_selection_highlight(
+        &mut self,
+        url: &str,
+        title: &str,
+        quote: &str,
+        note: &str,
+        color: &str,
+        prefix: &str,
+        suffix: &str,
+    ) -> Result<(ClipRecord, ClipHighlight), String> {
+        let clean_url = url.trim();
+        let clean_quote = quote.trim();
+        if clean_url.is_empty() {
+            return Err("highlight url must not be empty".into());
+        }
+        if clean_quote.is_empty() {
+            return Err("highlight quote must not be empty".into());
+        }
+        let target = normalize_clip_url_for_match(clean_url);
+        let existing_id = self
+            .clips
+            .values()
+            .find(|c| normalize_clip_url_for_match(&c.url) == target)
+            .map(|c| c.clip_id.clone());
+        let clip_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let rec = self.clip_page(
+                    clean_url,
+                    if title.trim().is_empty() {
+                        clean_url
+                    } else {
+                        title.trim()
+                    },
+                    "",
+                    clean_quote,
+                    vec!["highlight".into()],
+                )?;
+                rec.clip_id
+            }
+        };
+
+        let exact_short = truncate_chars(clean_quote, 240);
+        let prefix_short = truncate_chars(prefix.trim(), 64);
+        let suffix_short = truncate_chars(suffix.trim(), 64);
+        let loc_json = serde_json::json!({
+            "exact": exact_short,
+            "prefix": prefix_short,
+            "suffix": suffix_short,
+        })
+        .to_string();
+        let loc_value = if loc_json.chars().count() <= 1024 {
+            loc_json
+        } else {
+            truncate_chars(clean_quote, 1024)
+        };
+        let locator = NotesSourceLocator {
+            kind: "text_quote".into(),
+            value: loc_value,
+            v: Some(1),
+        };
+        let hl = self.add_highlight(&clip_id, clean_quote, note, color, Some(locator))?;
+        let clip = self
+            .clips
+            .get(&clip_id)
+            .cloned()
+            .ok_or_else(|| format!("clip `{clip_id}` disappeared"))?;
+        Ok((clip, hl))
     }
 
     pub fn set_notes_receipt(
