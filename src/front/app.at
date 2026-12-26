@@ -118,7 +118,10 @@ widget App {
         ClearDevToolsEntries,
         PushDevToolsEntry(int, str, str, str, bool, bool),
         ClearDevToolsSnippets,
-        PushDevToolsSnippet(str, str, str),
+        PushDevToolsSnippet(str, str, str, str, bool),
+        EditDevToolsSnippetMatch(str),
+        ToggleDevToolsSnippetAutoRun(str),
+        SyncDevToolsSnippetMatch(str),
         EditDevToolsNetworkFilter(str),
         ToggleDevToolsNetworkFailedOnly,
         ClearDevToolsNetwork,
@@ -463,6 +466,7 @@ widget App {
         var devtools_active_is_webview bool = false
         var devtools_console_entries List<DevToolsConsoleEntryItem> = []
         var devtools_snippets List<DevToolsSnippetItem> = []
+        var devtools_snippet_match_input str = ""
         var devtools_network_filter str = ""
         var devtools_network_failed_only bool = false
         var devtools_network_items List<DevToolsNetworkItem> = []
@@ -946,6 +950,7 @@ widget App {
                                                 button "JS" { onclick: .SetDevToolsConsoleLang("js"), style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
                                             }
                                             button "运行" { onclick: .RunDevToolsConsole, style: "ml-auto h-6 px-2.5 rounded bg-primary text-primary-foreground text-xs font-medium" }
+                                            input .devtools_snippet_match_input { placeholder: "可选自动注入域名如 *.example.com...", oninput: .EditDevToolsSnippetMatch, style: "w-[175px] h-6 px-1.5 rounded border bg-background text-xs" }
                                             button "存片段" { onclick: .SaveDevToolsSnippet, style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
                                             button "清空" { onclick: .ClearDevToolsConsole, style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
                                         }
@@ -954,8 +959,16 @@ widget App {
                                             row (style: "w-full items-center gap-1 flex-wrap") {
                                                 text "片段:" { style: "text-xs text-muted-foreground" }
                                                 for sn in .devtools_snippets {
-                                                    row (style: "items-center gap-0.5 px-1.5 py-0.5 rounded border bg-background") {
+                                                    row (style: "items-center gap-1 px-1.5 py-0.5 rounded border bg-background") {
                                                         button f"[${sn.lang}] ${sn.name}" { onclick: .LoadDevToolsSnippet(sn.id), style: "bg-transparent text-xs hover:underline" }
+                                                        if sn.auto_run {
+                                                            button "⚡自动" { onclick: .ToggleDevToolsSnippetAutoRun(sn.id), style: "px-1 rounded bg-primary/15 text-primary text-xs" }
+                                                        } else {
+                                                            button "手动" { onclick: .ToggleDevToolsSnippetAutoRun(sn.id), style: "px-1 rounded border bg-card text-muted-foreground text-xs" }
+                                                        }
+                                                        if sn.match_pattern != "" {
+                                                            text sn.match_pattern { style: "font-mono text-xs text-muted-foreground" }
+                                                        }
                                                         button "×" { onclick: .DeleteDevToolsSnippet(sn.id), style: "px-1 bg-transparent text-xs text-muted-foreground hover:text-destructive" }
                                                     }
                                                 }
@@ -2934,12 +2947,28 @@ widget App {
         .ClearDevToolsSnippets -> {
             .devtools_snippets = []
         }
-        .PushDevToolsSnippet(id str, name str, lang str) -> {
+        .PushDevToolsSnippet(id str, name str, lang str, match_pattern str, auto_run bool) -> {
             .devtools_snippets.push(DevToolsSnippetItem {
                 id: id,
                 name: name,
-                lang: lang
+                lang: lang,
+                match_pattern: match_pattern,
+                auto_run: auto_run
             })
+        }
+        .EditDevToolsSnippetMatch(pat str) -> {
+            .devtools_snippet_match_input = pat
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_edit_snippet_match"
+            .cmd_arg = pat
+        }
+        .ToggleDevToolsSnippetAutoRun(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_toggle_snippet_auto_run"
+            .cmd_arg = id
+        }
+        .SyncDevToolsSnippetMatch(pat str) -> {
+            .devtools_snippet_match_input = pat
         }
         .EditDevToolsNetworkFilter(q str) -> {
             .devtools_network_filter = q

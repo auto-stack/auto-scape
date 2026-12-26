@@ -576,6 +576,91 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                 err: String::new(),
             };
         }
+        "adp.userscripts.list" => {
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "snippets": host.devtools_snippets().list(),
+                }),
+                err: String::new(),
+            };
+        }
+        "adp.userscripts.set_rule" => {
+            let Some(id) = req.params.get("id").and_then(|v| v.as_str()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "adp.userscripts.set_rule requires params.id".into(),
+                };
+            };
+            let match_pattern = req
+                .params
+                .get("match_pattern")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let auto_run = req
+                .params
+                .get("auto_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return match host.devtools_set_snippet_userscript(id, match_pattern, auto_run) {
+                Ok(snip) => AdpResponse {
+                    ok: true,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::to_value(snip).unwrap_or(serde_json::Value::Null),
+                    err: String::new(),
+                },
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "adp.userscripts.for_url" => {
+            let url = req
+                .params
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if host.tabs().is_empty() {
+                        String::new()
+                    } else {
+                        host.active_tab()
+                            .webview_url
+                            .as_deref()
+                            .or_else(|| host.active_tab().committed_address())
+                            .unwrap_or("")
+                            .to_string()
+                    }
+                });
+            let list: Vec<_> = host
+                .devtools_snippets()
+                .matching_userscripts(&url)
+                .into_iter()
+                .cloned()
+                .collect();
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "url": url,
+                    "count": list.len(),
+                    "userscripts": list,
+                }),
+                err: String::new(),
+            };
+        }
         "adp.highlights.for_url" => {
             let url = req
                 .params

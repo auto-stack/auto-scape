@@ -89,6 +89,10 @@ pub struct ConsoleSnippet {
     pub lang: ConsoleLang,
     pub code: String,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub match_pattern: String,
+    #[serde(default)]
+    pub auto_run: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -123,6 +127,8 @@ impl ConsoleSnippetStore {
                 lang: ConsoleLang::TypeScript,
                 code: "interface PageStats { title: string; links: number; images: number; }\nconst stats: PageStats = { title: document.title, links: document.querySelectorAll('a').length, images: document.querySelectorAll('img').length };\nstats".into(),
                 updated_at_ms: now,
+                match_pattern: String::new(),
+                auto_run: false,
             },
             ConsoleSnippet {
                 id: "snip-2".into(),
@@ -130,6 +136,8 @@ impl ConsoleSnippetStore {
                 lang: ConsoleLang::Auto,
                 code: "fn main() int {\n  let base = 20\n  return base + 22\n}".into(),
                 updated_at_ms: now,
+                match_pattern: String::new(),
+                auto_run: false,
             },
         ];
         Self {
@@ -168,6 +176,17 @@ impl ConsoleSnippetStore {
         lang: ConsoleLang,
         code: &str,
     ) -> Result<ConsoleSnippet, String> {
+        self.save_snippet_with_rule(name, lang, code, "", false)
+    }
+
+    pub fn save_snippet_with_rule(
+        &mut self,
+        name: &str,
+        lang: ConsoleLang,
+        code: &str,
+        match_pattern: &str,
+        auto_run: bool,
+    ) -> Result<ConsoleSnippet, String> {
         let clean_code = code.trim();
         if clean_code.is_empty() {
             return Err("snippet code must not be empty".into());
@@ -177,17 +196,69 @@ impl ConsoleSnippetStore {
         } else {
             name.trim().to_string()
         };
+        let clean_pat = match_pattern.trim().to_string();
         let snip = ConsoleSnippet {
             id: format!("snip-{}", self.next_id),
             name: clean_name,
             lang,
             code: clean_code.to_string(),
             updated_at_ms: now_ms(),
+            match_pattern: clean_pat.clone(),
+            auto_run: auto_run && !clean_pat.is_empty(),
         };
         self.next_id += 1;
         self.snippets.push(snip.clone());
         self.save()?;
         Ok(snip)
+    }
+
+    pub fn set_userscript_rule(
+        &mut self,
+        id: &str,
+        match_pattern: &str,
+        auto_run: bool,
+    ) -> Result<ConsoleSnippet, String> {
+        let snip = self
+            .snippets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("snippet `{id}` not found"))?;
+        let pat = match_pattern.trim().to_string();
+        snip.match_pattern = pat.clone();
+        snip.auto_run = auto_run && !pat.is_empty();
+        snip.updated_at_ms = now_ms();
+        let updated = snip.clone();
+        self.save()?;
+        Ok(updated)
+    }
+
+    pub fn toggle_auto_run(&mut self, id: &str) -> Result<ConsoleSnippet, String> {
+        let snip = self
+            .snippets
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("snippet `{id}` not found"))?;
+        let next = !snip.auto_run;
+        if next && snip.match_pattern.trim().is_empty() {
+            snip.match_pattern = "*".to_string();
+        }
+        snip.auto_run = next;
+        snip.updated_at_ms = now_ms();
+        let updated = snip.clone();
+        self.save()?;
+        Ok(updated)
+    }
+
+    pub fn matching_userscripts(&self, url: &str) -> Vec<&ConsoleSnippet> {
+        self.snippets
+            .iter()
+            .filter(|s| {
+                s.auto_run
+                    && matches!(s.lang, ConsoleLang::TypeScript | ConsoleLang::JavaScript)
+                    && !s.match_pattern.trim().is_empty()
+                    && snippet_matches_url(&s.match_pattern, url)
+            })
+            .collect()
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool, String> {
@@ -199,6 +270,73 @@ impl ConsoleSnippetStore {
         }
         Ok(removed)
     }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Returns true when a userscript `@match` pattern matches an `http(s)://` URL.
+/// Supports `"*"`, `"*.example.com"`, exact hostnames, and full wildcard URL patterns.
+pub fn snippet_matches_url(match_pattern: &str, url: &str) -> bool {
+    let pat = match_pattern.trim();
+    let raw_url = url.trim();
+    if pat.is_empty() || raw_url.is_empty() {
+        return false;
+    }
+    let url_lc = raw_url.to_ascii_lowercase();
+    if !url_lc.starts_with("http://") && !url_lc.starts_with("https://") {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    let pat_lc = pat.to_ascii_lowercase();
+    if pat_lc.contains("://") {
+        return wildcard_match(&pat_lc, &url_lc);
+    }
+    let host = crate::ai_guardrails::extract_host(&url_lc);
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = pat_lc.strip_prefix("*.") {
+        return host == suffix || host.ends_with(&format!(".{suffix}"));
+    }
+    if pat_lc.contains('*') {
+        return wildcard_match(&pat_lc, &host);
+    }
+    host == pat_lc
+}
+
+/// Wraps transpiled userscript JS in an idempotent per-document guard + try/catch.
+pub fn build_userscript_wrapper_js(script_id: &str, js_body: &str) -> String {
+    let id_json = serde_json::to_string(script_id).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(() => {{\n  const __id = {id_json};\n  window.__autoscapeUserscriptsRan = window.__autoscapeUserscriptsRan || {{}};\n  if (window.__autoscapeUserscriptsRan[__id]) return;\n  window.__autoscapeUserscriptsRan[__id] = true;\n  try {{\n{js_body}\n  }} catch (e) {{\n    console.error('[AutoScape Userscript]', __id, e);\n  }}\n}})();"
+    )
 }
 
 // ============================================================================
@@ -852,7 +990,7 @@ pub fn strip_typescript_to_js(src: &str) -> Result<String, String> {
                 None => false,
                 Some(p) => matches!(
                     toks[p].text.as_str(),
-                    "=" | "(" | "[" | "," | ":" | "return" | "=>" | "?"
+                    "=" | "(" | "[" | "," | ":" | "return" | "?"
                 ),
             };
             brace_is_obj.push(is_obj);
@@ -1641,6 +1779,21 @@ mod tests {
         s2.insert("fresh".into(), "y".into());
         let e2 = tl.record(1, "click#0", s2);
         assert_eq!(e2.diff_summary(), "+1 / ~1 / -1");
+    }
+
+    #[test]
+    fn userscript_match_patterns_and_wrapper() {
+        assert!(snippet_matches_url("*", "https://example.com/a"));
+        assert!(!snippet_matches_url("*", "app://auto.gallery/"));
+        assert!(snippet_matches_url("*.example.com", "https://example.com/"));
+        assert!(snippet_matches_url("*.example.com", "https://docs.example.com/x"));
+        assert!(!snippet_matches_url("*.example.com", "https://notexample.com/"));
+        assert!(snippet_matches_url("github.com", "https://GITHUB.com/org/repo"));
+        assert!(snippet_matches_url("*://*.github.com/org/*", "https://api.github.com/org/r"));
+        let wrapped = build_userscript_wrapper_js("snip-9", "console.log(1);");
+        assert!(wrapped.contains("__autoscapeUserscriptsRan"));
+        assert!(wrapped.contains("snip-9"));
+        assert!(wrapped.contains("console.log(1);"));
     }
 
     #[test]
