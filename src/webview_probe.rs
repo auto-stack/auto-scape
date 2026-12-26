@@ -596,6 +596,21 @@ pub enum WebViewOutcome {
         host: String,
         error_text: String,
     },
+    /// PLAN-075: Live HTTP/HTTPS request/response/completion/failure event for DevTools Network tab.
+    NetworkEntryObserved {
+        tab_id: usize,
+        request_id: String,
+        method: String,
+        url: String,
+        host: String,
+        resource_type: String,
+        status: u16,
+        failed: bool,
+        error_text: String,
+        mime_type: String,
+        bytes: u64,
+        duration_ms: u64,
+    },
     /// PLAN-068: Login form submission captured via the private nonce-scoped CDP bridge.
     /// NEVER written to `state.report`.
     CredentialSubmitCaptured {
@@ -815,6 +830,8 @@ impl TabNavState {
 struct NetworkFailureReceivers {
     req_sent: ICoreWebView2DevToolsProtocolEventReceiver,
     req_sent_token: i64,
+    resp_recv: ICoreWebView2DevToolsProtocolEventReceiver,
+    resp_token: i64,
     finished: ICoreWebView2DevToolsProtocolEventReceiver,
     finished_token: i64,
     failed: ICoreWebView2DevToolsProtocolEventReceiver,
@@ -824,9 +841,20 @@ struct NetworkFailureReceivers {
 impl NetworkFailureReceivers {
     fn detach(&self) {
         let _ = unsafe { self.req_sent.remove_DevToolsProtocolEventReceived(self.req_sent_token) };
+        let _ = unsafe { self.resp_recv.remove_DevToolsProtocolEventReceived(self.resp_token) };
         let _ = unsafe { self.finished.remove_DevToolsProtocolEventReceived(self.finished_token) };
         let _ = unsafe { self.failed.remove_DevToolsProtocolEventReceived(self.failed_token) };
     }
+}
+
+#[derive(Clone)]
+struct InflightNetReq {
+    url: String,
+    method: String,
+    resource_type: String,
+    started_at: std::time::Instant,
+    status: u16,
+    mime_type: String,
 }
 
 /// PLAN-066: Filters CDP `Network.loadingFailed` events to keep only real
@@ -863,11 +891,16 @@ fn install_network_failure_tracker(
     webview: &ICoreWebView2,
 ) -> Option<NetworkFailureReceivers> {
     let ev_req = HSTRING::from("Network.requestWillBeSent");
+    let ev_resp = HSTRING::from("Network.responseReceived");
     let ev_fin = HSTRING::from("Network.loadingFinished");
     let ev_fail = HSTRING::from("Network.loadingFailed");
 
     let req_sent = unsafe {
         webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_req.as_ptr()))
+    }
+    .ok()?;
+    let resp_recv = unsafe {
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR::from_raw(ev_resp.as_ptr()))
     }
     .ok()?;
     let finished = unsafe {
@@ -879,7 +912,7 @@ fn install_network_failure_tracker(
     }
     .ok()?;
 
-    let inflight: std::rc::Rc<RefCell<HashMap<String, String>>> =
+    let inflight: std::rc::Rc<RefCell<HashMap<String, InflightNetReq>>> =
         std::rc::Rc::new(RefCell::new(HashMap::new()));
 
     let inflight_req = inflight.clone();
@@ -900,11 +933,32 @@ fn install_network_failure_tracker(
                     .and_then(|x| x.as_str()),
             ) {
                 if url.starts_with("http://") || url.starts_with("https://") {
+                    let method = v
+                        .get("request")
+                        .and_then(|r| r.get("method"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("GET")
+                        .to_string();
+                    let resource_type = v
+                        .get("type")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Other")
+                        .to_string();
                     let mut map = inflight_req.borrow_mut();
                     if map.len() >= 512 {
                         map.clear();
                     }
-                    map.insert(id.to_string(), url.to_string());
+                    map.insert(
+                        id.to_string(),
+                        InflightNetReq {
+                            url: url.to_string(),
+                            method,
+                            resource_type,
+                            started_at: std::time::Instant::now(),
+                            status: 0,
+                            mime_type: String::new(),
+                        },
+                    );
                 }
             }
         }
@@ -914,6 +968,75 @@ fn install_network_failure_tracker(
     if unsafe { req_sent.add_DevToolsProtocolEventReceived(&req_handler, &mut req_sent_token) }
         .is_err()
     {
+        return None;
+    }
+
+    let inflight_resp = inflight.clone();
+    let resp_handler =
+        DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut raw = PWSTR::null();
+            if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+                return Ok(());
+            }
+            let json_str = take_pwstr(raw);
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+                return Ok(());
+            };
+            let Some(id) = v.get("requestId").and_then(|x| x.as_str()) else {
+                return Ok(());
+            };
+            let status = v
+                .get("response")
+                .and_then(|r| r.get("status"))
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0) as u16;
+            let mime_type = v
+                .get("response")
+                .and_then(|r| r.get("mimeType"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let entry_opt = {
+                let mut map = inflight_resp.borrow_mut();
+                map.get_mut(id).map(|req| {
+                    req.status = status;
+                    req.mime_type = mime_type.clone();
+                    req.clone()
+                })
+            };
+            if let Some(req) = entry_opt {
+                let host = crate::zero_omega::extract_url_host(&req.url);
+                let dur = req.started_at.elapsed().as_millis() as u64;
+                with_probe(|state| {
+                    if state.tabs.get(&tab_id).is_some_and(|t| !t.closed) {
+                        state.outcomes.push_back(WebViewOutcome::NetworkEntryObserved {
+                            tab_id,
+                            request_id: id.to_string(),
+                            method: req.method,
+                            url: req.url,
+                            host,
+                            resource_type: req.resource_type,
+                            status,
+                            failed: status >= 400,
+                            error_text: String::new(),
+                            mime_type,
+                            bytes: 0,
+                            duration_ms: dur,
+                        });
+                        auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                    }
+                });
+            }
+            Ok(())
+        }));
+    let mut resp_token = 0i64;
+    if unsafe { resp_recv.add_DevToolsProtocolEventReceived(&resp_handler, &mut resp_token) }
+        .is_err()
+    {
+        let _ = unsafe { req_sent.remove_DevToolsProtocolEventReceived(req_sent_token) };
         return None;
     }
 
@@ -929,7 +1052,34 @@ fn install_network_failure_tracker(
         let json_str = take_pwstr(raw);
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json_str) {
             if let Some(id) = v.get("requestId").and_then(|x| x.as_str()) {
-                inflight_fin.borrow_mut().remove(id);
+                if let Some(req) = inflight_fin.borrow_mut().remove(id) {
+                    let bytes = v
+                        .get("encodedDataLength")
+                        .and_then(|x| x.as_f64())
+                        .unwrap_or(0.0)
+                        .max(0.0) as u64;
+                    let dur = req.started_at.elapsed().as_millis() as u64;
+                    let host = crate::zero_omega::extract_url_host(&req.url);
+                    with_probe(|state| {
+                        if state.tabs.get(&tab_id).is_some_and(|t| !t.closed) {
+                            state.outcomes.push_back(WebViewOutcome::NetworkEntryObserved {
+                                tab_id,
+                                request_id: id.to_string(),
+                                method: req.method,
+                                url: req.url,
+                                host,
+                                resource_type: req.resource_type,
+                                status: req.status,
+                                failed: req.status >= 400,
+                                error_text: String::new(),
+                                mime_type: req.mime_type,
+                                bytes,
+                                duration_ms: dur,
+                            });
+                            auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
+                        }
+                    });
+                }
             }
         }
         Ok(())
@@ -939,6 +1089,7 @@ fn install_network_failure_tracker(
         .is_err()
     {
         let _ = unsafe { req_sent.remove_DevToolsProtocolEventReceived(req_sent_token) };
+        let _ = unsafe { resp_recv.remove_DevToolsProtocolEventReceived(resp_token) };
         return None;
     }
 
@@ -959,9 +1110,10 @@ fn install_network_failure_tracker(
             let Some(id) = v.get("requestId").and_then(|x| x.as_str()) else {
                 return Ok(());
             };
-            let Some(url) = inflight_fail.borrow_mut().remove(id) else {
+            let Some(req) = inflight_fail.borrow_mut().remove(id) else {
                 return Ok(());
             };
+            let url = req.url;
             let canceled = v.get("canceled").and_then(|x| x.as_bool()).unwrap_or(false);
             let blocked_reason = v.get("blockedReason").and_then(|x| x.as_str());
             let error_text = v
@@ -969,15 +1121,12 @@ fn install_network_failure_tracker(
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
-            if !should_track_failed_network_error(canceled, blocked_reason, &error_text) {
-                return Ok(());
-            }
             let host = crate::zero_omega::extract_url_host(&url);
-            if host.is_empty()
-                || matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]")
-            {
-                return Ok(());
-            }
+            let dur = req.started_at.elapsed().as_millis() as u64;
+            let track_failure =
+                should_track_failed_network_error(canceled, blocked_reason, &error_text)
+                    && !host.is_empty()
+                    && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]");
             with_probe(|state| {
                 let Some(tab) = state.tabs.get(&tab_id) else {
                     return;
@@ -986,21 +1135,37 @@ fn install_network_failure_tracker(
                     return;
                 }
                 let generation = tab.generation;
-                state.report.callbacks.push(json!({
-                    "event": "ResourceLoadFailed",
-                    "tab_id": tab_id,
-                    "generation": generation,
-                    "url": url,
-                    "host": host,
-                    "error_text": error_text,
-                }));
-                state.outcomes.push_back(WebViewOutcome::ResourceLoadFailed {
+                state.outcomes.push_back(WebViewOutcome::NetworkEntryObserved {
                     tab_id,
-                    generation,
-                    url,
-                    host,
-                    error_text,
+                    request_id: id.to_string(),
+                    method: req.method,
+                    url: url.clone(),
+                    host: host.clone(),
+                    resource_type: req.resource_type,
+                    status: req.status,
+                    failed: true,
+                    error_text: error_text.clone(),
+                    mime_type: req.mime_type,
+                    bytes: 0,
+                    duration_ms: dur,
                 });
+                if track_failure {
+                    state.report.callbacks.push(json!({
+                        "event": "ResourceLoadFailed",
+                        "tab_id": tab_id,
+                        "generation": generation,
+                        "url": url,
+                        "host": host,
+                        "error_text": error_text,
+                    }));
+                    state.outcomes.push_back(WebViewOutcome::ResourceLoadFailed {
+                        tab_id,
+                        generation,
+                        url,
+                        host,
+                        error_text,
+                    });
+                }
                 auto_ui_runtime::ui::ace_node_desktop::notify_backend_completion();
             });
             Ok(())
@@ -1010,6 +1175,7 @@ fn install_network_failure_tracker(
         .is_err()
     {
         let _ = unsafe { req_sent.remove_DevToolsProtocolEventReceived(req_sent_token) };
+        let _ = unsafe { resp_recv.remove_DevToolsProtocolEventReceived(resp_token) };
         let _ = unsafe { finished.remove_DevToolsProtocolEventReceived(finished_token) };
         return None;
     }
@@ -1022,6 +1188,8 @@ fn install_network_failure_tracker(
     Some(NetworkFailureReceivers {
         req_sent,
         req_sent_token,
+        resp_recv,
+        resp_token,
         finished,
         finished_token,
         failed,

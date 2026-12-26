@@ -119,6 +119,17 @@ widget App {
         PushDevToolsEntry(int, str, str, str, bool, bool),
         ClearDevToolsSnippets,
         PushDevToolsSnippet(str, str, str),
+        EditDevToolsNetworkFilter(str),
+        ToggleDevToolsNetworkFailedOnly,
+        ClearDevToolsNetwork,
+        ProxyDevToolsDomain(str),
+        CaptureDevToolsStateSnapshot,
+        ClearDevToolsStateTimeline,
+        SyncDevToolsNetworkMeta(str, bool),
+        ClearDevToolsNetworkItems,
+        PushDevToolsNetworkItem(str, str, str, str, int, str, str, bool, str),
+        ClearDevToolsStateDiffs,
+        PushDevToolsStateDiff(int, str, str, int),
         PinActiveTab,
         MuteActiveTab,
         EnterReaderMode,
@@ -452,6 +463,10 @@ widget App {
         var devtools_active_is_webview bool = false
         var devtools_console_entries List<DevToolsConsoleEntryItem> = []
         var devtools_snippets List<DevToolsSnippetItem> = []
+        var devtools_network_filter str = ""
+        var devtools_network_failed_only bool = false
+        var devtools_network_items List<DevToolsNetworkItem> = []
+        var devtools_state_diffs List<DevToolsStateDiffItem> = []
         var in_reader_mode bool = false
         var export_status str = ""
         var palette_open bool = false
@@ -964,6 +979,60 @@ widget App {
                                                     }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                                if .devtools_domain == "network" {
+                                    col (style: "w-full gap-2 p-3 rounded-lg border bg-card") {
+                                        row (style: "w-full items-center gap-1") {
+                                            input .devtools_network_filter { placeholder: "筛选域名 / URL / 状态码...", oninput: .EditDevToolsNetworkFilter, style: "flex-1 h-7 px-2 rounded border bg-background text-xs" }
+                                            if .devtools_network_failed_only {
+                                                button "✓ 仅失败" { onclick: .ToggleDevToolsNetworkFailedOnly, style: "h-7 px-2 rounded border border-destructive bg-destructive/10 text-destructive text-xs" }
+                                            } else {
+                                                button "仅失败" { onclick: .ToggleDevToolsNetworkFailedOnly, style: "h-7 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                            }
+                                            button "清空" { onclick: .ClearDevToolsNetwork, style: "h-7 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                        }
+                                        if .devtools_network_items.len() > 0 {
+                                            col (style: "w-full gap-1 max-h-[260px] overflow-y-auto") {
+                                                for net in .devtools_network_items {
+                                                    row (style: "w-full items-center gap-1.5 px-2 py-1 rounded border bg-background") {
+                                                        text f"[${net.method}]" { style: "text-xs font-mono text-muted-foreground" }
+                                                        if net.failed {
+                                                            text f"${net.status}" { style: "text-xs font-mono font-semibold text-destructive" }
+                                                        } else {
+                                                            text f"${net.status}" { style: "text-xs font-mono text-emerald-700" }
+                                                        }
+                                                        text f"${net.host} · ${net.rtype} · ${net.duration}" { style: "flex-1 font-mono text-xs text-foreground" }
+                                                        button "代理域名" { onclick: .ProxyDevToolsDomain(net.host), style: "h-5 px-1.5 rounded border bg-card text-xs hover:bg-accent" }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            text "暂无网络请求记录（打开网页后将自动捕获）。" { style: "text-xs text-muted-foreground" }
+                                        }
+                                    }
+                                }
+                                if .devtools_domain == "state" {
+                                    col (style: "w-full gap-2 p-3 rounded-lg border bg-card") {
+                                        row (style: "w-full items-center gap-1") {
+                                            text "状态时间旅行 Diff" { style: "text-xs font-medium text-foreground" }
+                                            button "记录快照" { onclick: .CaptureDevToolsStateSnapshot, style: "ml-auto h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                            button "清空时间线" { onclick: .ClearDevToolsStateTimeline, style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                        }
+                                        if .devtools_state_diffs.len() > 0 {
+                                            col (style: "w-full gap-1 max-h-[220px] overflow-y-auto") {
+                                                for diff in .devtools_state_diffs {
+                                                    row (style: "w-full items-center gap-2 px-2 py-1 rounded border bg-background") {
+                                                        text f"#${diff.seq}" { style: "font-mono text-xs text-muted-foreground" }
+                                                        text f"[${diff.trigger}]" { style: "font-mono text-xs font-medium text-primary" }
+                                                        text f"${diff.summary}" { style: "flex-1 font-mono text-xs text-foreground" }
+                                                        text f"${diff.field_count} 字段" { style: "text-xs text-muted-foreground" }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            text "暂无状态快照记录。" { style: "text-xs text-muted-foreground" }
                                         }
                                     }
                                 }
@@ -2870,6 +2939,64 @@ widget App {
                 id: id,
                 name: name,
                 lang: lang
+            })
+        }
+        .EditDevToolsNetworkFilter(q str) -> {
+            .devtools_network_filter = q
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_network_filter"
+            .cmd_arg = q
+        }
+        .ToggleDevToolsNetworkFailedOnly -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_network_toggle_failed"
+        }
+        .ClearDevToolsNetwork -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_network_clear"
+        }
+        .ProxyDevToolsDomain(host str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_proxy_domain"
+            .cmd_arg = host
+        }
+        .CaptureDevToolsStateSnapshot -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_state_capture"
+        }
+        .ClearDevToolsStateTimeline -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_state_clear"
+        }
+        .SyncDevToolsNetworkMeta(filter str, failed_only bool) -> {
+            .devtools_network_filter = filter
+            .devtools_network_failed_only = failed_only
+        }
+        .ClearDevToolsNetworkItems -> {
+            .devtools_network_items = []
+        }
+        .PushDevToolsNetworkItem(id str, method str, host str, url str, status int, rtype str, duration str, failed bool, error str) -> {
+            .devtools_network_items.push(DevToolsNetworkItem {
+                id: id,
+                method: method,
+                host: host,
+                url: url,
+                status: status,
+                rtype: rtype,
+                duration: duration,
+                failed: failed,
+                error: error
+            })
+        }
+        .ClearDevToolsStateDiffs -> {
+            .devtools_state_diffs = []
+        }
+        .PushDevToolsStateDiff(seq int, trigger str, summary str, field_count int) -> {
+            .devtools_state_diffs.push(DevToolsStateDiffItem {
+                seq: seq,
+                trigger: trigger,
+                summary: summary,
+                field_count: field_count
             })
         }
         .PinActiveTab -> {

@@ -180,6 +180,9 @@ struct SyncSnapshot {
     devtools_console: DevToolsConsoleSyncRow,
     devtools_entries: Vec<DevToolsEntrySyncRow>,
     devtools_snippets: Vec<DevToolsSnippetSyncRow>,
+    devtools_network_meta: DevToolsNetworkMetaSyncRow,
+    devtools_network_items: Vec<DevToolsNetworkItemSyncRow>,
+    devtools_state_diffs: Vec<DevToolsStateDiffSyncRow>,
     page_tools: PageToolsSyncRow,
     workspace_ux: WorkspaceUxSyncRow,
     palette_items: Vec<PaletteSyncRow>,
@@ -520,6 +523,33 @@ struct DevToolsSnippetSyncRow {
     id: String,
     name: String,
     lang: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsNetworkMetaSyncRow {
+    filter: String,
+    failed_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsNetworkItemSyncRow {
+    id: String,
+    method: String,
+    host: String,
+    url: String,
+    status: i32,
+    rtype: String,
+    duration: String,
+    failed: bool,
+    error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsStateDiffSyncRow {
+    seq: i32,
+    trigger: String,
+    summary: String,
+    field_count: i32,
 }
 
 /// PLAN-019：浏览数据与隐私面板。
@@ -1131,6 +1161,42 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                     id: s.id.clone(),
                     name: s.name.clone(),
                     lang: s.lang.label().to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        devtools_network_meta: DevToolsNetworkMetaSyncRow {
+            filter: host.devtools_network_filter().to_string(),
+            failed_only: host.devtools_network_failed_only(),
+        },
+        devtools_network_items: if host.devtools_panel_open() && host.devtools_domain() == "network"
+        {
+            host.devtools_network_entries()
+                .into_iter()
+                .map(|e| DevToolsNetworkItemSyncRow {
+                    id: e.request_id,
+                    method: e.method,
+                    host: e.host,
+                    url: e.url,
+                    status: e.status as i32,
+                    rtype: e.resource_type,
+                    duration: format!("{}ms", e.duration_ms),
+                    failed: e.failed,
+                    error: e.error_text,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        devtools_state_diffs: if host.devtools_panel_open() && host.devtools_domain() == "state" {
+            host.devtools_state_timeline_entries()
+                .into_iter()
+                .map(|t| DevToolsStateDiffSyncRow {
+                    seq: t.seq as i32,
+                    trigger: t.trigger.clone(),
+                    summary: t.diff_summary(),
+                    field_count: t.field_count as i32,
                 })
                 .collect()
         } else {
@@ -2015,6 +2081,56 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.devtools_network_meta != snap.devtools_network_meta) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDevToolsNetworkMeta",
+                &[
+                    AceStateValue::Str(snap.devtools_network_meta.filter.clone()),
+                    AceStateValue::Bool(snap.devtools_network_meta.failed_only),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.devtools_network_items != snap.devtools_network_items) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearDevToolsNetworkItems", &[])?;
+            for n in &snap.devtools_network_items {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushDevToolsNetworkItem",
+                    &[
+                        AceStateValue::Str(n.id.clone()),
+                        AceStateValue::Str(n.method.clone()),
+                        AceStateValue::Str(n.host.clone()),
+                        AceStateValue::Str(n.url.clone()),
+                        AceStateValue::Int(n.status),
+                        AceStateValue::Str(n.rtype.clone()),
+                        AceStateValue::Str(n.duration.clone()),
+                        AceStateValue::Bool(n.failed),
+                        AceStateValue::Str(n.error.clone()),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.devtools_state_diffs != snap.devtools_state_diffs) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearDevToolsStateDiffs", &[])?;
+            for d in &snap.devtools_state_diffs {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushDevToolsStateDiff",
+                    &[
+                        AceStateValue::Int(d.seq),
+                        AceStateValue::Str(d.trigger.clone()),
+                        AceStateValue::Str(d.summary.clone()),
+                        AceStateValue::Int(d.field_count),
+                    ],
+                )?;
+            }
+        }
+
         if prev.is_none_or(|p| p.page_tools != snap.page_tools) {
             self.engine.dispatch_with_args(
                 SHELL_INSTANCE_ID,
@@ -2864,6 +2980,27 @@ impl AutoShellRuntime {
             "devtools_save_snippet" => host.devtools_save_snippet("").map(|_| ()),
             "devtools_load_snippet" => host.devtools_load_snippet(arg),
             "devtools_delete_snippet" => host.devtools_delete_snippet(arg).map(|_| ()),
+            "devtools_network_filter" => {
+                host.devtools_set_network_filter(arg);
+                Ok(())
+            }
+            "devtools_network_toggle_failed" => {
+                host.devtools_toggle_network_failed_only();
+                Ok(())
+            }
+            "devtools_network_clear" => {
+                host.devtools_clear_network_log();
+                Ok(())
+            }
+            "devtools_proxy_domain" => host.devtools_proxy_domain_via_zero_omega(arg).map(|_| ()),
+            "devtools_state_capture" => {
+                let _ = host.devtools_capture_state_snapshot("manual");
+                Ok(())
+            }
+            "devtools_state_clear" => {
+                host.devtools_clear_state_timeline();
+                Ok(())
+            }
             "escape_overlay" => {
                 host.escape_overlay();
                 Ok(())
