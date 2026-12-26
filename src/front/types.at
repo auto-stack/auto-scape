@@ -167,3 +167,23 @@ pub type DevToolsSnippetItem {
     name str
     lang str
 }
+
+// PLAN-075: Live DevTools Network row & AutoUI State Time-Travel Diff row.
+pub type DevToolsNetworkItem {
+    id str
+    method str
+    host str
+    url str
+    status int
+    rtype str
+    duration str
+    failed bool
+    error str
+}
+
+pub type DevToolsStateDiffItem {
+    seq int
+    trigger str
+    summary str
+    field_count int
+}

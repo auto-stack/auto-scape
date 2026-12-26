@@ -1249,9 +1249,399 @@ pub fn eval_auto_script(source: &str, ctx: &AutoPageEvalContext) -> AutoEvalOutc
     }
 }
 
+// ============================================================================
+// 4. Live Network Log & AutoUI State Time-Travel Diff (PLAN-075)
+// ============================================================================
+
+pub const MAX_NETWORK_LOG_ENTRIES: usize = 200;
+pub const MAX_STATE_TIMELINE_SNAPSHOTS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevToolsNetworkEntry {
+    pub request_id: String,
+    pub tab_id: usize,
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    pub resource_type: String,
+    pub status: u16,
+    pub failed: bool,
+    pub error_text: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub duration_ms: u64,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DevToolsNetworkLog {
+    entries: Vec<DevToolsNetworkEntry>,
+}
+
+impl DevToolsNetworkLog {
+    pub fn record_or_update(&mut self, incoming: DevToolsNetworkEntry) {
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.tab_id == incoming.tab_id && e.request_id == incoming.request_id)
+        {
+            if !incoming.method.is_empty() {
+                existing.method = incoming.method;
+            }
+            if !incoming.url.is_empty() {
+                existing.url = incoming.url;
+            }
+            if !incoming.host.is_empty() {
+                existing.host = incoming.host;
+            }
+            if !incoming.resource_type.is_empty() {
+                existing.resource_type = incoming.resource_type;
+            }
+            if incoming.status != 0 {
+                existing.status = incoming.status;
+            }
+            existing.failed = existing.failed || incoming.failed || existing.status >= 400;
+            if !incoming.error_text.is_empty() {
+                existing.error_text = incoming.error_text;
+            }
+            if !incoming.mime_type.is_empty() {
+                existing.mime_type = incoming.mime_type;
+            }
+            if incoming.bytes > 0 {
+                existing.bytes = incoming.bytes;
+            }
+            if incoming.duration_ms > 0 {
+                existing.duration_ms = incoming.duration_ms;
+            }
+            if incoming.timestamp_ms > 0 {
+                existing.timestamp_ms = incoming.timestamp_ms;
+            }
+            return;
+        }
+        self.entries.push(incoming);
+        if self.entries.len() > MAX_NETWORK_LOG_ENTRIES {
+            let overflow = self.entries.len() - MAX_NETWORK_LOG_ENTRIES;
+            self.entries.drain(0..overflow);
+        }
+    }
+
+    pub fn entries_for_tab(
+        &self,
+        tab_id: usize,
+        filter_query: &str,
+        failed_only: bool,
+    ) -> Vec<DevToolsNetworkEntry> {
+        let q = filter_query.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| e.tab_id == tab_id)
+            .filter(|e| !failed_only || e.failed)
+            .filter(|e| {
+                if q.is_empty() {
+                    true
+                } else {
+                    e.url.to_ascii_lowercase().contains(&q)
+                        || e.host.to_ascii_lowercase().contains(&q)
+                        || e.resource_type.to_ascii_lowercase().contains(&q)
+                        || e.error_text.to_ascii_lowercase().contains(&q)
+                        || e.status.to_string().contains(&q)
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear_tab(&mut self, tab_id: usize) {
+        self.entries.retain(|e| e.tab_id != tab_id);
+    }
+
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateDiffKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFieldDiff {
+    pub key: String,
+    pub kind: StateDiffKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateSnapshot {
+    pub seq: u64,
+    pub tab_id: usize,
+    pub trigger: String,
+    pub timestamp_ms: u64,
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateTimelineEntry {
+    pub seq: u64,
+    pub tab_id: usize,
+    pub trigger: String,
+    pub timestamp_ms: u64,
+    pub field_count: usize,
+    pub diffs: Vec<StateFieldDiff>,
+}
+
+impl StateTimelineEntry {
+    pub fn diff_summary(&self) -> String {
+        if self.diffs.is_empty() {
+            return "无变更".to_string();
+        }
+        let added = self
+            .diffs
+            .iter()
+            .filter(|d| d.kind == StateDiffKind::Added)
+            .count();
+        let changed = self
+            .diffs
+            .iter()
+            .filter(|d| d.kind == StateDiffKind::Changed)
+            .count();
+        let removed = self
+            .diffs
+            .iter()
+            .filter(|d| d.kind == StateDiffKind::Removed)
+            .count();
+        format!("+{added} / ~{changed} / -{removed}")
+    }
+}
+
+pub fn compute_state_diff(
+    prev: &std::collections::BTreeMap<String, String>,
+    next: &std::collections::BTreeMap<String, String>,
+) -> Vec<StateFieldDiff> {
+    let mut keys: std::collections::BTreeSet<&String> = std::collections::BTreeSet::new();
+    keys.extend(prev.keys());
+    keys.extend(next.keys());
+    let mut out = Vec::new();
+    for k in keys {
+        match (prev.get(k), next.get(k)) {
+            (None, Some(after)) => out.push(StateFieldDiff {
+                key: k.clone(),
+                kind: StateDiffKind::Added,
+                before: None,
+                after: Some(after.clone()),
+            }),
+            (Some(before), None) => out.push(StateFieldDiff {
+                key: k.clone(),
+                kind: StateDiffKind::Removed,
+                before: Some(before.clone()),
+                after: None,
+            }),
+            (Some(before), Some(after)) if before != after => out.push(StateFieldDiff {
+                key: k.clone(),
+                kind: StateDiffKind::Changed,
+                before: Some(before.clone()),
+                after: Some(after.clone()),
+            }),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DevToolsStateTimeline {
+    next_seq: u64,
+    snapshots: Vec<StateSnapshot>,
+}
+
+impl DevToolsStateTimeline {
+    pub fn record(
+        &mut self,
+        tab_id: usize,
+        trigger: &str,
+        fields: std::collections::BTreeMap<String, String>,
+    ) -> StateTimelineEntry {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let prev = self
+            .snapshots
+            .iter()
+            .rev()
+            .find(|s| s.tab_id == tab_id)
+            .map(|s| &s.fields);
+        let diffs = match prev {
+            Some(p) => compute_state_diff(p, &fields),
+            None => fields
+                .iter()
+                .map(|(k, v)| StateFieldDiff {
+                    key: k.clone(),
+                    kind: StateDiffKind::Added,
+                    before: None,
+                    after: Some(v.clone()),
+                })
+                .collect(),
+        };
+        let ts = now_ms();
+        let field_count = fields.len();
+        self.snapshots.push(StateSnapshot {
+            seq,
+            tab_id,
+            trigger: trigger.to_string(),
+            timestamp_ms: ts,
+            fields,
+        });
+        if self.snapshots.len() > MAX_STATE_TIMELINE_SNAPSHOTS {
+            let overflow = self.snapshots.len() - MAX_STATE_TIMELINE_SNAPSHOTS;
+            self.snapshots.drain(0..overflow);
+        }
+        StateTimelineEntry {
+            seq,
+            tab_id,
+            trigger: trigger.to_string(),
+            timestamp_ms: ts,
+            field_count,
+            diffs,
+        }
+    }
+
+    pub fn entries_for_tab(&self, tab_id: usize) -> Vec<StateTimelineEntry> {
+        let mut prev: Option<&std::collections::BTreeMap<String, String>> = None;
+        let mut out = Vec::new();
+        for snap in self.snapshots.iter().filter(|s| s.tab_id == tab_id) {
+            let diffs = match prev {
+                Some(p) => compute_state_diff(p, &snap.fields),
+                None => snap
+                    .fields
+                    .iter()
+                    .map(|(k, v)| StateFieldDiff {
+                        key: k.clone(),
+                        kind: StateDiffKind::Added,
+                        before: None,
+                        after: Some(v.clone()),
+                    })
+                    .collect(),
+            };
+            prev = Some(&snap.fields);
+            out.push(StateTimelineEntry {
+                seq: snap.seq,
+                tab_id: snap.tab_id,
+                trigger: snap.trigger.clone(),
+                timestamp_ms: snap.timestamp_ms,
+                field_count: snap.fields.len(),
+                diffs,
+            });
+        }
+        out
+    }
+
+    pub fn latest_diff(&self, tab_id: usize) -> Option<StateTimelineEntry> {
+        self.entries_for_tab(tab_id).pop()
+    }
+
+    pub fn clear_tab(&mut self, tab_id: usize) {
+        self.snapshots.retain(|s| s.tab_id != tab_id);
+    }
+
+    pub fn clear_all(&mut self) {
+        self.snapshots.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_log_merges_filters_and_caps() {
+        let mut log = DevToolsNetworkLog::default();
+        log.record_or_update(DevToolsNetworkEntry {
+            request_id: "r1".into(),
+            tab_id: 1,
+            method: "GET".into(),
+            url: "https://api.example.com/v1/items".into(),
+            host: "api.example.com".into(),
+            resource_type: "XHR".into(),
+            status: 200,
+            failed: false,
+            error_text: String::new(),
+            mime_type: "application/json".into(),
+            bytes: 0,
+            duration_ms: 0,
+            timestamp_ms: 1,
+        });
+        log.record_or_update(DevToolsNetworkEntry {
+            request_id: "r1".into(),
+            tab_id: 1,
+            method: String::new(),
+            url: String::new(),
+            host: String::new(),
+            resource_type: String::new(),
+            status: 0,
+            failed: false,
+            error_text: String::new(),
+            mime_type: String::new(),
+            bytes: 512,
+            duration_ms: 34,
+            timestamp_ms: 2,
+        });
+        assert_eq!(log.len(), 1);
+        let e = log.entries_for_tab(1, "api.example", false);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].bytes, 512);
+        assert_eq!(e[0].duration_ms, 34);
+        assert!(log.entries_for_tab(1, "", true).is_empty());
+
+        for i in 0..220 {
+            log.record_or_update(DevToolsNetworkEntry {
+                request_id: format!("req-{i}"),
+                tab_id: 1,
+                method: "GET".into(),
+                url: format!("https://cdn.example.com/{i}"),
+                host: "cdn.example.com".into(),
+                resource_type: "Script".into(),
+                status: if i % 10 == 0 { 500 } else { 200 },
+                failed: i % 10 == 0,
+                error_text: String::new(),
+                mime_type: String::new(),
+                bytes: 10,
+                duration_ms: 1,
+                timestamp_ms: i as u64,
+            });
+        }
+        assert_eq!(log.len(), MAX_NETWORK_LOG_ENTRIES);
+    }
+
+    #[test]
+    fn state_timeline_tracks_added_changed_removed() {
+        let mut tl = DevToolsStateTimeline::default();
+        let mut s1 = std::collections::BTreeMap::new();
+        s1.insert("count".into(), "0".into());
+        s1.insert("old".into(), "x".into());
+        let e1 = tl.record(1, "init", s1);
+        assert_eq!(e1.diffs.len(), 2);
+
+        let mut s2 = std::collections::BTreeMap::new();
+        s2.insert("count".into(), "1".into());
+        s2.insert("fresh".into(), "y".into());
+        let e2 = tl.record(1, "click#0", s2);
+        assert_eq!(e2.diff_summary(), "+1 / ~1 / -1");
+    }
 
     #[test]
     fn strip_ts_handles_core_syntax_and_preserves_strings_and_objects() {

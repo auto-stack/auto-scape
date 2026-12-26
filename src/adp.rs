@@ -509,6 +509,73 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                 err: String::new(),
             };
         }
+        "adp.network.clear" => {
+            host.devtools_clear_network_log();
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({ "cleared": true }),
+                err: String::new(),
+            };
+        }
+        "adp.network.proxy_domain" => {
+            let Some(host_str) = req.params.get("host").and_then(|v| v.as_str()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "adp.network.proxy_domain requires params.host".into(),
+                };
+            };
+            return match host.devtools_proxy_domain_via_zero_omega(host_str) {
+                Ok(count) => AdpResponse {
+                    ok: true,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: json!({
+                        "host": host_str,
+                        "rule_count": count,
+                        "target": "proxy",
+                    }),
+                    err: String::new(),
+                },
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "adp.state.snapshot_capture" => {
+            let trigger = req
+                .params
+                .get("trigger")
+                .and_then(|v| v.as_str())
+                .unwrap_or("manual");
+            let entry = host.devtools_capture_state_snapshot(trigger);
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: serde_json::to_value(entry).unwrap_or(serde_json::Value::Null),
+                err: String::new(),
+            };
+        }
+        "adp.state.timeline" => {
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "timeline": host.devtools_state_timeline_entries(),
+                }),
+                err: String::new(),
+            };
+        }
         "adp.highlights.for_url" => {
             let url = req
                 .params
@@ -752,6 +819,7 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                         "clicks_offered": m.clicks_offered,
                         "dispatches": m.dispatches,
                     },
+                    "timeline": host.devtools_state_timeline_entries(),
                 }),
                 err: String::new(),
             }
@@ -768,6 +836,8 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                     "web_in_flight": host.web_in_flight(),
                     "downloads_task_count": dl.tasks.len(),
                     "downloads_available": dl.available,
+                    "entries": host.devtools_network_entries(),
+                    "total_logged": host.devtools_network_log_len(),
                 }),
                 err: String::new(),
             }

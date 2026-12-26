@@ -1085,6 +1085,11 @@ pub struct AutoscapeHost {
     devtools_console_next_id: u64,
     devtools_pending_cdp: std::collections::BTreeMap<u64, u64>,
     devtools_snippets: crate::devtools_console::ConsoleSnippetStore,
+    /// PLAN-075：实时 DevTools Network 瀑布日志与 AutoUI 状态时间旅行 Diff。
+    devtools_network_log: crate::devtools_console::DevToolsNetworkLog,
+    devtools_network_filter: String,
+    devtools_network_failed_only: bool,
+    devtools_state_timeline: crate::devtools_console::DevToolsStateTimeline,
     /// PLAN-026：书签伴生元数据、页签分组与最近导出状态。
     bookmark_meta: crate::page_tools::BookmarkMetaStore,
     bookmark_meta_map: std::collections::BTreeMap<String, crate::page_tools::BookmarkEntryMeta>,
@@ -1452,6 +1457,10 @@ impl AutoscapeHost {
             devtools_console_next_id: 1,
             devtools_pending_cdp: std::collections::BTreeMap::new(),
             devtools_snippets: crate::devtools_console::ConsoleSnippetStore::open(&config_root),
+            devtools_network_log: crate::devtools_console::DevToolsNetworkLog::default(),
+            devtools_network_filter: String::new(),
+            devtools_network_failed_only: false,
+            devtools_state_timeline: crate::devtools_console::DevToolsStateTimeline::default(),
             bookmark_meta,
             bookmark_meta_map,
             tab_groups: Vec::new(),
@@ -6765,6 +6774,121 @@ impl AutoscapeHost {
         self.devtools_snippets.delete(id)
     }
 
+    // ── PLAN-075: Live DevTools Network Log & AutoUI State Time-Travel Diff ──
+
+    pub fn devtools_network_filter(&self) -> &str {
+        &self.devtools_network_filter
+    }
+
+    pub fn devtools_set_network_filter(&mut self, q: impl Into<String>) {
+        self.devtools_network_filter = q.into();
+    }
+
+    pub fn devtools_network_failed_only(&self) -> bool {
+        self.devtools_network_failed_only
+    }
+
+    pub fn devtools_toggle_network_failed_only(&mut self) {
+        self.devtools_network_failed_only = !self.devtools_network_failed_only;
+    }
+
+    pub fn devtools_network_log_len(&self) -> usize {
+        self.devtools_network_log.len()
+    }
+
+    pub fn devtools_network_entries(&self) -> Vec<crate::devtools_console::DevToolsNetworkEntry> {
+        if self.tabs.is_empty() {
+            return Vec::new();
+        }
+        let tid = self.active_tab().id;
+        self.devtools_network_log.entries_for_tab(
+            tid,
+            &self.devtools_network_filter,
+            self.devtools_network_failed_only,
+        )
+    }
+
+    pub fn devtools_record_network_entry(
+        &mut self,
+        entry: crate::devtools_console::DevToolsNetworkEntry,
+    ) {
+        self.devtools_network_log.record_or_update(entry);
+        if self.devtools_panel_open && self.devtools_domain == "network" {
+            self.refresh_devtools_snapshot();
+        }
+    }
+
+    pub fn devtools_clear_network_log(&mut self) {
+        if self.tabs.is_empty() {
+            self.devtools_network_log.clear_all();
+        } else {
+            let tid = self.active_tab().id;
+            self.devtools_network_log.clear_tab(tid);
+        }
+        if self.devtools_panel_open && self.devtools_domain == "network" {
+            self.refresh_devtools_snapshot();
+        }
+    }
+
+    pub fn devtools_proxy_domain_via_zero_omega(&mut self, host: &str) -> Result<usize, String> {
+        let h = host.trim().to_ascii_lowercase();
+        if h.is_empty() {
+            return Err("域名不能为空".into());
+        }
+        if matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+            return Err("不能将本地回环地址加入代理规则".into());
+        }
+        let pat = if h.starts_with("*.") {
+            h
+        } else {
+            format!("*.{h}")
+        };
+        let count = self.zero_omega_add_switch_rule("host_wildcard", &pat, "proxy")?;
+        if self.devtools_panel_open {
+            self.refresh_devtools_snapshot();
+        }
+        Ok(count)
+    }
+
+    pub fn devtools_capture_state_snapshot(
+        &mut self,
+        trigger: &str,
+    ) -> crate::devtools_console::StateTimelineEntry {
+        let tid = self.active_tab().id;
+        let ctx = self.build_auto_eval_context(self.active);
+        let mut fields = std::collections::BTreeMap::new();
+        for (k, v) in ctx.states {
+            fields.insert(k, v);
+        }
+        let entry = self.devtools_state_timeline.record(tid, trigger, fields);
+        if self.devtools_panel_open && self.devtools_domain == "state" {
+            self.refresh_devtools_snapshot();
+        }
+        entry
+    }
+
+    pub fn devtools_state_timeline_entries(
+        &self,
+    ) -> Vec<crate::devtools_console::StateTimelineEntry> {
+        if self.tabs.is_empty() {
+            return Vec::new();
+        }
+        let tid = self.active_tab().id;
+        self.devtools_state_timeline.entries_for_tab(tid)
+    }
+
+    pub fn devtools_clear_state_timeline(&mut self) {
+        if self.tabs.is_empty() {
+            self.devtools_state_timeline.clear_all();
+        } else {
+            let tid = self.active_tab().id;
+            self.devtools_state_timeline.clear_tab(tid);
+        }
+        if self.devtools_panel_open && self.devtools_domain == "state" {
+            self.refresh_devtools_snapshot();
+        }
+    }
+
     pub fn open_devtools_entry(&mut self) -> Result<crate::adp::DualKernelDevToolsOutcome, String> {
         self.close_menu();
         let devtools_pid = self
@@ -6805,7 +6929,11 @@ impl AutoscapeHost {
             _ => "elements",
         }
         .to_string();
-        self.refresh_devtools_snapshot();
+        if self.devtools_domain == "state" && self.devtools_state_timeline_entries().is_empty() {
+            let _ = self.devtools_capture_state_snapshot("devtools_open");
+        } else {
+            self.refresh_devtools_snapshot();
+        }
     }
 
     pub fn refresh_devtools_snapshot(&mut self) {
@@ -8429,7 +8557,11 @@ impl AutoscapeHost {
 
     /// frame 业务按钮（活动页签 guest；真实 980 typed 队列注入）。
     pub fn click(&mut self, button: usize) -> Result<(), String> {
-        self.sessions.click(button)
+        let res = self.sessions.click(button);
+        if res.is_ok() && !self.tabs.is_empty() {
+            let _ = self.devtools_capture_state_snapshot(&format!("click#{button}"));
+        }
+        res
     }
 
     // ----- 受控步进（窗口 tick / CPU 测试同一边界） -----
@@ -10278,6 +10410,42 @@ impl AutoscapeHost {
                     error_text,
                 } => {
                     self.record_tab_failed_resource(tab_id, generation, &host, &error_text);
+                }
+                crate::webview_probe::WebViewOutcome::NetworkEntryObserved {
+                    tab_id,
+                    request_id,
+                    method,
+                    url,
+                    host,
+                    resource_type,
+                    status,
+                    failed,
+                    error_text,
+                    mime_type,
+                    bytes,
+                    duration_ms,
+                } => {
+                    let timestamp_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    self.devtools_record_network_entry(
+                        crate::devtools_console::DevToolsNetworkEntry {
+                            request_id,
+                            tab_id,
+                            method,
+                            url,
+                            host,
+                            resource_type,
+                            status,
+                            failed,
+                            error_text,
+                            mime_type,
+                            bytes,
+                            duration_ms,
+                            timestamp_ms,
+                        },
+                    );
                 }
                 crate::webview_probe::WebViewOutcome::OpenNewTab { opener_tab_id, url } => {
                     if self.tabs.iter().any(|t| t.id == opener_tab_id) {
