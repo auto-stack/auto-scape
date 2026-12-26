@@ -1138,6 +1138,7 @@ pub struct AutoscapeHost {
     clip_auto_sync_notes: bool,
     notes_fp_online: bool,
     notes_fp_status_label: String,
+    last_replayed_highlights_count: usize,
     /// PLAN-032：工作区、分屏视图、智能页签休眠与命令面板状态。
     workspaces: crate::workspace_ux::WorkspaceManager,
     split_view: crate::workspace_ux::SplitViewState,
@@ -1496,6 +1497,7 @@ impl AutoscapeHost {
             clip_auto_sync_notes: false,
             notes_fp_online: false,
             notes_fp_status_label: "AutoNotes 未检测".into(),
+            last_replayed_highlights_count: 0,
             workspaces: crate::workspace_ux::WorkspaceManager::open(&config_root),
             split_view: crate::workspace_ux::SplitViewState::default(),
             hibernation: crate::workspace_ux::TabHibernationManager::default(),
@@ -2547,6 +2549,8 @@ impl AutoscapeHost {
                     self.in_private,
                     crate::hybrid_memory::MemorySourceKind::Highlight,
                 );
+                let active_tid = self.active_tab().id;
+                let _ = self.replay_highlights_for_tab(active_tid, effective_url);
                 self.clipper_status = format!("已高亮并剪藏 {clip_id}");
                 Ok(clip_id)
             }
@@ -2573,6 +2577,156 @@ impl AutoscapeHost {
                 Ok(summary)
             }
             other => Err(format!("unknown selection action `{other}`")),
+        }
+    }
+
+    pub fn last_replayed_highlights_count(&self) -> usize {
+        self.last_replayed_highlights_count
+    }
+
+    /// Queries persisted highlights for `url` (normalized) and queues DOM replay
+    /// on WebView2 when highlights exist.
+    pub fn replay_highlights_for_tab(&mut self, tab_id: usize, url: &str) -> usize {
+        let items = self.clipper.highlights_for_url(url);
+        self.last_replayed_highlights_count = items.len();
+        #[cfg(windows)]
+        if !items.is_empty() && self.webview_probe_enabled() {
+            if let Ok(items_json) = serde_json::to_string(&items) {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::ReplayHighlights {
+                        tab_id,
+                        items_json,
+                    });
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = tab_id;
+        items.len()
+    }
+
+    /// Handles actions emitted by the in-page Shadow-DOM selection popover bridge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_selection_popover_action(
+        &mut self,
+        tab_id: usize,
+        action: &str,
+        quote: &str,
+        selection_html: &str,
+        color: &str,
+        note: &str,
+        prefix: &str,
+        suffix: &str,
+        page_url: &str,
+        page_title: &str,
+        clip_id: &str,
+        highlight_id: &str,
+    ) -> Result<String, String> {
+        let fallback_url = self.active_tab_url_string();
+        let effective_url = if page_url.trim().is_empty() {
+            if fallback_url.trim().is_empty() {
+                "about:blank"
+            } else {
+                fallback_url.as_str()
+            }
+        } else {
+            page_url.trim()
+        };
+        let fallback_title = self.active_tab().title().to_string();
+        let effective_title = if page_title.trim().is_empty() {
+            if fallback_title.trim().is_empty() {
+                effective_url
+            } else {
+                fallback_title.as_str()
+            }
+        } else {
+            page_title.trim()
+        };
+
+        match action {
+            "highlight" => {
+                let effective_note = if note.trim().is_empty() {
+                    "划词高亮"
+                } else {
+                    note.trim()
+                };
+                let (clip, hl) = self.clipper.add_or_append_selection_highlight(
+                    effective_url,
+                    effective_title,
+                    quote,
+                    effective_note,
+                    color,
+                    prefix,
+                    suffix,
+                )?;
+                let _ = self.page_memory.index_typed_document(
+                    effective_url,
+                    effective_title,
+                    "selection_highlight",
+                    &format!("{quote}\n{}", hl.note),
+                    self.in_private,
+                    crate::hybrid_memory::MemorySourceKind::Highlight,
+                );
+                let _ = self.replay_highlights_for_tab(tab_id, effective_url);
+                self.clipper_status = format!("已高亮 {}（{}）", hl.highlight_id, clip.clip_id);
+                Ok(hl.highlight_id)
+            }
+            "clip_selection" => {
+                let html = if !selection_html.trim().is_empty() {
+                    selection_html.to_string()
+                } else {
+                    format!(
+                        "<p>{}</p>",
+                        crate::page_tools::html_escape(quote.trim())
+                    )
+                };
+                let wrapped = format!(
+                    "<html><head><title>{}</title></head><body>{html}</body></html>",
+                    crate::page_tools::html_escape(effective_title)
+                );
+                let rec = self.clip_from_html(
+                    effective_url,
+                    &wrapped,
+                    crate::web_clipper::ClipMode::Selection,
+                    "",
+                    "",
+                    "",
+                    note,
+                    vec!["selection".into()],
+                    self.clip_download_media,
+                    0,
+                )?;
+                Ok(rec.clip_id)
+            }
+            "translate" => self.handle_context_selection_action(
+                "translate",
+                quote,
+                effective_url,
+                effective_title,
+            ),
+            "ask_ai" => {
+                let res = self.handle_context_selection_action(
+                    "lens_capture",
+                    quote,
+                    effective_url,
+                    effective_title,
+                )?;
+                self.copilot_open = true;
+                Ok(res)
+            }
+            "lens_capture" => self.handle_context_selection_action(
+                "lens_capture",
+                quote,
+                effective_url,
+                effective_title,
+            ),
+            "delete_highlight" => {
+                let removed = self.clipper.delete_highlight(clip_id, highlight_id)?;
+                if removed {
+                    self.clipper_status = format!("已移除高亮 {highlight_id}");
+                }
+                Ok(if removed { "deleted" } else { "not_found" }.to_string())
+            }
+            other => Err(format!("unknown selection popover action `{other}`")),
         }
     }
 
@@ -9750,9 +9904,10 @@ impl AutoscapeHost {
                             tab: tab_id,
                             generation,
                             action: "webview-commit",
-                            address: url,
+                            address: url.clone(),
                             outcome: "committed".to_string(),
                         });
+                        let _ = self.replay_highlights_for_tab(tab_id, &url);
                         self.mark_user_browsed_and_checkpoint();
                         if index == self.active {
                             if self.login_prompt_visible
@@ -9831,9 +9986,10 @@ impl AutoscapeHost {
                             tab: tab_id,
                             generation,
                             action: "webview-inpage",
-                            address: url,
+                            address: url.clone(),
                             outcome: "committed".to_string(),
                         });
+                        let _ = self.replay_highlights_for_tab(tab_id, &url);
                     } else {
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,
@@ -10481,6 +10637,38 @@ impl AutoscapeHost {
                         &page_title,
                     ) {
                         self.errors.push(format!("selection-action `{action}`: {err}"));
+                    }
+                }
+                crate::webview_probe::WebViewOutcome::SelectionPopoverAction {
+                    tab_id,
+                    action,
+                    quote,
+                    selection_html,
+                    color,
+                    note,
+                    prefix,
+                    suffix,
+                    page_url,
+                    page_title,
+                    clip_id,
+                    highlight_id,
+                } => {
+                    if let Err(err) = self.handle_selection_popover_action(
+                        tab_id,
+                        &action,
+                        &quote,
+                        &selection_html,
+                        &color,
+                        &note,
+                        &prefix,
+                        &suffix,
+                        &page_url,
+                        &page_title,
+                        &clip_id,
+                        &highlight_id,
+                    ) {
+                        self.errors
+                            .push(format!("selection-popover `{action}`: {err}"));
                     }
                 }
                 crate::webview_probe::WebViewOutcome::LoginFormDetected {
