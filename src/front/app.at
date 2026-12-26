@@ -1,4 +1,4 @@
-use types: TabItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem, TabSearchItem, OmegaRuleItem, OmegaFailedDomainItem
+use types: TabItem, TabGroupItem, BookmarkItem, CatalogItem, SourceDocItem, HistoryItem, SitePermissionItem, BrowsingResult, DownloadTask, OmniboxSuggestionItem, ApePluginItem, PaletteItem, TaskRowItem, VaultEntryItem, ClipItem, TopSiteItem, TabSearchItem, OmegaRuleItem, OmegaFailedDomainItem
 
 // 视觉标签中的 U+EE01/U+EE02/U+EE03 是 AutoUI 按钮的图标与提示协议：
 // EE01<lucide-name>EE02<visible-text>EE03<tooltip>。源码以 name /
@@ -33,7 +33,33 @@ widget App {
         PreviewSource(str, int),
         ClosePreview,
         ClearTabs,
-        PushTab(int, int, str, str, bool, bool),
+        PushTab(int, int, str, str, bool, bool, bool, str, str, str, bool, bool, int, bool, str, str, str),
+        ClearTabGroups,
+        PushTabGroup(str, str, str, bool, int),
+        SyncTabUi(bool, int, str, str, bool, str, str, str, bool),
+        OpenTabMenu(int),
+        CloseTabMenu,
+        CreateTabGroupForActive,
+        CreateTabGroupForTab(int),
+        AssignTabToGroup(int, str),
+        RemoveTabFromGroup(int),
+        OpenTabGroupEditor(str),
+        CloseTabGroupEditor,
+        EditTabGroupName(str),
+        SaveTabGroupName,
+        SetTabGroupColor(str, str),
+        ToggleTabGroupCollapsed(str),
+        NewTabInGroup(str),
+        UngroupTabGroup(str),
+        CloseTabGroup(str),
+        MoveTabBy(int, int),
+        PinTabAt(int),
+        MuteTabAt(int),
+        DuplicateTabAt(int),
+        TabDragStart(int),
+        TabDragOver(int),
+        TabDragEnd,
+        TabDragCancel,
         ClearBookmarks,
         PushBookmark(int, str, str),
         ClearCatalog,
@@ -587,27 +613,48 @@ widget App {
         var tab_search_open_count int = 0
         var tab_search_closed_count int = 0
         var tab_search_items List<TabSearchItem> = []
+        var tab_groups List<TabGroupItem> = []
+        var tab_menu_open bool = false
+        var tab_menu_index int = 0
+        var tab_menu_title str = ""
+        var tab_menu_group_id str = ""
+        var group_editor_open bool = false
+        var group_editor_id str = ""
+        var group_editor_name str = ""
+        var group_editor_color str = "indigo"
+        var tab_dragging bool = false
     }
 
     view {
         col (style: "relative w-full h-full rounded-lg border border-primary bg-muted text-foreground") {
             // ── Region 1: Tab strip (native title bar stays above) ──
-            row (style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
+            row (onmouseup: .TabDragEnd, style: "w-full h-10 px-2 gap-1 items-center bg-muted border-b") {
                 if .tab_search_open {
                     button "chevron-down搜索标签页 · AutoScape (Ctrl+Shift+A)" { onclick: .ToggleTabSearch, style: "h-8 w-8 p-0 rounded-md bg-accent text-primary" }
                 } else {
                     button "chevron-down搜索标签页 · AutoScape (Ctrl+Shift+A)" { onclick: .ToggleTabSearch, style: "h-8 w-8 p-0 rounded-md bg-transparent text-muted-foreground hover:bg-background hover:text-foreground" }
                 }
                 for tab in .tabs {
-                    if tab.active {
-                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-primary/15 hover:bg-primary/25") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50" }
-                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-primary/20" }
+                    if tab.is_group_first {
+                        if tab.group_collapsed {
+                            button f"▸ [${tab.group_name}] · ${tab.group_count}" { onclick: .ToggleTabGroupCollapsed(tab.group_id), oncontextmenu: .OpenTabGroupEditor(tab.group_id), style: tab.pill_style }
+                        } else {
+                            button f"▾ [${tab.group_name}]" { onclick: .ToggleTabGroupCollapsed(tab.group_id), oncontextmenu: .OpenTabGroupEditor(tab.group_id), style: tab.pill_style }
                         }
-                    } else {
-                        row (style: "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-transparent hover:bg-background") {
-                            button tab.display_title { onclick: .SelectTab(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm text-muted-foreground hover:text-foreground" }
-                            button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
+                    }
+                    if !tab.group_collapsed {
+                        if tab.active {
+                            row (onmousedown: .TabDragStart(tab.index), onmouseenter: .TabDragOver(tab.index), onmouseup: .TabDragEnd, oncontextmenu: .OpenTabMenu(tab.index), style: tab.row_style) {
+                                mouse-area (onmousedown: .TabDragStart(tab.index), onmouseup: .TabDragEnd, style: tab.grip_style) {}
+                                button tab.display_title { onclick: .SelectTab(tab.index), oncontextmenu: .OpenTabMenu(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm font-medium text-indigo-900 dark:text-indigo-50" }
+                                button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-indigo-700 dark:text-indigo-200 hover:bg-primary/20" }
+                            }
+                        } else {
+                            row (onmousedown: .TabDragStart(tab.index), onmouseenter: .TabDragOver(tab.index), onmouseup: .TabDragEnd, oncontextmenu: .OpenTabMenu(tab.index), style: tab.row_style) {
+                                mouse-area (onmousedown: .TabDragStart(tab.index), onmouseup: .TabDragEnd, style: tab.grip_style) {}
+                                button tab.display_title { onclick: .SelectTab(tab.index), oncontextmenu: .OpenTabMenu(tab.index), style: "h-8 max-w-[172px] px-1.5 py-0 truncate bg-transparent text-sm text-muted-foreground hover:text-foreground" }
+                                button "x关闭页签" { onclick: .CloseTab(tab.index), style: "h-5 w-5 p-0 shrink-0 rounded-full bg-transparent text-muted-foreground hover:bg-accent hover:text-foreground" }
+                            }
                         }
                     }
                 }
@@ -694,6 +741,7 @@ widget App {
                     button "新建页签" { onclick: .NewTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "重新打开关闭的页签" { onclick: .ReopenClosedTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "固定/取消固定页签" { onclick: .PinActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
+                    button "新建标签分组" { onclick: .CreateTabGroupForActive, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "静音/取消静音" { onclick: .MuteActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     button "关闭页签" { onclick: .CloseActiveTab, style: "w-full px-3 py-1.5 rounded-md bg-transparent text-sm text-left text-popover-foreground hover:bg-accent hover:text-accent-foreground" }
                     row (style: "w-full my-1 border-t border-border") {}
@@ -1956,6 +2004,68 @@ widget App {
                     }
                 }
             }
+            if .tab_menu_open {
+                col (style: "absolute top-11 left-2 w-60 p-1.5 gap-0.5 rounded-xl border bg-popover text-popover-foreground shadow-lg z-50") {
+                    row (style: "w-full px-2 py-1 items-center justify-between gap-1") {
+                        text .tab_menu_title { style: "flex-1 text-xs font-semibold text-foreground truncate" }
+                        button "关闭" { onclick: .CloseTabMenu, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    row (style: "w-full my-0.5 border-t border-border") {}
+                    button "新建分组并加入" { onclick: .CreateTabGroupForTab(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    for grp in .tab_groups {
+                        button f"移入分组: ${grp.name} (${grp.count})" { onclick: .AssignTabToGroup(.tab_menu_index, grp.id), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    }
+                    if .tab_menu_group_id != "" {
+                        button "从分组移出" { onclick: .RemoveTabFromGroup(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                        button "编辑所在分组" { onclick: .OpenTabGroupEditor(.tab_menu_group_id), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left text-primary hover:bg-accent" }
+                    }
+                    row (style: "w-full my-0.5 border-t border-border") {}
+                    button "向左移动" { onclick: .MoveTabBy(.tab_menu_index, -1), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    button "向右移动" { onclick: .MoveTabBy(.tab_menu_index, 1), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    button "固定/取消固定" { onclick: .PinTabAt(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    button "静音/取消静音" { onclick: .MuteTabAt(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    button "复制标签页" { onclick: .DuplicateTabAt(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left hover:bg-accent" }
+                    row (style: "w-full my-0.5 border-t border-border") {}
+                    button "关闭此标签页" { onclick: .CloseTab(.tab_menu_index), style: "w-full px-2 py-1 rounded bg-transparent text-xs text-left text-destructive hover:bg-accent" }
+                }
+            }
+            if .group_editor_open {
+                col (style: "absolute top-11 left-2 w-[300px] p-2.5 gap-2 rounded-xl border bg-popover text-popover-foreground shadow-lg z-50") {
+                    row (style: "w-full items-center justify-between gap-1") {
+                        text "编辑标签分组" { style: "text-xs font-semibold text-foreground" }
+                        button "关闭" { onclick: .CloseTabGroupEditor, style: "h-5 px-1.5 rounded bg-transparent text-xs text-muted-foreground hover:bg-accent" }
+                    }
+                    row (style: "w-full gap-1 items-center") {
+                        input {
+                            value: .group_editor_name
+                            placeholder: "分组名称..."
+                            oninput: .EditTabGroupName
+                            onenter: .SaveTabGroupName
+                            style: "flex-1 h-7 px-2 rounded border bg-background text-xs text-foreground"
+                        }
+                        button "保存" { onclick: .SaveTabGroupName, style: "h-7 px-2.5 rounded bg-primary text-primary-foreground text-xs font-medium" }
+                    }
+                    row (style: "w-full gap-1 flex-wrap items-center") {
+                        button "靛" { onclick: .SetTabGroupColor(.group_editor_id, "indigo"), style: "h-6 w-7 p-0 rounded-full bg-indigo-500 text-xs text-white" }
+                        button "蓝" { onclick: .SetTabGroupColor(.group_editor_id, "blue"), style: "h-6 w-7 p-0 rounded-full bg-blue-500 text-xs text-white" }
+                        button "绿" { onclick: .SetTabGroupColor(.group_editor_id, "emerald"), style: "h-6 w-7 p-0 rounded-full bg-emerald-500 text-xs text-white" }
+                        button "琥" { onclick: .SetTabGroupColor(.group_editor_id, "amber"), style: "h-6 w-7 p-0 rounded-full bg-amber-500 text-xs text-white" }
+                        button "玫" { onclick: .SetTabGroupColor(.group_editor_id, "rose"), style: "h-6 w-7 p-0 rounded-full bg-rose-500 text-xs text-white" }
+                        button "紫" { onclick: .SetTabGroupColor(.group_editor_id, "purple"), style: "h-6 w-7 p-0 rounded-full bg-purple-500 text-xs text-white" }
+                        button "青" { onclick: .SetTabGroupColor(.group_editor_id, "cyan"), style: "h-6 w-7 p-0 rounded-full bg-cyan-500 text-xs text-white" }
+                        button "灰" { onclick: .SetTabGroupColor(.group_editor_id, "slate"), style: "h-6 w-7 p-0 rounded-full bg-slate-500 text-xs text-white" }
+                    }
+                    row (style: "w-full my-0.5 border-t border-border") {}
+                    row (style: "w-full gap-1") {
+                        button "组内新建" { onclick: .NewTabInGroup(.group_editor_id), style: "flex-1 h-7 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                        button "折叠/展开" { onclick: .ToggleTabGroupCollapsed(.group_editor_id), style: "flex-1 h-7 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                    }
+                    row (style: "w-full gap-1") {
+                        button "解散分组" { onclick: .UngroupTabGroup(.group_editor_id), style: "flex-1 h-7 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                        button "关闭整组" { onclick: .CloseTabGroup(.group_editor_id), style: "flex-1 h-7 px-2 rounded border bg-background text-xs text-destructive hover:bg-accent" }
+                    }
+                }
+            }
             if .tab_search_open {
                 col (style: "absolute top-11 left-2 w-[360px] p-2.5 gap-2 rounded-xl border bg-popover text-popover-foreground shadow-lg z-50") {
                     row (style: "w-full gap-1.5 items-center") {
@@ -2460,15 +2570,162 @@ widget App {
         .ClearTabs -> {
             .tabs = []
         }
-        .PushTab(index int, id int, title str, display_title str, active bool, pending bool) -> {
+        .PushTab(index int, id int, title str, display_title str, active bool, pending bool, pinned bool, group_id str, group_name str, group_color str, group_collapsed bool, is_group_first bool, group_count int, dragging bool, row_style str, grip_style str, pill_style str) -> {
             .tabs.push(TabItem {
                 index: index,
                 id: id,
                 title: title,
                 display_title: display_title,
                 active: active,
-                pending: pending
+                pending: pending,
+                pinned: pinned,
+                group_id: group_id,
+                group_name: group_name,
+                group_color: group_color,
+                group_collapsed: group_collapsed,
+                is_group_first: is_group_first,
+                group_count: group_count,
+                dragging: dragging,
+                row_style: row_style,
+                grip_style: grip_style,
+                pill_style: pill_style
             })
+        }
+        .ClearTabGroups -> {
+            .tab_groups = []
+        }
+        .PushTabGroup(id str, name str, color str, collapsed bool, count int) -> {
+            .tab_groups.push(TabGroupItem {
+                id: id,
+                name: name,
+                color: color,
+                collapsed: collapsed,
+                count: count
+            })
+        }
+        .SyncTabUi(tab_menu_open bool, tab_menu_index int, tab_menu_title str, tab_menu_group_id str, group_editor_open bool, group_editor_id str, group_editor_name str, group_editor_color str, tab_dragging bool) -> {
+            .tab_menu_open = tab_menu_open
+            .tab_menu_index = tab_menu_index
+            .tab_menu_title = tab_menu_title
+            .tab_menu_group_id = tab_menu_group_id
+            .group_editor_open = group_editor_open
+            .group_editor_id = group_editor_id
+            .group_editor_name = group_editor_name
+            .group_editor_color = group_editor_color
+            .tab_dragging = tab_dragging
+        }
+        .OpenTabMenu(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_tab_menu"
+            .cmd_index = index
+        }
+        .CloseTabMenu -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_tab_menu"
+        }
+        .CreateTabGroupForActive -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "create_tab_group_active"
+        }
+        .CreateTabGroupForTab(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "create_tab_group_tab"
+            .cmd_index = index
+        }
+        .AssignTabToGroup(index int, group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "assign_tab_to_group"
+            .cmd_index = index
+            .cmd_arg = group_id
+        }
+        .RemoveTabFromGroup(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "remove_tab_from_group"
+            .cmd_index = index
+        }
+        .OpenTabGroupEditor(group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_tab_group_editor"
+            .cmd_arg = group_id
+        }
+        .CloseTabGroupEditor -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_tab_group_editor"
+        }
+        .EditTabGroupName(name str) -> {
+            .group_editor_name = name
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "edit_tab_group_name"
+            .cmd_arg = name
+        }
+        .SaveTabGroupName -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "save_tab_group_name"
+            .cmd_arg = .group_editor_name
+        }
+        .SetTabGroupColor(group_id str, color str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "set_tab_group_color"
+            .cmd_arg = f"${group_id}|${color}"
+        }
+        .ToggleTabGroupCollapsed(group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "toggle_tab_group_collapsed"
+            .cmd_arg = group_id
+        }
+        .NewTabInGroup(group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "new_tab_in_group"
+            .cmd_arg = group_id
+        }
+        .UngroupTabGroup(group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "ungroup_tab_group"
+            .cmd_arg = group_id
+        }
+        .CloseTabGroup(group_id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "close_tab_group"
+            .cmd_arg = group_id
+        }
+        .MoveTabBy(index int, delta int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "move_tab_by"
+            .cmd_index = index
+            .cmd_arg = f"${delta}"
+        }
+        .PinTabAt(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "pin_tab_at"
+            .cmd_index = index
+        }
+        .MuteTabAt(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "mute_tab_at"
+            .cmd_index = index
+        }
+        .DuplicateTabAt(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "duplicate_tab_at"
+            .cmd_index = index
+        }
+        .TabDragStart(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_drag_start"
+            .cmd_index = index
+        }
+        .TabDragOver(index int) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_drag_over"
+            .cmd_index = index
+        }
+        .TabDragEnd -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_drag_end"
+        }
+        .TabDragCancel -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "tab_drag_cancel"
         }
         .ClearBookmarks -> {
             .bookmarks = []

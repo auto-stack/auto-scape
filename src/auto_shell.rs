@@ -74,6 +74,39 @@ struct TabSyncRow {
     display_title: String,
     active: bool,
     pending: bool,
+    pinned: bool,
+    group_id: String,
+    group_name: String,
+    group_color: String,
+    group_collapsed: bool,
+    is_group_first: bool,
+    group_count: i32,
+    dragging: bool,
+    row_style: String,
+    grip_style: String,
+    pill_style: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabGroupSyncRow {
+    id: String,
+    name: String,
+    color: String,
+    collapsed: bool,
+    count: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TabUiSyncRow {
+    tab_menu_open: bool,
+    tab_menu_index: i32,
+    tab_menu_title: String,
+    tab_menu_group_id: String,
+    group_editor_open: bool,
+    group_editor_id: String,
+    group_editor_name: String,
+    group_editor_color: String,
+    tab_dragging: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +248,8 @@ struct SyncSnapshot {
     omega_failed_items: Vec<OmegaFailedDomainSyncRow>,
     tab_search: TabSearchSyncRow,
     tab_search_items: Vec<TabSearchItemSyncRow>,
+    tab_groups: Vec<TabGroupSyncRow>,
+    tab_ui: TabUiSyncRow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -802,12 +837,52 @@ pub fn format_tab_display_title(title: &str, pending: bool, narrow: bool) -> Str
     }
 }
 
+/// PLAN-078: Compute validated Tailwind style strings for tab row, drag grip,
+/// and group header pill using only tokens supported by `auto-ui-runtime`.
+pub fn tab_group_styles(
+    color: &str,
+    active: bool,
+    grouped: bool,
+    dragging: bool,
+) -> (String, String, String) {
+    let c = crate::page_tools::normalize_tab_group_color(color);
+    let row_style = if dragging {
+        "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md border border-primary bg-primary/25 hover:bg-primary/25".to_string()
+    } else if grouped && active {
+        format!("h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md border border-{c}-500 bg-{c}-500/15 hover:bg-{c}-500/25")
+    } else if grouped {
+        format!("h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md border border-{c}-500 bg-transparent hover:bg-{c}-500/15")
+    } else if active {
+        "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-primary/15 hover:bg-primary/25".to_string()
+    } else {
+        "h-8 max-w-[210px] px-1.5 gap-1 items-center rounded-md bg-transparent hover:bg-background".to_string()
+    };
+    let grip_style = if grouped {
+        format!("w-1.5 h-4 rounded-full bg-{c}-500 shrink-0")
+    } else {
+        "w-1 h-3 rounded-full bg-border shrink-0".to_string()
+    };
+    let pill_style = format!(
+        "h-7 px-2 py-0 rounded-full border border-{c}-500 bg-{c}-500/15 text-xs font-medium text-{c}-700 hover:bg-{c}-500/25 shrink-0"
+    );
+    (row_style, grip_style, pill_style)
+}
+
 fn truncate_tab_title(title: &str, pending: bool, narrow: bool) -> String {
     format_tab_display_title(title, pending, narrow)
 }
 
 fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
     let active = host.active_index();
+    let dragging_id = host.dragging_tab_id();
+    let mut group_counts: std::collections::HashMap<String, i32> =
+        std::collections::HashMap::new();
+    for tab in host.tabs() {
+        if let Some(gid) = tab.group_id.as_deref() {
+            *group_counts.entry(gid.to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut seen_groups: std::collections::HashSet<String> = std::collections::HashSet::new();
     let tabs = host
         .tabs()
         .iter()
@@ -819,11 +894,6 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             if tab.pinned {
                 prefix.push_str("📌 ");
             }
-            if let Some(gid) = tab.group_id.as_deref() {
-                if let Some(gname) = host.tab_group_name(gid) {
-                    prefix.push_str(&format!("[{gname}] "));
-                }
-            }
             if tab.muted {
                 prefix.push_str("🔇 ");
             } else if tab.playing_audio {
@@ -834,16 +904,97 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             } else {
                 format!("{prefix}{title}")
             };
+            let group_meta = tab
+                .group_id
+                .as_deref()
+                .and_then(|gid| host.tab_groups().iter().find(|g| g.id == gid));
+            let grouped = group_meta.is_some();
+            let (group_id, group_name, group_color, group_collapsed, is_group_first, group_count) =
+                if let Some(g) = group_meta {
+                    let is_first = seen_groups.insert(g.id.clone());
+                    let count = group_counts.get(&g.id).copied().unwrap_or(1);
+                    (
+                        g.id.clone(),
+                        g.name.clone(),
+                        g.color.clone(),
+                        g.collapsed,
+                        is_first,
+                        count,
+                    )
+                } else {
+                    (
+                        String::new(),
+                        String::new(),
+                        "indigo".to_string(),
+                        false,
+                        false,
+                        0,
+                    )
+                };
+            let is_active = index == active;
+            let is_dragging = dragging_id == Some(tab.id);
+            let (row_style, grip_style, pill_style) =
+                tab_group_styles(&group_color, is_active, grouped, is_dragging);
             TabSyncRow {
                 index: index as i32,
                 id: tab.id as i32,
                 display_title: truncate_tab_title(&decorated, pending, narrow),
                 title,
-                active: index == active,
+                active: is_active,
                 pending,
+                pinned: tab.pinned,
+                group_id,
+                group_name,
+                group_color,
+                group_collapsed,
+                is_group_first,
+                group_count,
+                dragging: is_dragging,
+                row_style,
+                grip_style,
+                pill_style,
             }
         })
         .collect();
+    let tab_groups = host
+        .tab_groups()
+        .iter()
+        .map(|g| TabGroupSyncRow {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            color: g.color.clone(),
+            collapsed: g.collapsed,
+            count: group_counts.get(&g.id).copied().unwrap_or(0),
+        })
+        .collect();
+    let menu_idx = host.tab_menu_tab_index();
+    let (tab_menu_title, tab_menu_group_id) = host
+        .tabs()
+        .get(menu_idx)
+        .map(|t| {
+            (
+                t.title().to_string(),
+                t.group_id.clone().unwrap_or_default(),
+            )
+        })
+        .unwrap_or_default();
+    let editor_color = host
+        .tab_groups()
+        .iter()
+        .find(|g| g.id == host.group_editor_id())
+        .map(|g| g.color.clone())
+        .unwrap_or_else(|| "indigo".to_string());
+    let tab_ui = TabUiSyncRow {
+        tab_menu_open: host.tab_menu_open(),
+        tab_menu_index: menu_idx as i32,
+        tab_menu_title,
+        tab_menu_group_id,
+        group_editor_open: host.group_editor_open(),
+        group_editor_id: host.group_editor_id().to_string(),
+        group_editor_name: host.group_editor_name_draft().to_string(),
+        group_editor_color: editor_color,
+        tab_dragging: dragging_id.is_some(),
+    };
 
     let bookmarks = host
         .bookmarks()
@@ -1413,6 +1564,8 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
         } else {
             Vec::new()
         },
+        tab_groups,
+        tab_ui,
         settings_core: {
             let r = host.redacted_settings();
             SettingsCoreSyncRow {
@@ -1694,9 +1847,55 @@ impl AutoShellRuntime {
                         AceStateValue::Str(t.display_title.clone()),
                         AceStateValue::Bool(t.active),
                         AceStateValue::Bool(t.pending),
+                        AceStateValue::Bool(t.pinned),
+                        AceStateValue::Str(t.group_id.clone()),
+                        AceStateValue::Str(t.group_name.clone()),
+                        AceStateValue::Str(t.group_color.clone()),
+                        AceStateValue::Bool(t.group_collapsed),
+                        AceStateValue::Bool(t.is_group_first),
+                        AceStateValue::Int(t.group_count),
+                        AceStateValue::Bool(t.dragging),
+                        AceStateValue::Str(t.row_style.clone()),
+                        AceStateValue::Str(t.grip_style.clone()),
+                        AceStateValue::Str(t.pill_style.clone()),
                     ],
                 )?;
             }
+        }
+
+        if prev.is_none_or(|p| p.tab_groups != snap.tab_groups) {
+            self.engine.dispatch(SHELL_INSTANCE_ID, "ClearTabGroups")?;
+            for g in &snap.tab_groups {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushTabGroup",
+                    &[
+                        AceStateValue::Str(g.id.clone()),
+                        AceStateValue::Str(g.name.clone()),
+                        AceStateValue::Str(g.color.clone()),
+                        AceStateValue::Bool(g.collapsed),
+                        AceStateValue::Int(g.count),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.tab_ui != snap.tab_ui) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncTabUi",
+                &[
+                    AceStateValue::Bool(snap.tab_ui.tab_menu_open),
+                    AceStateValue::Int(snap.tab_ui.tab_menu_index),
+                    AceStateValue::Str(snap.tab_ui.tab_menu_title.clone()),
+                    AceStateValue::Str(snap.tab_ui.tab_menu_group_id.clone()),
+                    AceStateValue::Bool(snap.tab_ui.group_editor_open),
+                    AceStateValue::Str(snap.tab_ui.group_editor_id.clone()),
+                    AceStateValue::Str(snap.tab_ui.group_editor_name.clone()),
+                    AceStateValue::Str(snap.tab_ui.group_editor_color.clone()),
+                    AceStateValue::Bool(snap.tab_ui.tab_dragging),
+                ],
+            )?;
         }
 
         if prev.is_none_or(|p| p.bookmarks != snap.bookmarks) {
@@ -3441,6 +3640,84 @@ impl AutoShellRuntime {
             }
             "move_tab_left" => host.move_active_tab_by(-1),
             "move_tab_right" => host.move_active_tab_by(1),
+            "open_tab_menu" => host.open_tab_menu(index.max(0) as usize),
+            "close_tab_menu" => {
+                host.close_tab_menu();
+                Ok(())
+            }
+            "create_tab_group_active" => {
+                let idx = host.active_index();
+                host.create_group_with_tab(idx, "", "").map(|_| ())
+            }
+            "create_tab_group_tab" => host.create_group_with_tab(index.max(0) as usize, "", "").map(|_| ()),
+            "assign_tab_to_group" => {
+                let gid = (!arg.trim().is_empty()).then(|| arg.to_string());
+                let res = host.assign_tab_group(index.max(0) as usize, gid);
+                host.close_tab_menu();
+                res
+            }
+            "remove_tab_from_group" => {
+                let res = host.assign_tab_group(index.max(0) as usize, None);
+                host.close_tab_menu();
+                res
+            }
+            "open_tab_group_editor" => host.open_tab_group_editor(arg),
+            "close_tab_group_editor" => {
+                host.close_tab_group_editor();
+                Ok(())
+            }
+            "edit_tab_group_name" => {
+                host.set_group_editor_name_draft(arg.to_string());
+                Ok(())
+            }
+            "save_tab_group_name" => {
+                if !arg.trim().is_empty() {
+                    host.set_group_editor_name_draft(arg.to_string());
+                }
+                host.save_tab_group_editor_name()
+            }
+            "set_tab_group_color" => {
+                if let Some((gid, color)) = arg.split_once('|') {
+                    host.set_tab_group_color(gid, color)
+                } else {
+                    Ok(())
+                }
+            }
+            "toggle_tab_group_collapsed" => host.toggle_tab_group_collapsed(arg).map(|_| ()),
+            "new_tab_in_group" => host.new_tab_in_group(arg).map(|_| ()),
+            "ungroup_tab_group" => host.ungroup_tab_group(arg).map(|_| ()),
+            "close_tab_group" => host.close_tab_group(arg).map(|_| ()),
+            "move_tab_by" => {
+                let delta = arg.trim().parse::<isize>().unwrap_or(0);
+                let res = host.move_tab_by(index.max(0) as usize, delta);
+                host.close_tab_menu();
+                res
+            }
+            "pin_tab_at" => {
+                let res = host.toggle_pin_tab(index.max(0) as usize).map(|_| ());
+                host.close_tab_menu();
+                res
+            }
+            "mute_tab_at" => {
+                let res = host.toggle_mute_tab(index.max(0) as usize).map(|_| ());
+                host.close_tab_menu();
+                res
+            }
+            "duplicate_tab_at" => {
+                let res = host.duplicate_tab_at(index.max(0) as usize).map(|_| ());
+                host.close_tab_menu();
+                res
+            }
+            "tab_drag_start" => host.start_tab_drag(index.max(0) as usize),
+            "tab_drag_over" => host.hover_tab_drag(index.max(0) as usize).map(|_| ()),
+            "tab_drag_end" => {
+                let _ = host.finish_tab_drag();
+                Ok(())
+            }
+            "tab_drag_cancel" => {
+                let _ = host.cancel_tab_drag();
+                Ok(())
+            }
             "duplicate_active_tab" => host.duplicate_active_tab().map(|_| ()),
             "detach_active_tab" => host.detach_active_tab_to_new_window().map(|_| ()),
             "login_prompt_fill" => host.login_prompt_fill_or_open_vault().map(|_| ()),
@@ -3805,11 +4082,19 @@ fn project_element(
             .iter()
             .find(|e| e.key.eq_ignore_ascii_case("onclick"))
         {
+            let on_right_click = element
+                .events
+                .iter()
+                .find(|e| {
+                    e.key.eq_ignore_ascii_case("oncontextmenu")
+                        || e.key.eq_ignore_ascii_case("onrightclick")
+                })
+                .map(|rev| event_to_msg(revision, rev));
             return View::Button {
                 label,
                 onclick: event_to_msg(revision, ev),
                 style: parsed_style,
-                on_right_click: None,
+                on_right_click,
                 content: None,
                 disabled: prop(element, "disabled") == Some("true"),
                 keyboard: None,
@@ -3868,7 +4153,23 @@ fn project_element(
         let on_click = element
             .events
             .iter()
-            .find(|e| e.key.eq_ignore_ascii_case("onclick"))
+            .find(|e| {
+                e.key.eq_ignore_ascii_case("onmousedown")
+                    || e.key.eq_ignore_ascii_case("onclick")
+            })
+            .map(|ev| event_to_msg(revision, ev));
+        let on_release = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseup"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_context_menu = element
+            .events
+            .iter()
+            .find(|e| {
+                e.key.eq_ignore_ascii_case("oncontextmenu")
+                    || e.key.eq_ignore_ascii_case("onrightclick")
+            })
             .map(|ev| event_to_msg(revision, ev));
         return View::MouseArea {
             content: Box::new(content),
@@ -3876,8 +4177,8 @@ fn project_element(
             on_enter,
             on_exit,
             on_double_click: None,
-            on_context_menu: None,
-            on_release: None,
+            on_context_menu,
+            on_release,
             on_move: None,
             logical_extent: None,
             style: parsed_style,
@@ -3926,7 +4227,57 @@ fn project_element(
     } else {
         builder
     };
-    builder.children(children).build()
+    let built = builder.children(children).build();
+    if element.tag == "row" {
+        let on_click = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmousedown"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_enter = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseenter"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_exit = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseleave"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_release = element
+            .events
+            .iter()
+            .find(|e| e.key.eq_ignore_ascii_case("onmouseup"))
+            .map(|ev| event_to_msg(revision, ev));
+        let on_context_menu = element
+            .events
+            .iter()
+            .find(|e| {
+                e.key.eq_ignore_ascii_case("oncontextmenu")
+                    || e.key.eq_ignore_ascii_case("onrightclick")
+            })
+            .map(|ev| event_to_msg(revision, ev));
+        if on_click.is_some()
+            || on_enter.is_some()
+            || on_exit.is_some()
+            || on_release.is_some()
+            || on_context_menu.is_some()
+        {
+            return View::MouseArea {
+                content: Box::new(built),
+                on_click,
+                on_enter,
+                on_exit,
+                on_double_click: None,
+                on_context_menu,
+                on_release,
+                on_move: None,
+                logical_extent: None,
+                style: None,
+            };
+        }
+    }
+    built
 }
 
 fn record_sync_error(host: &mut AutoscapeHost, err: &str) {

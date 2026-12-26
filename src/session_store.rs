@@ -16,6 +16,10 @@ pub struct SavedTab {
     pub address: String,
     pub title: String,
     pub route: HistoryRoute,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +28,8 @@ pub struct SessionSnapshot {
     pub clean_shutdown: bool,
     pub active_index: usize,
     pub tabs: Vec<SavedTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_groups: Vec<crate::page_tools::TabGroup>,
 }
 
 #[derive(Clone, Debug)]
