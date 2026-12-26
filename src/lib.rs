@@ -42,6 +42,7 @@ pub mod task_manager;
 pub mod top_site_visuals;
 pub mod web_clipper;
 pub mod web_engine;
+pub mod webdoc_media;
 #[cfg(windows)]
 pub mod webview_probe;
 pub mod workspace_ux;

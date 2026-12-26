@@ -4294,20 +4294,12 @@ fn render_single_tab_content(
     frame_revision: u64,
 ) -> View<ShellAutoMsg> {
     if let Some(web) = tab.committed.as_ref().and_then(|p| p.web.as_ref()) {
-        let mut doc = View::col().spacing(6).padding(12);
-        doc = doc
-            .child(View::text_styled(
-                format!("{} — {}（release {}）", web.title, web.address, web.release),
-                "text-sm",
-            ))
-            .child(View::text_styled(
-                format!("sha256 {}", web.sha256_hex),
-                "text-xs",
-            ))
-            .child(auto_ui_runtime::ui::autodown_render::render_document::<
-                ShellAutoMsg,
-            >(&web.body, true));
-        return doc.build();
+        let on_open = |url: String| ShellAutoMsg::AutoEvent {
+            revision: frame_revision,
+            message: "OpenAddress".into(),
+            args: vec![AceStateValue::Str(url)],
+        };
+        return crate::webdoc_media::render_webdoc_view(web, Some(&on_open));
     }
 
     if let Some(preview) = &tab.preview {

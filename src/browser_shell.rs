@@ -607,6 +607,11 @@ pub struct WebDocPage {
     /// 已验证的 AutoDown 源（sha256 与描述声明一致 + 只读准入通过）。
     pub body: String,
     pub sha256_hex: String,
+    /// PLAN-079: Local base directory for resolving relative offline media
+    /// paths (`assets/...`, `./...`) in AutoDown clips and local `.ad` docs.
+    pub base_dir: Option<PathBuf>,
+    /// PLAN-079: Offline cached media assets attached to this clip (images + videos).
+    pub media_assets: Vec<crate::web_clipper::ClipMediaAsset>,
 }
 
 /// 已提交页面（导航在新目标可呈现时一次提交）。
@@ -3723,6 +3728,11 @@ impl AutoscapeHost {
             clip.markdown_body.clone()
         };
         let canonical = format!("clip://{}/clip.ad", clip.clip_id);
+        let base_dir = Path::new(&clip.autodown_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| Some(self.clipper.clip_dir(&clip.clip_id)));
         let page = WebDocPage {
             address: canonical.clone(),
             canonical: canonical.clone(),
@@ -3731,6 +3741,8 @@ impl AutoscapeHost {
             app_id: "autoscape.clipper".to_string(),
             body,
             sha256_hex: clip.source_hash.clone(),
+            base_dir,
+            media_assets: clip.media.clone(),
         };
         let mut tab = ShellTab::new_gallery(self.next_tab_id);
         self.next_tab_id += 1;
@@ -7819,6 +7831,8 @@ impl AutoscapeHost {
             app_id: "autodown.reader".to_string(),
             body: article.autodown_body,
             sha256_hex: String::new(),
+            base_dir: None,
+            media_assets: Vec::new(),
         };
         let tab = &mut self.tabs[index];
         if let Some(committed) = tab.committed.as_mut() {
@@ -9488,6 +9502,8 @@ impl AutoscapeHost {
                         app_id: outcome.app_id,
                         body: outcome.document,
                         sha256_hex: outcome.document_sha256_hex,
+                        base_dir: None,
+                        media_assets: Vec::new(),
                     };
                     self.tabs[index].committed = Some(CommittedPage {
                         target: target.clone(),
@@ -9650,6 +9666,8 @@ impl AutoscapeHost {
                         app_id: "autodown.document".to_string(),
                         body: outcome.document,
                         sha256_hex: outcome.document_sha256_hex,
+                        base_dir: None,
+                        media_assets: Vec::new(),
                     };
                     self.tabs[index].committed = Some(CommittedPage {
                         target: target.clone(),
@@ -10846,6 +10864,8 @@ impl AutoscapeHost {
                         app_id: "autodown.document".to_string(),
                         body,
                         sha256_hex,
+                        base_dir: None,
+                        media_assets: Vec::new(),
                     };
                     self.tabs[index].committed = Some(CommittedPage {
                         target,
