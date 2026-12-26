@@ -2868,6 +2868,10 @@ impl WebClipperStore {
         self.save()
     }
 
+    pub fn clip_dir(&self, clip_id: &str) -> PathBuf {
+        self.root.join(clip_id)
+    }
+
     pub fn get_clip(&self, clip_id: &str) -> Option<&ClipRecord> {
         self.clips.get(clip_id)
     }
