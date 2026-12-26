@@ -1085,6 +1085,8 @@ pub struct AutoscapeHost {
     devtools_console_next_id: u64,
     devtools_pending_cdp: std::collections::BTreeMap<u64, u64>,
     devtools_snippets: crate::devtools_console::ConsoleSnippetStore,
+    devtools_snippet_match_input: String,
+    last_injected_userscripts: Vec<String>,
     /// PLAN-075：实时 DevTools Network 瀑布日志与 AutoUI 状态时间旅行 Diff。
     devtools_network_log: crate::devtools_console::DevToolsNetworkLog,
     devtools_network_filter: String,
@@ -1457,6 +1459,8 @@ impl AutoscapeHost {
             devtools_console_next_id: 1,
             devtools_pending_cdp: std::collections::BTreeMap::new(),
             devtools_snippets: crate::devtools_console::ConsoleSnippetStore::open(&config_root),
+            devtools_snippet_match_input: String::new(),
+            last_injected_userscripts: Vec::new(),
             devtools_network_log: crate::devtools_console::DevToolsNetworkLog::default(),
             devtools_network_filter: String::new(),
             devtools_network_failed_only: false,
@@ -6755,8 +6759,107 @@ impl AutoscapeHost {
         name: &str,
     ) -> Result<crate::devtools_console::ConsoleSnippet, String> {
         let code = self.devtools_console_input.clone();
+        let pat = self.devtools_snippet_match_input.clone();
+        let auto_run = !pat.trim().is_empty()
+            && matches!(
+                self.devtools_console_lang,
+                crate::devtools_console::ConsoleLang::TypeScript
+                    | crate::devtools_console::ConsoleLang::JavaScript
+            );
+        let snip = self.devtools_snippets.save_snippet_with_rule(
+            name,
+            self.devtools_console_lang,
+            &code,
+            &pat,
+            auto_run,
+        )?;
+        self.devtools_snippet_match_input.clear();
+        Ok(snip)
+    }
+
+    pub fn devtools_snippet_match_input(&self) -> &str {
+        &self.devtools_snippet_match_input
+    }
+
+    pub fn devtools_set_snippet_match_input(&mut self, pat: impl Into<String>) {
+        self.devtools_snippet_match_input = pat.into();
+    }
+
+    pub fn last_injected_userscripts(&self) -> &[String] {
+        &self.last_injected_userscripts
+    }
+
+    pub fn devtools_save_recorded_snippet(
+        &mut self,
+        name: &str,
+        lang: crate::devtools_console::ConsoleLang,
+        code: &str,
+        match_pattern: &str,
+    ) -> Result<crate::devtools_console::ConsoleSnippet, String> {
+        let auto_run = !match_pattern.trim().is_empty()
+            && matches!(
+                lang,
+                crate::devtools_console::ConsoleLang::TypeScript
+                    | crate::devtools_console::ConsoleLang::JavaScript
+            );
         self.devtools_snippets
-            .save_snippet(name, self.devtools_console_lang, &code)
+            .save_snippet_with_rule(name, lang, code, match_pattern, auto_run)
+    }
+
+    pub fn devtools_set_snippet_userscript(
+        &mut self,
+        id: &str,
+        match_pattern: &str,
+        auto_run: bool,
+    ) -> Result<crate::devtools_console::ConsoleSnippet, String> {
+        self.devtools_snippets
+            .set_userscript_rule(id, match_pattern, auto_run)
+    }
+
+    pub fn devtools_toggle_snippet_auto_run(
+        &mut self,
+        id: &str,
+    ) -> Result<crate::devtools_console::ConsoleSnippet, String> {
+        self.devtools_snippets.toggle_auto_run(id)
+    }
+
+    /// Finds auto-run TS/JS snippets matching `url`, transpiles TS -> JS, wraps
+    /// in an idempotent per-document guard, and queues execution on WebView2.
+    pub fn inject_matching_userscripts_for_tab(&mut self, tab_id: usize, url: &str) -> Vec<String> {
+        let matches: Vec<(String, crate::devtools_console::ConsoleLang, String)> = self
+            .devtools_snippets
+            .matching_userscripts(url)
+            .into_iter()
+            .map(|s| (s.id.clone(), s.lang, s.code.clone()))
+            .collect();
+        let mut injected = Vec::new();
+        for (script_id, lang, code) in matches {
+            let js_body = match lang {
+                crate::devtools_console::ConsoleLang::TypeScript => {
+                    match crate::devtools_console::strip_typescript_to_js(&code) {
+                        Ok(js) => js,
+                        Err(_) => continue,
+                    }
+                }
+                crate::devtools_console::ConsoleLang::JavaScript => code,
+                crate::devtools_console::ConsoleLang::Auto => continue,
+            };
+            let wrapped = crate::devtools_console::build_userscript_wrapper_js(&script_id, &js_body);
+            #[cfg(windows)]
+            if self.webview_probe_enabled() {
+                self.webview_commands
+                    .push(crate::webview_probe::WebViewCommand::ExecuteUserscript {
+                        tab_id,
+                        script_id: script_id.clone(),
+                        js: wrapped,
+                    });
+            }
+            #[cfg(not(windows))]
+            let _ = (tab_id, wrapped);
+            injected.push(script_id);
+        }
+        self.last_injected_userscripts = injected.clone();
+        injected
     }
 
     pub fn devtools_load_snippet(&mut self, id: &str) -> Result<(), String> {
@@ -10040,6 +10143,7 @@ impl AutoscapeHost {
                             outcome: "committed".to_string(),
                         });
                         let _ = self.replay_highlights_for_tab(tab_id, &url);
+                        let _ = self.inject_matching_userscripts_for_tab(tab_id, &url);
                         self.mark_user_browsed_and_checkpoint();
                         if index == self.active {
                             if self.login_prompt_visible
@@ -10122,6 +10226,7 @@ impl AutoscapeHost {
                             outcome: "committed".to_string(),
                         });
                         let _ = self.replay_highlights_for_tab(tab_id, &url);
+                        let _ = self.inject_matching_userscripts_for_tab(tab_id, &url);
                     } else {
                         self.nav_log.push(NavEvent {
                             tick: self.tick_no,

@@ -225,6 +225,12 @@ pub enum WebViewCommand {
         tab_id: usize,
         items_json: String,
     },
+    /// PLAN-076：在匹配的 WebView2 网页自动注入已启用的 TS/JS 用户脚本。
+    ExecuteUserscript {
+        tab_id: usize,
+        script_id: String,
+        js: String,
+    },
     /// PLAN-027：通用 WebView2 CDP 协议透传。
     CdpSend {
         request_id: u64,
@@ -6518,6 +6524,10 @@ enum DeferredComAction {
         items_json: String,
         webview: ICoreWebView2,
     },
+    ExecuteUserscript {
+        js: String,
+        webview: ICoreWebView2,
+    },
     CdpSend {
         request_id: u64,
         tab_id: usize,
@@ -6965,6 +6975,18 @@ pub fn sync_on_ui_thread(
                     if let Some(com) = state.com_tabs.get(&tab_id) {
                         actions.push(DeferredComAction::ReplayHighlights {
                             items_json,
+                            webview: com.webview.clone(),
+                        });
+                    }
+                }
+                WebViewCommand::ExecuteUserscript {
+                    tab_id,
+                    script_id: _,
+                    js,
+                } => {
+                    if let Some(com) = state.com_tabs.get(&tab_id) {
+                        actions.push(DeferredComAction::ExecuteUserscript {
+                            js,
                             webview: com.webview.clone(),
                         });
                     }
@@ -7450,6 +7472,13 @@ pub fn sync_on_ui_thread(
                         webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &noop)
                     };
                 }
+            }
+            DeferredComAction::ExecuteUserscript { js, webview } => {
+                let hscript = HSTRING::from(js.as_str());
+                let noop = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+                let _ = unsafe {
+                    webview.ExecuteScript(PCWSTR::from_raw(hscript.as_ptr()), &noop)
+                };
             }
             DeferredComAction::CdpSend {
                 request_id,

@@ -88,7 +88,7 @@ impl McpSession {
                 tool_def("storage_state_export", "Export redacted cookies/storage state snapshot (sensitive tokens masked).", json!({"type":"object","properties":{"raw_state":{"type":"object"}}})),
                 tool_def("handoff_request", "Pause automation and request HITL live handoff in a visible tab (login/2FA/CAPTCHA/payment).", json!({"type":"object","required":["reason"],"properties":{"context_id":{"type":"string"},"reason":{"type":"string"},"instructions":{"type":"string"}}})),
                 tool_def("handoff_resolve", "Resolve an active HITL handoff so the agent can resume.", json!({"type":"object","required":["handoff_id","action"],"properties":{"handoff_id":{"type":"string"},"action":{"type":"string","enum":["open_visible","complete","cancel"]},"note":{"type":"string"}}})),
-                tool_def("recorder_control", "Start, stop, parameterize, replay, or export recorded action flows as APE plugin manifests.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["start","stop","status","parameterize","export_ape","replay"]},"name":{"type":"string"},"seq":{"type":"integer"},"param_key":{"type":"string"},"param_name":{"type":"string"},"default_value":{"type":"string"},"bindings":{"type":"object"}}})),
+                tool_def("recorder_control", "Start, stop, parameterize, replay, or export recorded action flows as APE manifests, TypeScript, or Auto scripts (optionally saving as a DevTools snippet/userscript).", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["start","stop","status","parameterize","export_ape","export_ts","export_auto","replay"]},"name":{"type":"string"},"seq":{"type":"integer"},"param_key":{"type":"string"},"param_name":{"type":"string"},"default_value":{"type":"string"},"bindings":{"type":"object"},"save_snippet":{"type":"boolean"},"match_pattern":{"type":"string"}}})),
                 tool_def("copilot_action", "Invoke the built-in AI Copilot sidebar plugin manifest or prompt-injection-hardened bundle.", json!({"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["manifest","summarize_page","ask_page"]},"question":{"type":"string"},"page_text":{"type":"string"},"url":{"type":"string"}}})),
                 tool_def("privacy_shield_status", "Inspect or toggle the live Privacy Shield (ad/tracker blocking, stripped params, HTTPS-Only mode).", json!({"type":"object","properties":{"context_id":{"type":"string"},"toggle":{"type":"boolean"}}})),
                 tool_def("vault_status", "Return strictly redacted zero-knowledge vault status (never exposes plaintext passwords or TOTP secrets).", json!({"type":"object","properties":{"context_id":{"type":"string"},"origin":{"type":"string"}}})),
@@ -638,6 +638,84 @@ impl McpSession {
                             .map(|()| json!({ "parameterized": pname, "seq": seq }))
                     }
                     "export_ape" => self.recorder.export_ape_plugin_manifest(),
+                    "export_ts" => {
+                        let script = self.recorder.export_typescript();
+                        let save = args
+                            .get("save_snippet")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let pat = args
+                            .get("match_pattern")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        script.map(|code| {
+                            let saved_id = if save {
+                                let name = self
+                                    .recorder
+                                    .current_flow()
+                                    .map(|f| f.name)
+                                    .unwrap_or_else(|| "Recorded TS Flow".into());
+                                self.pool
+                                    .with_context_mut(&context_id, |ctx| {
+                                        ctx.host
+                                            .devtools_save_recorded_snippet(
+                                                &name,
+                                                crate::devtools_console::ConsoleLang::TypeScript,
+                                                &code,
+                                                pat,
+                                            )
+                                            .ok()
+                                            .map(|s| s.id)
+                                    })
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+                            json!({
+                                "lang": "ts",
+                                "script": code,
+                                "saved_snippet_id": saved_id,
+                            })
+                        })
+                    }
+                    "export_auto" => {
+                        let script = self.recorder.export_auto_script();
+                        let save = args
+                            .get("save_snippet")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        script.map(|code| {
+                            let saved_id = if save {
+                                let name = self
+                                    .recorder
+                                    .current_flow()
+                                    .map(|f| f.name)
+                                    .unwrap_or_else(|| "Recorded Auto Flow".into());
+                                self.pool
+                                    .with_context_mut(&context_id, |ctx| {
+                                        ctx.host
+                                            .devtools_save_recorded_snippet(
+                                                &name,
+                                                crate::devtools_console::ConsoleLang::Auto,
+                                                &code,
+                                                "",
+                                            )
+                                            .ok()
+                                            .map(|s| s.id)
+                                    })
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+                            json!({
+                                "lang": "auto",
+                                "script": code,
+                                "saved_snippet_id": saved_id,
+                            })
+                        })
+                    }
                     "replay" => {
                         let Some(flow) = self.recorder.current_flow() else {
                             return (false, Value::Null, "no recorded flow available".into());

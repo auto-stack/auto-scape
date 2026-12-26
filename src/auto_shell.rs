@@ -180,6 +180,7 @@ struct SyncSnapshot {
     devtools_console: DevToolsConsoleSyncRow,
     devtools_entries: Vec<DevToolsEntrySyncRow>,
     devtools_snippets: Vec<DevToolsSnippetSyncRow>,
+    devtools_snippet_match: String,
     devtools_network_meta: DevToolsNetworkMetaSyncRow,
     devtools_network_items: Vec<DevToolsNetworkItemSyncRow>,
     devtools_state_diffs: Vec<DevToolsStateDiffSyncRow>,
@@ -523,6 +524,8 @@ struct DevToolsSnippetSyncRow {
     id: String,
     name: String,
     lang: String,
+    match_pattern: String,
+    auto_run: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1161,11 +1164,14 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
                     id: s.id.clone(),
                     name: s.name.clone(),
                     lang: s.lang.label().to_string(),
+                    match_pattern: s.match_pattern.clone(),
+                    auto_run: s.auto_run,
                 })
                 .collect()
         } else {
             Vec::new()
         },
+        devtools_snippet_match: host.devtools_snippet_match_input().to_string(),
         devtools_network_meta: DevToolsNetworkMetaSyncRow {
             filter: host.devtools_network_filter().to_string(),
             failed_only: host.devtools_network_failed_only(),
@@ -2065,6 +2071,14 @@ impl AutoShellRuntime {
             }
         }
 
+        if prev.is_none_or(|p| p.devtools_snippet_match != snap.devtools_snippet_match) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDevToolsSnippetMatch",
+                &[AceStateValue::Str(snap.devtools_snippet_match.clone())],
+            )?;
+        }
+
         if prev.is_none_or(|p| p.devtools_snippets != snap.devtools_snippets) {
             self.engine
                 .dispatch_with_args(SHELL_INSTANCE_ID, "ClearDevToolsSnippets", &[])?;
@@ -2076,6 +2090,8 @@ impl AutoShellRuntime {
                         AceStateValue::Str(s.id.clone()),
                         AceStateValue::Str(s.name.clone()),
                         AceStateValue::Str(s.lang.clone()),
+                        AceStateValue::Str(s.match_pattern.clone()),
+                        AceStateValue::Bool(s.auto_run),
                     ],
                 )?;
             }
@@ -2980,6 +2996,13 @@ impl AutoShellRuntime {
             "devtools_save_snippet" => host.devtools_save_snippet("").map(|_| ()),
             "devtools_load_snippet" => host.devtools_load_snippet(arg),
             "devtools_delete_snippet" => host.devtools_delete_snippet(arg).map(|_| ()),
+            "devtools_edit_snippet_match" => {
+                host.devtools_set_snippet_match_input(arg);
+                Ok(())
+            }
+            "devtools_toggle_snippet_auto_run" => {
+                host.devtools_toggle_snippet_auto_run(arg).map(|_| ())
+            }
             "devtools_network_filter" => {
                 host.devtools_set_network_filter(arg);
                 Ok(())

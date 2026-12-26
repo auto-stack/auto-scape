@@ -166,6 +166,195 @@ impl ActionRecorder {
             .ok_or_else(|| "no recorded flow available to export".to_string())?;
         Ok(flow_to_ape_plugin_manifest(&flow))
     }
+
+    pub fn export_typescript(&self) -> Result<String, String> {
+        let flow = self
+            .current_flow()
+            .ok_or_else(|| "no recorded flow available to export".to_string())?;
+        Ok(flow_to_typescript(&flow))
+    }
+
+    pub fn export_auto_script(&self) -> Result<String, String> {
+        let flow = self
+            .current_flow()
+            .ok_or_else(|| "no recorded flow available to export".to_string())?;
+        Ok(flow_to_auto_script(&flow))
+    }
+}
+
+fn sanitize_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "param".to_string()
+    } else if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+fn ts_string_or_param(raw: &str, param_map: &BTreeMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix("{{").and_then(|s| s.strip_suffix("}}")) {
+        let key = inner.trim();
+        if let Some(ident) = param_map.get(key) {
+            return format!("params.{ident}");
+        }
+    }
+    if trimmed.contains("{{") && trimmed.contains("}}") {
+        let mut tpl = trimmed
+            .replace('\\', "\\\\")
+            .replace('`', "\\`")
+            .replace("${", "\\${");
+        for (k, ident) in param_map {
+            let needle = format!("{{{{{k}}}}}");
+            if tpl.contains(&needle) {
+                tpl = tpl.replace(&needle, &format!("${{params.{ident}}}"));
+            }
+        }
+        return format!("`{tpl}`");
+    }
+    serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Exports a recorded flow as an executable TypeScript script compatible with
+/// `devtools_console::strip_typescript_to_js(...)` and WebView2 `Runtime.evaluate`.
+pub fn flow_to_typescript(flow: &RecordedFlow) -> String {
+    let mut param_map = BTreeMap::new();
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "// AutoScape Recorded Flow: {} v{}",
+        flow.name, flow.version
+    ));
+
+    if !flow.parameters.is_empty() {
+        lines.push("interface FlowParams {".to_string());
+        for p in &flow.parameters {
+            let ident = sanitize_ident(&p.name);
+            param_map.insert(p.name.clone(), ident.clone());
+            lines.push(format!("  {ident}: string;"));
+        }
+        lines.push("}".to_string());
+        lines.push("const params: FlowParams = {".to_string());
+        for p in &flow.parameters {
+            let ident = &param_map[&p.name];
+            let def_json = serde_json::to_string(&p.default_value).unwrap_or_else(|_| "\"\"".into());
+            lines.push(format!("  {ident}: {def_json},"));
+        }
+        lines.push("};".to_string());
+    }
+
+    lines.push("(async (): Promise<void> => {".to_string());
+    for act in &flow.actions {
+        let tool = act.tool.as_str();
+        let target_url = if !act.url.is_empty() {
+            act.url.as_str()
+        } else {
+            act.params.get("url").and_then(|v| v.as_str()).unwrap_or("")
+        };
+        lines.push(format!("  // Step {}: {tool}", act.seq));
+        match tool {
+            "browser_navigate" | "navigate" | "tab_open" => {
+                let u = act
+                    .params
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(target_url);
+                let expr = ts_string_or_param(u, &param_map);
+                lines.push(format!("  location.href = {expr};"));
+            }
+            "browser_click" | "click" => {
+                let sel = act
+                    .params
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("button");
+                let expr = ts_string_or_param(sel, &param_map);
+                lines.push(format!(
+                    "  const el{}: HTMLElement | null = document.querySelector({expr});",
+                    act.seq
+                ));
+                lines.push(format!("  if (el{}) el{}.click();", act.seq, act.seq));
+            }
+            "browser_type" | "type" | "type_text" | "fill" => {
+                let sel = act
+                    .params
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("input, textarea");
+                let txt = act
+                    .params
+                    .get("text")
+                    .or_else(|| act.params.get("value"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let sel_expr = ts_string_or_param(sel, &param_map);
+                let txt_expr = ts_string_or_param(txt, &param_map);
+                lines.push(format!(
+                    "  const input{}: HTMLInputElement | null = document.querySelector({sel_expr});",
+                    act.seq
+                ));
+                lines.push(format!(
+                    "  if (input{}) {{ input{}.value = {txt_expr}; input{}.dispatchEvent(new Event('input', {{ bubbles: true }})); }}",
+                    act.seq, act.seq, act.seq
+                ));
+            }
+            "browser_eval" | "eval" => {
+                let expr = act
+                    .params
+                    .get("expression")
+                    .or_else(|| act.params.get("code"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("undefined");
+                lines.push(format!("  {expr};"));
+            }
+            "browser_scroll" | "scroll" => {
+                let y = act.params.get("y").and_then(|v| v.as_i64()).unwrap_or(400);
+                lines.push(format!("  window.scrollBy(0, {y});"));
+            }
+            "clip_save_page" => {
+                lines.push("  console.log('[AutoScape] clip_save_page:', location.href);".to_string());
+            }
+            _ => {
+                let pjson = serde_json::to_string(&act.params).unwrap_or_else(|_| "{}".into());
+                lines.push(format!("  console.log('[AutoScape] {tool}', {pjson});"));
+            }
+        }
+    }
+    lines.push("})();".to_string());
+    lines.join("\n")
+}
+
+/// Exports a recorded flow as an Auto script compatible with
+/// `devtools_console::eval_auto_script(...)` and `ace_av::language_source_worker::serve`.
+pub fn flow_to_auto_script(flow: &RecordedFlow) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "// AutoScape Recorded Flow: {} v{}",
+        flow.name, flow.version
+    ));
+    lines.push("fn main() int {".to_string());
+    for p in &flow.parameters {
+        let ident = sanitize_ident(&p.name);
+        let def_json = serde_json::to_string(&p.default_value).unwrap_or_else(|_| "\"\"".into());
+        lines.push(format!("  let p_{ident} = {def_json}"));
+    }
+    for act in &flow.actions {
+        lines.push(format!(
+            "  // step {}: {} ({})",
+            act.seq, act.tool, act.url
+        ));
+    }
+    lines.push(format!("  return {}", flow.actions.len()));
+    lines.push("}".to_string());
+    lines.join("\n")
 }
 
 pub fn flow_to_ape_plugin_manifest(flow: &RecordedFlow) -> Value {
@@ -267,5 +456,43 @@ mod tests {
         bindings.insert("greeting".into(), "AutoScape!".into());
         let replay = resolve_flow_actions(&flow, &bindings).unwrap();
         assert_eq!(replay[1].params["text"], "AutoScape!");
+    }
+
+    #[test]
+    fn export_typescript_and_auto_roundtrip() {
+        let mut rec = ActionRecorder::new();
+        rec.start("Search Flow");
+        rec.record(
+            "browser_navigate",
+            "https://example.com/",
+            &json!({"url": "https://example.com/search"}),
+        );
+        rec.record(
+            "browser_type",
+            "https://example.com/search",
+            &json!({"selector": "#q", "text": "rust"}),
+        );
+        rec.record(
+            "browser_click",
+            "https://example.com/search",
+            &json!({"selector": "button[type=submit]"}),
+        );
+        rec.parameterize_field(2, "text", "query", "autoscape", "Search term")
+            .unwrap();
+        let ts = rec.export_typescript().unwrap();
+        assert!(ts.contains("interface FlowParams"));
+        assert!(ts.contains("query: \"autoscape\""));
+        assert!(ts.contains("params.query"));
+        let js = crate::devtools_console::strip_typescript_to_js(&ts).unwrap();
+        assert!(!js.contains("interface FlowParams"));
+        assert!(!js.contains(": HTMLElement"));
+        assert!(js.contains("params.query"));
+
+        let auto_src = rec.export_auto_script().unwrap();
+        assert!(auto_src.contains("let p_query = \"autoscape\""));
+        let ctx = crate::devtools_console::AutoPageEvalContext::default();
+        let outcome = crate::devtools_console::eval_auto_script(&auto_src, &ctx);
+        assert!(outcome.ok, "auto script failed: {}", outcome.output);
+        assert_eq!(outcome.output, "3");
     }
 }
