@@ -105,6 +105,20 @@ widget App {
         ClearApePlugins,
         PushApePlugin(str, str, bool, bool),
         SyncDevToolsPanel(bool, str, str),
+        OpenDevToolsConsole,
+        OpenChromiumDevTools,
+        SetDevToolsConsoleLang(str),
+        EditDevToolsConsoleInput(str),
+        RunDevToolsConsole,
+        ClearDevToolsConsole,
+        SaveDevToolsSnippet,
+        LoadDevToolsSnippet(str),
+        DeleteDevToolsSnippet(str),
+        SyncDevToolsConsole(str, str, bool),
+        ClearDevToolsEntries,
+        PushDevToolsEntry(int, str, str, str, bool, bool),
+        ClearDevToolsSnippets,
+        PushDevToolsSnippet(str, str, str),
         PinActiveTab,
         MuteActiveTab,
         EnterReaderMode,
@@ -341,6 +355,7 @@ widget App {
         "Ctrl+0" -> .ZoomReset
         "F12" -> .OpenDevTools
         "Ctrl+Shift+I" -> .OpenDevTools
+        "Ctrl+Shift+J" -> .OpenDevToolsConsole
         "Shift+Escape" -> .OpenTaskManager
         "Ctrl+," -> .OpenSettings
         "Ctrl+K" -> .OpenCommandPalette
@@ -432,6 +447,11 @@ widget App {
         var devtools_open bool = false
         var devtools_domain str = "elements"
         var devtools_snapshot str = ""
+        var devtools_console_lang str = "auto"
+        var devtools_console_input str = ""
+        var devtools_active_is_webview bool = false
+        var devtools_console_entries List<DevToolsConsoleEntryItem> = []
+        var devtools_snippets List<DevToolsSnippetItem> = []
         var in_reader_mode bool = false
         var export_status str = ""
         var palette_open bool = false
@@ -850,20 +870,102 @@ widget App {
                     if .devtools_open {
                         col (style: "flex-1 w-full h-full overflow-y-auto") {
                             col (style: "w-full p-5 gap-3") {
-                                row (style: "w-full items-center justify-between") {
-                                    text "开发者工具 · ADP v1" { style: "text-lg font-semibold text-foreground" }
+                                row (style: "w-full items-center justify-between gap-2") {
+                                    text "开发者工具 · ADP v2" { style: "text-lg font-semibold text-foreground" }
                                     row (style: "gap-1") {
+                                        if .devtools_active_is_webview {
+                                            button "Chromium DevTools" { onclick: .OpenChromiumDevTools, style: "px-2 py-1 rounded-md border bg-card text-xs hover:bg-accent" }
+                                        }
                                         button "刷新" { onclick: .RefreshDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
                                         button "关闭" { onclick: .CloseDevTools, style: "px-2 py-1 rounded-md bg-transparent text-sm hover:bg-accent" }
                                     }
                                 }
                                 row (style: "gap-1") {
-                                    button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                    button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                    button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                    button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                    button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
-                                    button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    if .devtools_domain == "elements" {
+                                        button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "Elements" { onclick: .SelectDevToolsDomain("elements"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                    if .devtools_domain == "console" {
+                                        button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "Console" { onclick: .SelectDevToolsDomain("console"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                    if .devtools_domain == "state" {
+                                        button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "State" { onclick: .SelectDevToolsDomain("state"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                    if .devtools_domain == "network" {
+                                        button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "Network" { onclick: .SelectDevToolsDomain("network"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                    if .devtools_domain == "profiler" {
+                                        button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "Profiler" { onclick: .SelectDevToolsDomain("profiler"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                    if .devtools_domain == "application" {
+                                        button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-primary text-primary-foreground text-xs" }
+                                    } else {
+                                        button "Application" { onclick: .SelectDevToolsDomain("application"), style: "px-2 py-1 rounded-md bg-card border text-xs hover:bg-accent" }
+                                    }
+                                }
+                                if .devtools_domain == "console" {
+                                    col (style: "w-full gap-2 p-3 rounded-lg border bg-card") {
+                                        row (style: "w-full items-center gap-1") {
+                                            if .devtools_console_lang == "auto" {
+                                                button "Auto" { onclick: .SetDevToolsConsoleLang("auto"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                            } else {
+                                                button "Auto" { onclick: .SetDevToolsConsoleLang("auto"), style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                            }
+                                            if .devtools_console_lang == "ts" {
+                                                button "TS" { onclick: .SetDevToolsConsoleLang("ts"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                            } else {
+                                                button "TS" { onclick: .SetDevToolsConsoleLang("ts"), style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                            }
+                                            if .devtools_console_lang == "js" {
+                                                button "JS" { onclick: .SetDevToolsConsoleLang("js"), style: "h-6 px-2 rounded bg-primary text-primary-foreground text-xs" }
+                                            } else {
+                                                button "JS" { onclick: .SetDevToolsConsoleLang("js"), style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                            }
+                                            button "运行" { onclick: .RunDevToolsConsole, style: "ml-auto h-6 px-2.5 rounded bg-primary text-primary-foreground text-xs font-medium" }
+                                            button "存片段" { onclick: .SaveDevToolsSnippet, style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                            button "清空" { onclick: .ClearDevToolsConsole, style: "h-6 px-2 rounded border bg-background text-xs hover:bg-accent" }
+                                        }
+                                        input .devtools_console_input { placeholder: "Auto 页面输入表达式或 :state / :help；网页切换 TS/JS 运行脚本...", oninput: .EditDevToolsConsoleInput, onsubmit: .RunDevToolsConsole, style: "w-full h-8 px-2 rounded border bg-background font-mono text-xs" }
+                                        if .devtools_snippets.len() > 0 {
+                                            row (style: "w-full items-center gap-1 flex-wrap") {
+                                                text "片段:" { style: "text-xs text-muted-foreground" }
+                                                for sn in .devtools_snippets {
+                                                    row (style: "items-center gap-0.5 px-1.5 py-0.5 rounded border bg-background") {
+                                                        button f"[${sn.lang}] ${sn.name}" { onclick: .LoadDevToolsSnippet(sn.id), style: "bg-transparent text-xs hover:underline" }
+                                                        button "×" { onclick: .DeleteDevToolsSnippet(sn.id), style: "px-1 bg-transparent text-xs text-muted-foreground hover:text-destructive" }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if .devtools_console_entries.len() > 0 {
+                                            col (style: "w-full gap-1.5 max-h-[260px] overflow-y-auto") {
+                                                for entry in .devtools_console_entries {
+                                                    col (style: "w-full gap-0.5 p-2 rounded border bg-background") {
+                                                        row (style: "w-full items-center gap-1.5") {
+                                                            text f"[${entry.lang}]" { style: "text-xs font-semibold text-primary" }
+                                                            text f"> ${entry.input}" { style: "flex-1 font-mono text-xs text-foreground" }
+                                                        }
+                                                        if entry.pending {
+                                                            text entry.output { style: "font-mono text-xs text-muted-foreground" }
+                                                        } else if entry.ok {
+                                                            text f"← ${entry.output}" { style: "font-mono text-xs text-emerald-700" }
+                                                        } else {
+                                                            text f"✖ ${entry.output}" { style: "font-mono text-xs text-destructive" }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 text f"当前域: ${.devtools_domain}" { style: "text-xs text-muted-foreground" }
                                 col (style: "w-full p-3 rounded-lg border bg-card") {
@@ -2699,6 +2801,76 @@ widget App {
             .devtools_open = open
             .devtools_domain = domain
             .devtools_snapshot = snapshot
+        }
+        .OpenDevToolsConsole -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_devtools_console"
+        }
+        .OpenChromiumDevTools -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "open_chromium_devtools"
+        }
+        .SetDevToolsConsoleLang(lang str) -> {
+            .devtools_console_lang = lang
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_set_console_lang"
+            .cmd_arg = lang
+        }
+        .EditDevToolsConsoleInput(text str) -> {
+            .devtools_console_input = text
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_edit_console_input"
+            .cmd_arg = text
+        }
+        .RunDevToolsConsole -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_run_console"
+        }
+        .ClearDevToolsConsole -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_clear_console"
+        }
+        .SaveDevToolsSnippet -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_save_snippet"
+        }
+        .LoadDevToolsSnippet(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_load_snippet"
+            .cmd_arg = id
+        }
+        .DeleteDevToolsSnippet(id str) -> {
+            .cmd_seq = .cmd_seq + 1
+            .cmd_kind = "devtools_delete_snippet"
+            .cmd_arg = id
+        }
+        .SyncDevToolsConsole(lang str, input str, active_wv bool) -> {
+            .devtools_console_lang = lang
+            .devtools_console_input = input
+            .devtools_active_is_webview = active_wv
+        }
+        .ClearDevToolsEntries -> {
+            .devtools_console_entries = []
+        }
+        .PushDevToolsEntry(id int, lang str, input str, output str, ok bool, pending bool) -> {
+            .devtools_console_entries.push(DevToolsConsoleEntryItem {
+                id: id,
+                lang: lang,
+                input: input,
+                output: output,
+                ok: ok,
+                pending: pending
+            })
+        }
+        .ClearDevToolsSnippets -> {
+            .devtools_snippets = []
+        }
+        .PushDevToolsSnippet(id str, name str, lang str) -> {
+            .devtools_snippets.push(DevToolsSnippetItem {
+                id: id,
+                name: name,
+                lang: lang
+            })
         }
         .PinActiveTab -> {
             .cmd_seq = .cmd_seq + 1

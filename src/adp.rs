@@ -452,6 +452,63 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                 },
             };
         }
+        "adp.console.eval" => {
+            let Some(code) = req.params.get("code").and_then(|v| v.as_str()) else {
+                return AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err: "adp.console.eval requires params.code".into(),
+                };
+            };
+            let lang_override = req
+                .params
+                .get("lang")
+                .and_then(|v| v.as_str())
+                .map(crate::devtools_console::ConsoleLang::from_str_lossy);
+            return match host.devtools_eval_script(req.tab_id, code, lang_override) {
+                Ok(entry) => AdpResponse {
+                    ok: entry.ok,
+                    method: req.method.clone(),
+                    kernel: entry.kernel.clone(),
+                    data: serde_json::to_value(&entry).unwrap_or(serde_json::Value::Null),
+                    err: if entry.ok {
+                        String::new()
+                    } else {
+                        entry.output.clone()
+                    },
+                },
+                Err(err) => AdpResponse {
+                    ok: false,
+                    method: req.method.clone(),
+                    kernel: "browser".into(),
+                    data: serde_json::Value::Null,
+                    err,
+                },
+            };
+        }
+        "adp.console.history" => {
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({
+                    "entries": host.devtools_console_entries(),
+                }),
+                err: String::new(),
+            };
+        }
+        "adp.console.clear" => {
+            host.devtools_clear_console();
+            return AdpResponse {
+                ok: true,
+                method: req.method.clone(),
+                kernel: "browser".into(),
+                data: json!({ "cleared": true }),
+                err: String::new(),
+            };
+        }
         _ => {}
     }
 
@@ -574,6 +631,7 @@ pub fn execute_adp_request(host: &mut AutoscapeHost, req: &AdpRequest) -> AdpRes
                     "nav_log": logs,
                     "errors": host.errors,
                     "preview_log_count": host.preview_log.len(),
+                    "eval_entries": host.devtools_console_entries(),
                 }),
                 err: String::new(),
             }

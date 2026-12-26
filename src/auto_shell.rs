@@ -177,6 +177,9 @@ struct SyncSnapshot {
     proxy_panel: ProxyPanelSyncRow,
     extensions_panel: ExtensionsPanelSyncRow,
     devtools_panel: DevToolsPanelSyncRow,
+    devtools_console: DevToolsConsoleSyncRow,
+    devtools_entries: Vec<DevToolsEntrySyncRow>,
+    devtools_snippets: Vec<DevToolsSnippetSyncRow>,
     page_tools: PageToolsSyncRow,
     workspace_ux: WorkspaceUxSyncRow,
     palette_items: Vec<PaletteSyncRow>,
@@ -493,6 +496,30 @@ struct DevToolsPanelSyncRow {
     open: bool,
     domain: String,
     snapshot: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsConsoleSyncRow {
+    lang: String,
+    input: String,
+    active_is_webview: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsEntrySyncRow {
+    id: i32,
+    lang: String,
+    input: String,
+    output: String,
+    ok: bool,
+    pending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DevToolsSnippetSyncRow {
+    id: String,
+    name: String,
+    lang: String,
 }
 
 /// PLAN-019：浏览数据与隐私面板。
@@ -1075,6 +1102,39 @@ fn snapshot_from_host(host: &AutoscapeHost, narrow: bool) -> SyncSnapshot {
             open: host.devtools_panel_open(),
             domain: host.devtools_domain().to_string(),
             snapshot: host.devtools_snapshot_json().to_string(),
+        },
+        devtools_console: DevToolsConsoleSyncRow {
+            lang: host.devtools_console_lang().as_str().to_string(),
+            input: host.devtools_console_input().to_string(),
+            active_is_webview: host.devtools_active_is_webview(),
+        },
+        devtools_entries: if host.devtools_panel_open() && host.devtools_domain() == "console" {
+            host.devtools_console_entries()
+                .iter()
+                .map(|e| DevToolsEntrySyncRow {
+                    id: e.id as i32,
+                    lang: e.lang.label().to_string(),
+                    input: e.input.clone(),
+                    output: e.output.clone(),
+                    ok: e.ok,
+                    pending: e.pending_cdp_req.is_some(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        devtools_snippets: if host.devtools_panel_open() && host.devtools_domain() == "console" {
+            host.devtools_snippets()
+                .list()
+                .iter()
+                .map(|s| DevToolsSnippetSyncRow {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    lang: s.lang.label().to_string(),
+                })
+                .collect()
+        } else {
+            Vec::new()
         },
         page_tools: PageToolsSyncRow {
             in_reader_mode: host.in_reader_mode(),
@@ -1908,6 +1968,53 @@ impl AutoShellRuntime {
             )?;
         }
 
+        if prev.is_none_or(|p| p.devtools_console != snap.devtools_console) {
+            self.engine.dispatch_with_args(
+                SHELL_INSTANCE_ID,
+                "SyncDevToolsConsole",
+                &[
+                    AceStateValue::Str(snap.devtools_console.lang.clone()),
+                    AceStateValue::Str(snap.devtools_console.input.clone()),
+                    AceStateValue::Bool(snap.devtools_console.active_is_webview),
+                ],
+            )?;
+        }
+
+        if prev.is_none_or(|p| p.devtools_entries != snap.devtools_entries) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearDevToolsEntries", &[])?;
+            for e in &snap.devtools_entries {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushDevToolsEntry",
+                    &[
+                        AceStateValue::Int(e.id),
+                        AceStateValue::Str(e.lang.clone()),
+                        AceStateValue::Str(e.input.clone()),
+                        AceStateValue::Str(e.output.clone()),
+                        AceStateValue::Bool(e.ok),
+                        AceStateValue::Bool(e.pending),
+                    ],
+                )?;
+            }
+        }
+
+        if prev.is_none_or(|p| p.devtools_snippets != snap.devtools_snippets) {
+            self.engine
+                .dispatch_with_args(SHELL_INSTANCE_ID, "ClearDevToolsSnippets", &[])?;
+            for s in &snap.devtools_snippets {
+                self.engine.dispatch_with_args(
+                    SHELL_INSTANCE_ID,
+                    "PushDevToolsSnippet",
+                    &[
+                        AceStateValue::Str(s.id.clone()),
+                        AceStateValue::Str(s.name.clone()),
+                        AceStateValue::Str(s.lang.clone()),
+                    ],
+                )?;
+            }
+        }
+
         if prev.is_none_or(|p| p.page_tools != snap.page_tools) {
             self.engine.dispatch_with_args(
                 SHELL_INSTANCE_ID,
@@ -2729,6 +2836,34 @@ impl AutoShellRuntime {
                 host.refresh_devtools_snapshot();
                 Ok(())
             }
+            "open_devtools_console" => {
+                host.open_devtools_console();
+                Ok(())
+            }
+            "open_chromium_devtools" => host.open_chromium_devtools_for_active(),
+            "devtools_set_console_lang" => {
+                host.devtools_set_console_lang(
+                    crate::devtools_console::ConsoleLang::from_str_lossy(arg),
+                );
+                Ok(())
+            }
+            "devtools_edit_console_input" => {
+                host.devtools_set_console_input(arg);
+                Ok(())
+            }
+            "devtools_run_console" => {
+                let code = host.devtools_console_input().to_string();
+                let lang = host.devtools_console_lang();
+                let _ = host.devtools_eval_script(None, &code, Some(lang))?;
+                Ok(())
+            }
+            "devtools_clear_console" => {
+                host.devtools_clear_console();
+                Ok(())
+            }
+            "devtools_save_snippet" => host.devtools_save_snippet("").map(|_| ()),
+            "devtools_load_snippet" => host.devtools_load_snippet(arg),
+            "devtools_delete_snippet" => host.devtools_delete_snippet(arg).map(|_| ()),
             "escape_overlay" => {
                 host.escape_overlay();
                 Ok(())

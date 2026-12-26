@@ -151,3 +151,19 @@ pub type OmegaFailedDomainItem {
     last_error str
     selected bool
 }
+
+// PLAN-073: Dual-kernel DevTools Console output entry & saved snippet row.
+pub type DevToolsConsoleEntryItem {
+    id int
+    lang str
+    input str
+    output str
+    ok bool
+    pending bool
+}
+
+pub type DevToolsSnippetItem {
+    id str
+    name str
+    lang str
+}
