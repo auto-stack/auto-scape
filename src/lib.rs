@@ -20,6 +20,7 @@ pub mod browsing_data;
 pub mod copilot_plugin;
 pub mod credential_vault;
 pub mod daily_browsing;
+pub mod devtools_console;
 pub mod downloads;
 pub mod headless;
 pub mod history_store;

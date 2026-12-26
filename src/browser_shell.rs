@@ -1078,6 +1078,13 @@ pub struct AutoscapeHost {
     devtools_panel_open: bool,
     devtools_domain: String,
     devtools_snapshot_json: String,
+    /// PLAN-073：双核交互式 DevTools 脚本控制台（TS on WebView2 + Auto on Auto Pages）。
+    devtools_console_lang: crate::devtools_console::ConsoleLang,
+    devtools_console_input: String,
+    devtools_console_entries: Vec<crate::devtools_console::ConsoleEntry>,
+    devtools_console_next_id: u64,
+    devtools_pending_cdp: std::collections::BTreeMap<u64, u64>,
+    devtools_snippets: crate::devtools_console::ConsoleSnippetStore,
     /// PLAN-026：书签伴生元数据、页签分组与最近导出状态。
     bookmark_meta: crate::page_tools::BookmarkMetaStore,
     bookmark_meta_map: std::collections::BTreeMap<String, crate::page_tools::BookmarkEntryMeta>,
@@ -1438,6 +1445,12 @@ impl AutoscapeHost {
             devtools_panel_open: false,
             devtools_domain: "elements".to_string(),
             devtools_snapshot_json: String::new(),
+            devtools_console_lang: crate::devtools_console::ConsoleLang::Auto,
+            devtools_console_input: String::new(),
+            devtools_console_entries: Vec::new(),
+            devtools_console_next_id: 1,
+            devtools_pending_cdp: std::collections::BTreeMap::new(),
+            devtools_snippets: crate::devtools_console::ConsoleSnippetStore::open(&config_root),
             bookmark_meta,
             bookmark_meta_map,
             tab_groups: Vec::new(),
@@ -6253,6 +6266,351 @@ impl AutoscapeHost {
         &self.devtools_snapshot_json
     }
 
+    pub fn devtools_console_lang(&self) -> crate::devtools_console::ConsoleLang {
+        self.devtools_console_lang
+    }
+
+    pub fn devtools_console_input(&self) -> &str {
+        &self.devtools_console_input
+    }
+
+    pub fn devtools_console_entries(&self) -> &[crate::devtools_console::ConsoleEntry] {
+        &self.devtools_console_entries
+    }
+
+    pub fn devtools_snippets(&self) -> &crate::devtools_console::ConsoleSnippetStore {
+        &self.devtools_snippets
+    }
+
+    pub fn devtools_active_is_webview(&self) -> bool {
+        matches!(
+            self.active_tab().committed.as_ref().map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        )
+    }
+
+    pub fn open_devtools_console(&mut self) {
+        self.close_menu();
+        self.clipper_panel_open = false;
+        self.vault_panel_open = false;
+        self.omega_popup_open = false;
+        self.devtools_panel_open = true;
+        self.devtools_domain = "console".to_string();
+        self.devtools_console_lang = if self.devtools_active_is_webview() {
+            crate::devtools_console::ConsoleLang::TypeScript
+        } else {
+            crate::devtools_console::ConsoleLang::Auto
+        };
+        self.refresh_devtools_snapshot();
+    }
+
+    pub fn open_chromium_devtools_for_active(&mut self) -> Result<(), String> {
+        if !self.devtools_active_is_webview() {
+            return Err("当前页签不是 WebView2 网页，请使用内置 ADP 控制台".into());
+        }
+        let tab_id = self.active_tab().id;
+        self.adp_open_webview_devtools(tab_id);
+        Ok(())
+    }
+
+    pub fn devtools_set_console_lang(&mut self, lang: crate::devtools_console::ConsoleLang) {
+        self.devtools_console_lang = lang;
+    }
+
+    pub fn devtools_set_console_input(&mut self, input: impl Into<String>) {
+        self.devtools_console_input = input.into();
+    }
+
+    pub fn devtools_clear_console(&mut self) {
+        self.devtools_console_entries.clear();
+        self.devtools_pending_cdp.clear();
+        if self.devtools_panel_open {
+            self.refresh_devtools_snapshot();
+        }
+    }
+
+    fn build_auto_eval_context(&self, tab_idx: usize) -> crate::devtools_console::AutoPageEvalContext {
+        let tab = &self.tabs[tab_idx];
+        let canonical = tab.committed_address().unwrap_or("").to_string();
+        let title = tab.title().to_string();
+        let kind = tab.committed.as_ref().map(|p| &p.target.kind);
+        let kernel = match kind {
+            Some(ShellAppKind::Node { .. }) => "native_app",
+            Some(ShellAppKind::WebDoc) => "autodown",
+            Some(ShellAppKind::WebView) => "webview2",
+            Some(ShellAppKind::ApeToolTab { .. }) => "ape_tool",
+            _ => "native_shell",
+        }
+        .to_string();
+        let autodown_body = tab
+            .committed
+            .as_ref()
+            .and_then(|p| p.web.as_ref())
+            .map(|w| w.body.clone());
+        let (states, texts, buttons) = if matches!(kind, Some(ShellAppKind::Node { .. })) {
+            auto_ui_runtime::ui::ace_node_desktop::current_session(|s| {
+                let st = s
+                    .states
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                let tx = s
+                    .texts
+                    .iter()
+                    .flat_map(|row| row.iter())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let bt = s
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (l, m))| (idx, l.clone(), m.clone()))
+                    .collect::<Vec<_>>();
+                (st, tx, bt)
+            })
+            .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        crate::devtools_console::AutoPageEvalContext {
+            tab_id: tab.id,
+            canonical,
+            title,
+            kernel,
+            states,
+            texts,
+            buttons,
+            autodown_body,
+        }
+    }
+
+    pub fn devtools_eval_script(
+        &mut self,
+        tab_id: Option<usize>,
+        code: &str,
+        lang_override: Option<crate::devtools_console::ConsoleLang>,
+    ) -> Result<crate::devtools_console::ConsoleEntry, String> {
+        let target_idx = match tab_id {
+            Some(id) => self
+                .tabs
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| format!("tab_id {id} not found"))?,
+            None => {
+                if self.tabs.is_empty() {
+                    return Err("no open tabs".into());
+                }
+                self.active
+            }
+        };
+        let tid = self.tabs[target_idx].id;
+        let is_wv = matches!(
+            self.tabs[target_idx]
+                .committed
+                .as_ref()
+                .map(|p| &p.target.kind),
+            Some(ShellAppKind::WebView)
+        );
+        let lang = lang_override.unwrap_or(if is_wv {
+            crate::devtools_console::ConsoleLang::TypeScript
+        } else {
+            crate::devtools_console::ConsoleLang::Auto
+        });
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let entry_id = self.devtools_console_next_id;
+        self.devtools_console_next_id += 1;
+
+        let entry = match lang {
+            crate::devtools_console::ConsoleLang::TypeScript
+            | crate::devtools_console::ConsoleLang::JavaScript => {
+                if !is_wv {
+                    crate::devtools_console::ConsoleEntry {
+                        id: entry_id,
+                        lang,
+                        kernel: "native_shell".into(),
+                        input: code.to_string(),
+                        ok: false,
+                        output: "TS/JS 仅支持普通 WebView2 网页（http(s)://）；Auto 页面请切换到 Auto 模式".into(),
+                        stdout: String::new(),
+                        stderr: "unsupported target kernel for TS/JS".into(),
+                        transpiled_js: None,
+                        pending_cdp_req: None,
+                        elapsed_ms: 0,
+                        timestamp_ms: now_ms,
+                    }
+                } else {
+                    let transpiled = if lang == crate::devtools_console::ConsoleLang::TypeScript {
+                        crate::devtools_console::strip_typescript_to_js(code)
+                    } else if code.trim().is_empty() {
+                        Err("script must not be empty".into())
+                    } else {
+                        Ok(code.to_string())
+                    };
+                    match transpiled {
+                        Err(err) => crate::devtools_console::ConsoleEntry {
+                            id: entry_id,
+                            lang,
+                            kernel: "webview2".into(),
+                            input: code.to_string(),
+                            ok: false,
+                            output: format!("转译失败: {err}"),
+                            stdout: String::new(),
+                            stderr: err,
+                            transpiled_js: None,
+                            pending_cdp_req: None,
+                            elapsed_ms: 0,
+                            timestamp_ms: now_ms,
+                        },
+                        Ok(js) => {
+                            let params = serde_json::json!({
+                                "expression": js,
+                                "awaitPromise": true,
+                                "returnByValue": true,
+                                "includeCommandLineAPI": true,
+                            });
+                            match self.cdp_send_async(Some(tid), "Runtime.evaluate", params) {
+                                Ok(req_id) => {
+                                    self.devtools_pending_cdp.insert(req_id, entry_id);
+                                    crate::devtools_console::ConsoleEntry {
+                                        id: entry_id,
+                                        lang,
+                                        kernel: "webview2".into(),
+                                        input: code.to_string(),
+                                        ok: true,
+                                        output: "等待 WebView2 执行结果…".into(),
+                                        stdout: String::new(),
+                                        stderr: String::new(),
+                                        transpiled_js: Some(js),
+                                        pending_cdp_req: Some(req_id),
+                                        elapsed_ms: 0,
+                                        timestamp_ms: now_ms,
+                                    }
+                                }
+                                Err(err) => crate::devtools_console::ConsoleEntry {
+                                    id: entry_id,
+                                    lang,
+                                    kernel: "webview2".into(),
+                                    input: code.to_string(),
+                                    ok: false,
+                                    output: format!("CDP 发送失败: {err}"),
+                                    stdout: String::new(),
+                                    stderr: err,
+                                    transpiled_js: Some(js),
+                                    pending_cdp_req: None,
+                                    elapsed_ms: 0,
+                                    timestamp_ms: now_ms,
+                                },
+                            }
+                        }
+                    }
+                }
+            }
+            crate::devtools_console::ConsoleLang::Auto => {
+                let ctx = self.build_auto_eval_context(target_idx);
+                let mut outcome = crate::devtools_console::eval_auto_script(code, &ctx);
+                match outcome.action {
+                    crate::devtools_console::AutoEvalAction::None => {}
+                    crate::devtools_console::AutoEvalAction::ClickButton(idx) => {
+                        if self.active != target_idx {
+                            let _ = self.select_tab(target_idx);
+                        }
+                        match self.click(idx) {
+                            Ok(()) => {
+                                let _ = self.step();
+                                outcome.ok = true;
+                                outcome.output = format!("已点击按钮 #{idx}");
+                            }
+                            Err(err) => {
+                                outcome.ok = false;
+                                outcome.output = format!("点击按钮 #{idx} 失败: {err}");
+                                outcome.stderr = err;
+                            }
+                        }
+                    }
+                    crate::devtools_console::AutoEvalAction::DispatchMessage(ref msg) => {
+                        let matched = ctx
+                            .buttons
+                            .iter()
+                            .find(|(_, _, m)| m == msg || m.trim_start_matches('.') == msg.as_str())
+                            .map(|(idx, _, _)| *idx);
+                        if let Some(idx) = matched {
+                            if self.active != target_idx {
+                                let _ = self.select_tab(target_idx);
+                            }
+                            match self.click(idx) {
+                                Ok(()) => {
+                                    let _ = self.step();
+                                    outcome.ok = true;
+                                    outcome.output = format!("已派发 .{msg} (button #{idx})");
+                                }
+                                Err(err) => {
+                                    outcome.ok = false;
+                                    outcome.output = format!("派发 .{msg} 失败: {err}");
+                                    outcome.stderr = err;
+                                }
+                            }
+                        } else {
+                            outcome.ok = false;
+                            outcome.output = format!("未找到匹配消息 `.{msg}` 的按钮");
+                        }
+                    }
+                }
+                crate::devtools_console::ConsoleEntry {
+                    id: entry_id,
+                    lang,
+                    kernel: ctx.kernel,
+                    input: code.to_string(),
+                    ok: outcome.ok,
+                    output: outcome.output,
+                    stdout: outcome.stdout,
+                    stderr: outcome.stderr,
+                    transpiled_js: None,
+                    pending_cdp_req: None,
+                    elapsed_ms: outcome.elapsed_ms,
+                    timestamp_ms: now_ms,
+                }
+            }
+        };
+
+        self.devtools_console_entries.push(entry.clone());
+        if self.devtools_console_entries.len() > 200 {
+            let overflow = self.devtools_console_entries.len() - 200;
+            self.devtools_console_entries.drain(0..overflow);
+        }
+        if self.devtools_panel_open {
+            self.refresh_devtools_snapshot();
+        }
+        Ok(entry)
+    }
+
+    pub fn devtools_save_snippet(
+        &mut self,
+        name: &str,
+    ) -> Result<crate::devtools_console::ConsoleSnippet, String> {
+        let code = self.devtools_console_input.clone();
+        self.devtools_snippets
+            .save_snippet(name, self.devtools_console_lang, &code)
+    }
+
+    pub fn devtools_load_snippet(&mut self, id: &str) -> Result<(), String> {
+        let snip = self
+            .devtools_snippets
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("snippet `{id}` not found"))?;
+        self.devtools_console_lang = snip.lang;
+        self.devtools_console_input = snip.code;
+        Ok(())
+    }
+
+    pub fn devtools_delete_snippet(&mut self, id: &str) -> Result<bool, String> {
+        self.devtools_snippets.delete(id)
+    }
+
     pub fn open_devtools_entry(&mut self) -> Result<crate::adp::DualKernelDevToolsOutcome, String> {
         self.close_menu();
         let devtools_pid = self
@@ -6905,6 +7263,25 @@ impl AutoscapeHost {
 
     pub fn navigate_to_webview_for_test(&mut self, url: &str) -> Result<(), String> {
         self.navigate_with_mode_and_webview(url, NavMode::New, None, Some(true))
+    }
+
+    pub fn commit_webview_for_test(&mut self, url: &str, title: &str) {
+        let tab = &mut self.tabs[self.active];
+        tab.pending = None;
+        tab.webview_url = Some(url.to_string());
+        tab.webview_title = Some(title.to_string());
+        tab.committed = Some(CommittedPage {
+            target: ResolvedTarget {
+                identity: "webview".into(),
+                display: title.to_string(),
+                canonical: url.to_string(),
+                kind: ShellAppKind::WebView,
+                web: None,
+                add: None,
+            },
+            session: None,
+            web: None,
+        });
     }
 
     fn navigate_with_mode(&mut self, input: &str, mode: NavMode) -> Result<(), String> {
@@ -10021,6 +10398,55 @@ impl AutoscapeHost {
                 } => {
                     let result = serde_json::from_str::<serde_json::Value>(&result_json)
                         .unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(entry_id) = self.devtools_pending_cdp.remove(&request_id) {
+                        if let Some(entry) = self
+                            .devtools_console_entries
+                            .iter_mut()
+                            .find(|e| e.id == entry_id)
+                        {
+                            entry.pending_cdp_req = None;
+                            if !ok {
+                                entry.ok = false;
+                                entry.output = if error.is_empty() {
+                                    "CDP 执行失败".into()
+                                } else {
+                                    error.clone()
+                                };
+                                entry.stderr = error.clone();
+                            } else if let Some(exc) = result.get("exceptionDetails") {
+                                let msg = exc
+                                    .get("exception")
+                                    .and_then(|e| e.get("description"))
+                                    .and_then(|v| v.as_str())
+                                    .or_else(|| exc.get("text").and_then(|v| v.as_str()))
+                                    .unwrap_or("Uncaught exception");
+                                entry.ok = false;
+                                entry.output = msg.to_string();
+                                entry.stderr = msg.to_string();
+                            } else {
+                                let r = result.get("result").unwrap_or(&result);
+                                let formatted = if let Some(val) = r.get("value") {
+                                    match val {
+                                        serde_json::Value::String(s) => s.clone(),
+                                        other => serde_json::to_string_pretty(other)
+                                            .unwrap_or_else(|_| other.to_string()),
+                                    }
+                                } else if let Some(desc) = r.get("description").and_then(|v| v.as_str()) {
+                                    desc.to_string()
+                                } else if let Some(ty) = r.get("type").and_then(|v| v.as_str()) {
+                                    ty.to_string()
+                                } else {
+                                    serde_json::to_string_pretty(r)
+                                        .unwrap_or_else(|_| r.to_string())
+                                };
+                                entry.ok = true;
+                                entry.output = formatted;
+                            }
+                        }
+                        if self.devtools_panel_open {
+                            self.refresh_devtools_snapshot();
+                        }
+                    }
                     self.cdp_responses.insert(
                         request_id,
                         crate::adp::CdpCallResult {
