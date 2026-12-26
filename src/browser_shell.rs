@@ -1155,6 +1155,15 @@ pub struct AutoscapeHost {
     palette_results: Vec<crate::workspace_ux::PaletteEntry>,
     tab_search_open: bool,
     tab_search_query: String,
+    /// PLAN-078：标签右键菜单、分组编辑器浮层与拖拽排序状态机。
+    tab_menu_open: bool,
+    tab_menu_tab_index: usize,
+    group_editor_open: bool,
+    group_editor_id: String,
+    group_editor_name_draft: String,
+    dragging_tab_id: Option<usize>,
+    drag_origin_index: Option<usize>,
+    drag_origin_group_id: Option<Option<String>>,
     /// PLAN-047：无痕模式、全屏视频/窗口与多窗口状态。
     in_private: bool,
     fullscreen_active: bool,
@@ -1519,6 +1528,14 @@ impl AutoscapeHost {
             palette_results: Vec::new(),
             tab_search_open: false,
             tab_search_query: String::new(),
+            tab_menu_open: false,
+            tab_menu_tab_index: 0,
+            group_editor_open: false,
+            group_editor_id: String::new(),
+            group_editor_name_draft: String::new(),
+            dragging_tab_id: None,
+            drag_origin_index: None,
+            drag_origin_group_id: None,
             in_private: false,
             fullscreen_active: false,
             fullscreen_tab_id: None,
@@ -1644,13 +1661,30 @@ impl AutoscapeHost {
     }
 
     pub fn duplicate_active_tab(&mut self) -> Result<usize, String> {
-        let url = self
-            .active_tab()
+        self.duplicate_tab_at(self.active)
+    }
+
+    pub fn duplicate_tab_at(&mut self, index: usize) -> Result<usize, String> {
+        if index >= self.tabs.len() {
+            return Err(format!("duplicate tab refused: index {index} out of range"));
+        }
+        let url = self.tabs[index]
             .committed_address()
             .unwrap_or(SHELL_ADDRESS_BLANK)
             .to_string();
-        let idx = self.new_tab();
+        let group_id = self.tabs[index].group_id.clone();
+        let new_id = self.new_tab();
         let _ = self.navigate(&url);
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == new_id)
+            .unwrap_or(self.active);
+        if let Some(gid) = group_id {
+            if let Ok(()) = self.assign_tab_group(idx, Some(gid)) {
+                return Ok(self.active);
+            }
+        }
         Ok(idx)
     }
 
@@ -4353,7 +4387,16 @@ impl AutoscapeHost {
             .iter()
             .enumerate()
             .filter_map(|(i, t)| {
-                let title = t.title().to_string();
+                let raw_title = t.title().to_string();
+                let gname = t
+                    .group_id
+                    .as_deref()
+                    .and_then(|gid| self.tab_group_name(gid));
+                let title = if let Some(gn) = gname {
+                    format!("[{gn}] {raw_title}")
+                } else {
+                    raw_title
+                };
                 let addr = t
                     .display_address()
                     .or_else(|| t.committed_address())
@@ -4362,6 +4405,7 @@ impl AutoscapeHost {
                 if !q.is_empty()
                     && !title.to_ascii_lowercase().contains(&q)
                     && !addr.to_ascii_lowercase().contains(&q)
+                    && !gname.is_some_and(|gn| gn.to_ascii_lowercase().contains(&q))
                 {
                     return None;
                 }
@@ -5649,7 +5693,15 @@ impl AutoscapeHost {
             self.login_prompt_visible = false;
         }
         self.active = index;
+        if let Some(gid) = self.tabs[index].group_id.clone() {
+            if let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+                if group.collapsed {
+                    group.collapsed = false;
+                }
+            }
+        }
         self.open_menu = None;
+        self.tab_menu_open = false;
         self.hover_hint = None;
         self.address_editing = None;
         if let Some(u) = Self::tab_web_url(&self.tabs[index]) {
@@ -5774,6 +5826,7 @@ impl AutoscapeHost {
             self.split_view.on_tab_closed(tab.id);
         }
         self.request_address_focus();
+        self.prune_empty_tab_groups();
         self.mark_user_browsed_and_checkpoint();
         Ok(())
     }
@@ -7055,6 +7108,17 @@ impl AutoscapeHost {
     }
 
     pub fn escape_overlay(&mut self) -> bool {
+        if self.cancel_tab_drag() {
+            return true;
+        }
+        if self.group_editor_open {
+            self.close_tab_group_editor();
+            return true;
+        }
+        if self.tab_menu_open {
+            self.close_tab_menu();
+            return true;
+        }
         if self.omega_popup_open {
             self.close_omega_popup();
             return true;
@@ -7268,12 +7332,17 @@ impl AutoscapeHost {
         let active_id = self.tabs[self.active].id;
         let new_pinned = !self.tabs[index].pinned;
         self.tabs[index].pinned = new_pinned;
+        if new_pinned {
+            self.tabs[index].group_id = None;
+        }
         let tab = self.tabs.remove(index);
         let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
         self.tabs.insert(pinned_count, tab);
         if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
             self.active = pos;
         }
+        self.prune_empty_tab_groups();
+        self.publish_session_checkpoint(false);
         Ok(new_pinned)
     }
 
@@ -7297,9 +7366,21 @@ impl AutoscapeHost {
         Ok(())
     }
 
+    pub fn move_tab_by(&mut self, index: usize, delta: isize) -> Result<(), String> {
+        if index >= self.tabs.len() {
+            return Err(format!("move tab refused: index {index} out of range"));
+        }
+        let max_idx = self.tabs.len().saturating_sub(1) as isize;
+        let target = (index as isize + delta).clamp(0, max_idx) as usize;
+        self.move_tab(index, target)?;
+        self.publish_session_checkpoint(false);
+        Ok(())
+    }
+
     pub fn create_tab_group(&mut self, name: &str, color: &str) -> String {
         let id = format!("grp-{}", self.next_group_id);
         self.next_group_id += 1;
+        let norm_color = crate::page_tools::normalize_tab_group_color(color).to_string();
         self.tab_groups.push(crate::page_tools::TabGroup {
             id: id.clone(),
             name: if name.trim().is_empty() {
@@ -7307,14 +7388,23 @@ impl AutoscapeHost {
             } else {
                 name.trim().to_string()
             },
-            color: if color.trim().is_empty() {
-                "indigo".to_string()
-            } else {
-                color.trim().to_string()
-            },
+            color: norm_color,
             collapsed: false,
         });
         id
+    }
+
+    pub fn prune_empty_tab_groups(&mut self) {
+        let mut active_gids = std::collections::HashSet::new();
+        for t in &self.tabs {
+            if let Some(gid) = t.group_id.as_deref() {
+                active_gids.insert(gid.to_string());
+            }
+        }
+        self.tab_groups.retain(|g| active_gids.contains(&g.id));
+        if self.group_editor_open && !self.tab_groups.iter().any(|g| g.id == self.group_editor_id) {
+            self.close_tab_group_editor();
+        }
     }
 
     pub fn tab_groups(&self) -> &[crate::page_tools::TabGroup] {
@@ -7341,8 +7431,155 @@ impl AutoscapeHost {
                 return Err(format!("tab group {gid} not found"));
             }
         }
-        self.tabs[tab_index].group_id = group_id;
+        let active_id = self.tabs[self.active].id;
+        let tab_id = self.tabs[tab_index].id;
+        if group_id.is_some() && self.tabs[tab_index].pinned {
+            self.tabs[tab_index].pinned = false;
+            let tab = self.tabs.remove(tab_index);
+            let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+            self.tabs.insert(pinned_count, tab);
+        }
+        let cur_idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == tab_id)
+            .expect("tab just found");
+        self.tabs[cur_idx].group_id = group_id.clone();
+        if let Some(gid) = group_id.as_deref() {
+            let last_member = self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != cur_idx && t.group_id.as_deref() == Some(gid))
+                .map(|(i, _)| i)
+                .next_back();
+            if let Some(other_right) = last_member {
+                let tab = self.tabs.remove(cur_idx);
+                let insert_at = if cur_idx < other_right {
+                    other_right
+                } else {
+                    other_right + 1
+                };
+                let pinned_count = self.tabs.iter().take_while(|t| t.pinned).count();
+                self.tabs.insert(insert_at.max(pinned_count), tab);
+            }
+        }
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active = pos;
+        }
+        self.prune_empty_tab_groups();
+        self.publish_session_checkpoint(false);
         Ok(())
+    }
+
+    pub fn create_group_with_tab(
+        &mut self,
+        tab_index: usize,
+        name: &str,
+        color: &str,
+    ) -> Result<String, String> {
+        if tab_index >= self.tabs.len() {
+            return Err(format!("tab index {tab_index} out of range"));
+        }
+        let auto_name = if name.trim().is_empty() {
+            format!("分组 {}", self.next_group_id)
+        } else {
+            name.trim().to_string()
+        };
+        let auto_color = if color.trim().is_empty() {
+            crate::page_tools::next_tab_group_color(self.tab_groups.len()).to_string()
+        } else {
+            crate::page_tools::normalize_tab_group_color(color).to_string()
+        };
+        let gid = self.create_tab_group(&auto_name, &auto_color);
+        self.assign_tab_group(tab_index, Some(gid.clone()))?;
+        self.close_tab_menu();
+        let _ = self.open_tab_group_editor(&gid);
+        Ok(gid)
+    }
+
+    pub fn rename_tab_group(&mut self, group_id: &str, name: &str) -> Result<(), String> {
+        let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == group_id) else {
+            return Err(format!("tab group {group_id} not found"));
+        };
+        let clean = if name.trim().is_empty() {
+            "分组".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        group.name = clean.clone();
+        if self.group_editor_open && self.group_editor_id == group_id {
+            self.group_editor_name_draft = clean;
+        }
+        self.publish_session_checkpoint(false);
+        Ok(())
+    }
+
+    pub fn set_tab_group_color(&mut self, group_id: &str, color: &str) -> Result<(), String> {
+        let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == group_id) else {
+            return Err(format!("tab group {group_id} not found"));
+        };
+        group.color = crate::page_tools::normalize_tab_group_color(color).to_string();
+        self.publish_session_checkpoint(false);
+        Ok(())
+    }
+
+    pub fn ungroup_tab_group(&mut self, group_id: &str) -> Result<usize, String> {
+        if !self.tab_groups.iter().any(|g| g.id == group_id) {
+            return Err(format!("tab group {group_id} not found"));
+        }
+        let mut count = 0usize;
+        for tab in &mut self.tabs {
+            if tab.group_id.as_deref() == Some(group_id) {
+                tab.group_id = None;
+                count += 1;
+            }
+        }
+        self.tab_groups.retain(|g| g.id != group_id);
+        if self.group_editor_open && self.group_editor_id == group_id {
+            self.close_tab_group_editor();
+        }
+        self.publish_session_checkpoint(false);
+        Ok(count)
+    }
+
+    pub fn close_tab_group(&mut self, group_id: &str) -> Result<usize, String> {
+        if !self.tab_groups.iter().any(|g| g.id == group_id) {
+            return Err(format!("tab group {group_id} not found"));
+        }
+        let member_ids: Vec<usize> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group_id.as_deref() == Some(group_id))
+            .map(|t| t.id)
+            .collect();
+        let mut closed = 0usize;
+        for id in member_ids {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == id) {
+                self.close_tab(idx)?;
+                closed += 1;
+            }
+        }
+        self.tab_groups.retain(|g| g.id != group_id);
+        if self.group_editor_open && self.group_editor_id == group_id {
+            self.close_tab_group_editor();
+        }
+        Ok(closed)
+    }
+
+    pub fn new_tab_in_group(&mut self, group_id: &str) -> Result<usize, String> {
+        let Some(group) = self.tab_groups.iter_mut().find(|g| g.id == group_id) else {
+            return Err(format!("tab group {group_id} not found"));
+        };
+        group.collapsed = false;
+        let new_id = self.new_tab();
+        let idx = self
+            .tabs
+            .iter()
+            .position(|t| t.id == new_id)
+            .unwrap_or(self.active);
+        self.assign_tab_group(idx, Some(group_id.to_string()))?;
+        Ok(self.tabs.iter().position(|t| t.id == new_id).unwrap_or(self.active))
     }
 
     pub fn toggle_tab_group_collapsed(&mut self, group_id: &str) -> Result<bool, String> {
@@ -7350,7 +7587,168 @@ impl AutoscapeHost {
             return Err(format!("tab group {group_id} not found"));
         };
         group.collapsed = !group.collapsed;
-        Ok(group.collapsed)
+        let collapsed = group.collapsed;
+        self.publish_session_checkpoint(false);
+        Ok(collapsed)
+    }
+
+    // ── PLAN-078: Tab drag-to-reorder state machine ──
+
+    pub fn dragging_tab_id(&self) -> Option<usize> {
+        self.dragging_tab_id
+    }
+
+    pub fn start_tab_drag(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.tabs.len() {
+            return Err(format!("start tab drag refused: index {index} out of range"));
+        }
+        self.close_tab_menu();
+        self.close_tab_group_editor();
+        self.dragging_tab_id = Some(self.tabs[index].id);
+        self.drag_origin_index = Some(index);
+        self.drag_origin_group_id = Some(self.tabs[index].group_id.clone());
+        Ok(())
+    }
+
+    pub fn hover_tab_drag(&mut self, target_index: usize) -> Result<bool, String> {
+        let Some(drag_id) = self.dragging_tab_id else {
+            return Ok(false);
+        };
+        let Some(from) = self.tabs.iter().position(|t| t.id == drag_id) else {
+            self.dragging_tab_id = None;
+            self.drag_origin_index = None;
+            self.drag_origin_group_id = None;
+            return Ok(false);
+        };
+        if target_index >= self.tabs.len() || from == target_index {
+            return Ok(false);
+        }
+        let target_group = self.tabs[target_index].group_id.clone();
+        let target_pinned = self.tabs[target_index].pinned;
+        let old_group = self.tabs[from].group_id.clone();
+        self.move_tab(from, target_index)?;
+        let Some(new_pos) = self.tabs.iter().position(|t| t.id == drag_id) else {
+            return Ok(false);
+        };
+        if !self.tabs[new_pos].pinned && !target_pinned {
+            if let Some(tg) = target_group {
+                self.tabs[new_pos].group_id = Some(tg);
+            } else if let Some(og) = old_group.as_deref() {
+                let others_in_old = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != new_pos && t.group_id.as_deref() == Some(og));
+                if others_in_old {
+                    self.tabs[new_pos].group_id = None;
+                }
+            }
+            self.prune_empty_tab_groups();
+        }
+        Ok(true)
+    }
+
+    pub fn finish_tab_drag(&mut self) -> bool {
+        let was_dragging = self.dragging_tab_id.take().is_some();
+        self.drag_origin_index = None;
+        self.drag_origin_group_id = None;
+        if was_dragging {
+            self.publish_session_checkpoint(false);
+        }
+        was_dragging
+    }
+
+    pub fn cancel_tab_drag(&mut self) -> bool {
+        let Some(drag_id) = self.dragging_tab_id.take() else {
+            return false;
+        };
+        let origin_index = self.drag_origin_index.take();
+        let origin_group = self.drag_origin_group_id.take();
+        if let Some(cur) = self.tabs.iter().position(|t| t.id == drag_id) {
+            if let Some(orig_gid) = origin_group {
+                self.tabs[cur].group_id = orig_gid;
+            }
+            if let Some(orig_idx) = origin_index {
+                let clamped = orig_idx.min(self.tabs.len().saturating_sub(1));
+                let _ = self.move_tab(cur, clamped);
+            }
+        }
+        true
+    }
+
+    // ── PLAN-078: Tab context menu & group editor popovers ──
+
+    pub fn tab_menu_open(&self) -> bool {
+        self.tab_menu_open
+    }
+
+    pub fn tab_menu_tab_index(&self) -> usize {
+        self.tab_menu_tab_index.min(self.tabs.len().saturating_sub(1))
+    }
+
+    pub fn open_tab_menu(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.tabs.len() {
+            return Err(format!("open tab menu refused: index {index} out of range"));
+        }
+        self.close_menu();
+        self.close_tab_search();
+        self.close_tab_group_editor();
+        self.tab_menu_tab_index = index;
+        self.tab_menu_open = true;
+        Ok(())
+    }
+
+    pub fn close_tab_menu(&mut self) {
+        self.tab_menu_open = false;
+    }
+
+    pub fn group_editor_open(&self) -> bool {
+        self.group_editor_open
+    }
+
+    pub fn group_editor_id(&self) -> &str {
+        &self.group_editor_id
+    }
+
+    pub fn group_editor_name_draft(&self) -> &str {
+        &self.group_editor_name_draft
+    }
+
+    pub fn open_tab_group_editor(&mut self, group_id: &str) -> Result<(), String> {
+        let Some((gid, gname)) = self
+            .tab_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| (g.id.clone(), g.name.clone()))
+        else {
+            return Err(format!("tab group {group_id} not found"));
+        };
+        self.close_menu();
+        self.close_tab_search();
+        self.close_tab_menu();
+        self.group_editor_id = gid;
+        self.group_editor_name_draft = gname;
+        self.group_editor_open = true;
+        Ok(())
+    }
+
+    pub fn set_group_editor_name_draft(&mut self, draft: String) {
+        self.group_editor_name_draft = draft;
+    }
+
+    pub fn save_tab_group_editor_name(&mut self) -> Result<(), String> {
+        if !self.group_editor_open || self.group_editor_id.is_empty() {
+            return Ok(());
+        }
+        let gid = self.group_editor_id.clone();
+        let draft = self.group_editor_name_draft.clone();
+        self.rename_tab_group(&gid, &draft)
+    }
+
+    pub fn close_tab_group_editor(&mut self) {
+        self.group_editor_open = false;
+        self.group_editor_id.clear();
+        self.group_editor_name_draft.clear();
     }
 
     pub fn toggle_mute_tab(&mut self, index: usize) -> Result<bool, String> {
@@ -9429,6 +9827,8 @@ impl AutoscapeHost {
     fn has_desktop_blocking_overlay(&self) -> bool {
         self.open_menu.is_some()
             || self.tab_search_open
+            || self.tab_menu_open
+            || self.group_editor_open
             || self.palette_open
             || self.task_manager_open
             || self.devtools_panel_open
@@ -9489,6 +9889,8 @@ impl AutoscapeHost {
                 fullscreen_active: self.fullscreen_active,
                 right_sidebar_dip,
                 modal_overlay_open: self.tab_search_open
+                    || self.tab_menu_open
+                    || self.group_editor_open
                     || self.palette_open
                     || self.task_manager_open
                     || self.devtools_panel_open,
@@ -9864,6 +10266,8 @@ impl AutoscapeHost {
             0.0
         };
         let modal_overlay_open = self.tab_search_open
+            || self.tab_menu_open
+            || self.group_editor_open
             || self.palette_open
             || self.task_manager_open
             || self.devtools_panel_open;
@@ -11210,6 +11614,8 @@ impl AutoscapeHost {
             address: page.target.canonical.clone(),
             title: tab.title().to_string(),
             route,
+            pinned: tab.pinned,
+            group_id: tab.group_id.clone(),
         })
     }
 
@@ -11230,6 +11636,7 @@ impl AutoscapeHost {
             clean_shutdown,
             active_index: self.active.min(tabs.len().saturating_sub(1)),
             tabs,
+            tab_groups: self.tab_groups.clone(),
         };
         match self.session_store.save(&snap) {
             Ok(()) => {
@@ -12119,12 +12526,38 @@ impl AutoscapeHost {
                     .push(crate::webview_probe::WebViewCommand::CloseTab { tab_id: tab.id });
             }
         }
+        self.tab_groups = candidate
+            .snapshot
+            .tab_groups
+            .into_iter()
+            .map(|mut g| {
+                g.color = crate::page_tools::normalize_tab_group_color(&g.color).to_string();
+                g
+            })
+            .collect();
+        let max_grp = self
+            .tab_groups
+            .iter()
+            .filter_map(|g| g.id.strip_prefix("grp-").and_then(|s| s.parse::<usize>().ok()))
+            .max()
+            .unwrap_or(0);
+        self.next_group_id = self.next_group_id.max(max_grp + 1);
         for saved in candidate.snapshot.tabs {
             let mut tab = ShellTab::new_gallery(self.next_tab_id);
             self.next_tab_id += 1;
+            tab.pinned = saved.pinned;
+            tab.group_id = if saved.pinned {
+                None
+            } else {
+                saved
+                    .group_id
+                    .clone()
+                    .filter(|gid| self.tab_groups.iter().any(|g| &g.id == gid))
+            };
             tab.deferred_restore = Some(saved);
             self.tabs.push(tab);
         }
+        self.prune_empty_tab_groups();
         if self.tabs.is_empty() {
             self.new_gallery_tab();
         } else {

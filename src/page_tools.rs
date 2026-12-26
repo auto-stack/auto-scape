@@ -628,6 +628,23 @@ pub fn write_export_file(path: &Path, bytes: &[u8]) -> std::io::Result<usize> {
 // Tab Groups
 // ---------------------------------------------------------------------------
 
+pub const TAB_GROUP_COLORS: &[&str] = &[
+    "indigo", "blue", "emerald", "amber", "rose", "purple", "cyan", "slate",
+];
+
+pub fn normalize_tab_group_color(raw: &str) -> &'static str {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    TAB_GROUP_COLORS
+        .iter()
+        .copied()
+        .find(|c| *c == trimmed.as_str())
+        .unwrap_or("indigo")
+}
+
+pub fn next_tab_group_color(index: usize) -> &'static str {
+    TAB_GROUP_COLORS[index % TAB_GROUP_COLORS.len()]
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabGroup {
     pub id: String,
@@ -720,5 +737,17 @@ mod tests {
         let written = write_export_file(&out, md.as_bytes()).unwrap();
         assert_eq!(written, md.len());
         assert_eq!(std::fs::read_to_string(out).unwrap(), md);
+    }
+
+    #[test]
+    fn tab_group_color_normalization_and_cycling() {
+        assert_eq!(TAB_GROUP_COLORS.len(), 8);
+        assert_eq!(normalize_tab_group_color("EMERALD"), "emerald");
+        assert_eq!(normalize_tab_group_color(" rose "), "rose");
+        assert_eq!(normalize_tab_group_color("unknown"), "indigo");
+        assert_eq!(normalize_tab_group_color(""), "indigo");
+        assert_eq!(next_tab_group_color(0), "indigo");
+        assert_eq!(next_tab_group_color(1), "blue");
+        assert_eq!(next_tab_group_color(8), "indigo");
     }
 }

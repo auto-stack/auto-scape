@@ -5,6 +5,25 @@ pub type TabItem {
     display_title str
     active bool
     pending bool
+    pinned bool
+    group_id str
+    group_name str
+    group_color str
+    group_collapsed bool
+    is_group_first bool
+    group_count int
+    dragging bool
+    row_style str
+    grip_style str
+    pill_style str
+}
+
+pub type TabGroupItem {
+    id str
+    name str
+    color str
+    collapsed bool
+    count int
 }
 
 pub type BookmarkItem {

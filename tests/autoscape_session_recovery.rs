@@ -345,13 +345,18 @@ fn p013_v01_normal_restart_lazy_restore_and_route_fidelity() {
                     address: https_url.clone(),
                     title: "WV Route".into(),
                     route: HistoryRoute::WebView,
+                    pinned: false,
+                    group_id: None,
                 },
                 SavedTab {
                     address: https_url,
                     title: "Legacy Route".into(),
                     route: HistoryRoute::AutowebLegacy,
+                    pinned: false,
+                    group_id: None,
                 },
             ],
+            tab_groups: Vec::new(),
         })
         .expect("save route fixture");
     let mut route_host = AutoscapeHost::with_roots(fixture_root(), route_cfg)
