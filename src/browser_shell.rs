@@ -8787,6 +8787,7 @@ impl AutoscapeHost {
     }
 
     /// The commands queued for the engine, without consuming them.
+    #[cfg(windows)]
     pub fn pending_webview_commands_for_test(&self) -> &[crate::webview_probe::WebViewCommand] {
         &self.webview_commands
     }

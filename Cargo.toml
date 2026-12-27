@@ -1,6 +1,6 @@
 [package]
 name = "auto-scape"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -56,3 +56,6 @@ debug = "line-tables-only"
 # 时只丢文件:行（panic 位置本已编译进二进制）。
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+strip = true

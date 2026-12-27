@@ -1,5 +1,5 @@
 name: "auto-scape"
-version: "0.1.0"
+version: "0.1.1"
 description: "Native AutoScape browser"
 scene: "ui"
 render: "rust"
@@ -20,5 +20,6 @@ pacs {
     id: "auto-scape"
     repository: "https://github.com/auto-stack/auto-scape"
     delivery: "user-zip"
+    release_notes: "AutoScape v0.1.1（Windows x64 + Linux arm64 双端原生版）：支持页内划词浮层与高亮回放、录制器 TS/Auto 导出、DevTools 网络瀑布流与状态回溯、标签页分组拖拽排序及 WebDoc 离线剪藏媒体渲染。"
     keywords: ["browser", "workspace", "浏览器"]
 }

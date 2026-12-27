@@ -117,8 +117,8 @@ mod tests {
     #[test]
     fn p018_installed_paths_sit_under_resources() {
         let root = Path::new(r"D:\Apps\AutoScape\resources");
-        assert_eq!(fixture_root(root), PathBuf::from(r"D:\Apps\AutoScape\resources\ase-m0\fixtures"));
-        assert_eq!(todo_project(root), PathBuf::from(r"D:\Apps\AutoScape\resources\ui\013-todo"));
+        assert_eq!(fixture_root(root), root.join("ase-m0").join("fixtures"));
+        assert_eq!(todo_project(root), root.join("ui").join("013-todo"));
         assert!(version_text().starts_with("auto-scape "));
     }
 
@@ -139,7 +139,7 @@ mod tests {
         );
         assert_eq!(
             resolve_fixture_root_precedence(None, Some("   ".to_string()), Some(res)),
-            Some(PathBuf::from(r"D:\Apps\AutoScape\resources\ase-m0\fixtures"))
+            Some(res.join("ase-m0").join("fixtures"))
         );
         assert_eq!(resolve_fixture_root_precedence(None, None, None), None);
     }
