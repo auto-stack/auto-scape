@@ -3036,7 +3036,10 @@ fn parse_note_id_pair(raw: &serde_json::Value) -> (Option<i64>, Option<String>) 
         }
         (None, None)
     };
-    if let Some(v) = raw.get("note").and_then(|n| n.get("note_id")) {
+    if let Some(v) = raw
+        .get("note")
+        .and_then(|n| n.get("note_id").or_else(|| n.get("id")))
+    {
         let pair = extract_from(v);
         if pair.0.is_some() || pair.1.is_some() {
             return pair;

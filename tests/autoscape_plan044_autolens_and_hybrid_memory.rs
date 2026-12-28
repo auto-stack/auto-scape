@@ -41,7 +41,7 @@ fn spawn_mock_lens_notes_server() -> String {
                 let loc_kind = src.get("locator").and_then(|l| l.get("kind")).and_then(|x| x.as_str()).unwrap_or("");
                 if prod == "lens" && loc_kind == "region" && !att_path.is_empty() {
                     // Align with real auto-notes@4e3d47e nested receipt contract
-                    json!({"ok": true, "note": {"id": 99, "revision": 1}, "replayed": false})
+                    json!({"ok": true, "note": {"note_id": 99, "id": 99, "revision": 1}, "replayed": false})
                 } else {
                     json!({"ok": false, "err_code": "invalid_request", "err_detail": "expected lens region + attachment"})
                 }

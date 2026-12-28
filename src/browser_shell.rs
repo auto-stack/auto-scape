@@ -4057,6 +4057,9 @@ impl AutoscapeHost {
         } else {
             snap.url
         };
+        if crate::autolens::check_lens_privacy(&url, self.in_private).is_err() {
+            return crate::autolens::extract_lens_context("about:start", "Redacted", "");
+        }
         let title = if snap.title.trim().is_empty() {
             url.clone()
         } else {

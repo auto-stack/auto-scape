@@ -3,10 +3,10 @@
 //! Aligns with `auto-notes/docs/specs/notes/entry-and-knowledge-adapters.md` (`producer="lens"`)
 //! and AutoOS `acs.lens/1` (`PLAN-139`):
 //! - Deterministic structured extraction of headings, links, fenced code blocks, keywords & summary.
-//! - Pre-write privacy gate (blocks InPrivate & sensitive URLs BEFORE creating `<storage_dir>/lens/`
-//!   or writing any artifact).
+//! - Pre-write privacy gate (allowlisted schemes, percent-decoded host+path+query sensitive check,
+//!   InPrivate block BEFORE creating `<storage_dir>/lens/` or writing any artifact, redacted errors).
 //! - Explicit `artifact_kind = Some("derived_svg_card")` classification, XML 1.0 control-char
-//!   sanitization, atomic write & `0o600` Unix permissions.
+//!   sanitization, collision-free `create_new` atomic write & `0o600` Unix permissions.
 //! - Honest capability reporting (`live_ocr: false` when no external OCR/vision endpoint is configured).
 
 use crate::page_memory::tokenize_multilingual;
@@ -16,7 +16,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static LENS_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -28,7 +31,6 @@ fn now_ms() -> u64 {
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        // Strip XML 1.0 illegal control characters (keep TAB, LF, CR) and non-characters
         let code = c as u32;
         if (code < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
             || code == 0x7F
@@ -49,55 +51,88 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+fn percent_decode_ascii(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Returns `true` if `url` is a sensitive/restricted URL that must NOT be persisted to disk
-/// or exported by AutoLens (`file://`, `about:`, `chrome://`, `edge://`, `data:`, `javascript:`,
-/// `blob:`, `view-source:`, embedded credentials `user:pass@host`, or auth/banking endpoints).
+/// or exported by AutoLens.
+///
+/// Uses an explicit scheme allowlist (`http://`, `https://`, `app://`, plus exact `about:start`),
+/// rejects ASCII control characters and embedded credentials (`user:pass@host`), percent-decodes
+/// host+path+query, and blocks sensitive auth/banking/secret markers aligned with `page_memory.rs`.
 pub fn is_sensitive_lens_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
         return true;
     }
     let lower = trimmed.to_ascii_lowercase();
-    for bad_scheme in [
-        "file:",
-        "chrome:",
-        "edge:",
-        "data:",
-        "javascript:",
-        "blob:",
-        "view-source:",
-    ] {
-        if lower.starts_with(bad_scheme) {
-            return true;
-        }
+    if lower == "about:start" {
+        return false;
     }
-    if lower.starts_with("about:") && lower != "about:start" {
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("app://") {
+        r
+    } else {
+        // Explicit scheme allowlist: rejects file:, about:*, chrome:, chrome-extension:, edge:,
+        // devtools:, data:, javascript:, blob:, view-source:, mailto:, ftp:, ws:, wss:, filesystem:, etc.
+        return true;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
         return true;
     }
-    // Check embedded userinfo credentials (e.g. https://user:pass@host/...)
-    if let Some((_, rest)) = lower.split_once("://") {
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
+
+    // Percent-decode host + path + query + fragment (twice to catch double-encoding)
+    let decoded_once = percent_decode_ascii(rest).to_ascii_lowercase();
+    let decoded = percent_decode_ascii(&decoded_once).to_ascii_lowercase();
+    if decoded.chars().any(|c| c.is_control()) {
+        return true;
+    }
+
+    for marker in [
+        "login",
+        "signin",
+        "sign-in",
+        "oauth",
+        "auth",
+        "password",
+        "passwd",
+        "vault",
+        "bank",
+        "checkout",
+        "payment",
+        "billing",
+        "token=",
+        "access_token",
+        "secret",
+        "credential",
+        "2fa",
+        "mfa",
+        "session=",
+    ] {
+        if decoded.contains(marker) {
             return true;
-        }
-        let path_part = rest
-            .find('/')
-            .map(|i| &rest[i..])
-            .unwrap_or("");
-        for sensitive_seg in [
-            "/login",
-            "/signin",
-            "/sign-in",
-            "/oauth",
-            "/auth",
-            "/password",
-            "/vault",
-            "/bank",
-            "/checkout",
-        ] {
-            if path_part.contains(sensitive_seg) {
-                return true;
-            }
         }
     }
     false
@@ -105,12 +140,13 @@ pub fn is_sensitive_lens_url(url: &str) -> bool {
 
 /// Enforces AutoLens pre-write privacy gate (ACS-21A / ACS-LENS-NOTES).
 /// Must run BEFORE creating `<storage_dir>/lens/` or writing any file.
+/// Intentionally omits the raw URL from error strings so credentials/query tokens never leak into logs.
 pub fn check_lens_privacy(url: &str, in_private: bool) -> Result<(), String> {
     if in_private {
         return Err("lens capture blocked: in_private browsing mode".into());
     }
     if is_sensitive_lens_url(url) {
-        return Err(format!("lens capture blocked: sensitive url rejected ({})", url.trim()));
+        return Err("lens capture blocked: sensitive or disallowed url rejected".into());
     }
     Ok(())
 }
@@ -220,7 +256,6 @@ pub fn extract_lens_context(url: &str, title: &str, body: &str) -> LensContextSn
                 continue;
             }
         }
-        // Extract markdown links `[label](target)`.
         let mut cursor = trimmed;
         while let Some(open) = cursor.find('[') {
             let after_open = &cursor[open + 1..];
@@ -243,7 +278,6 @@ pub fn extract_lens_context(url: &str, title: &str, body: &str) -> LensContextSn
         }
     }
 
-    // Extract top bilingual keywords by term frequency (skip single CJK/short noise where better terms exist).
     let mut freq: BTreeMap<String, usize> = BTreeMap::new();
     for tok in tokenize_multilingual(&format!("{title} {}", plain_lines.join(" "))) {
         if tok.chars().count() >= 2 {
@@ -257,8 +291,9 @@ pub fn extract_lens_context(url: &str, title: &str, body: &str) -> LensContextSn
     let summary_raw = plain_lines.join(" ");
     let summary: String = summary_raw.chars().take(240).collect();
     let ts = now_ms();
+    let seq = LENS_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
     let source_hash = sha256_hex(body.as_bytes());
-    let capture_id = format!("lens-{ts}-{}", &source_hash[..8]);
+    let capture_id = format!("lens-{ts}-{seq}-{}", &source_hash[..8]);
 
     LensContextSnapshot {
         capture_id,
@@ -343,11 +378,17 @@ pub fn capture_lens_region_checked(
         note_y = (h - 18).max(110),
     );
 
-    // Atomic write with 0o600 permissions on Unix
-    let tmp_path = lens_dir.join(format!(".{}.{}.tmp", snap.capture_id, std::process::id()));
-    {
+    // Collision-free atomic write (`create_new` avoids symlink following & same-ms races) with 0o600 permissions
+    let tmp_seq = LENS_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = lens_dir.join(format!(
+        ".{}.{}.{}.tmp",
+        snap.capture_id,
+        std::process::id(),
+        tmp_seq
+    ));
+    let write_res: Result<(), String> = (|| {
         let mut opts = OpenOptions::new();
-        opts.create(true).truncate(true).write(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -362,8 +403,14 @@ pub fn capture_lens_region_checked(
         }
         f.write_all(svg.as_bytes()).map_err(|e| format!("write lens svg: {e}"))?;
         f.sync_all().map_err(|e| format!("sync lens svg: {e}"))?;
+        drop(f);
+        fs::rename(&tmp_path, &svg_path).map_err(|e| format!("rename lens svg: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    fs::rename(&tmp_path, &svg_path).map_err(|e| format!("rename lens svg: {e}"))?;
 
     snap.region = Some(region);
     snap.artifact_path = Some(svg_path);
@@ -377,6 +424,7 @@ pub fn build_lens_notes_payload(
     snap: &LensContextSnapshot,
     note_text: &str,
 ) -> Result<(NotesFpSourceSnapshot, String, String), String> {
+    check_lens_privacy(&snap.url, false)?;
     let region = snap
         .region
         .as_ref()

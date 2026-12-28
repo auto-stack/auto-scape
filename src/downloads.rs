@@ -455,12 +455,65 @@ pub enum CallError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnknownTimeoutDecision {
-    /// Service already wrote a regular file at `target_path`; cancel browser transfer to prevent duplicate rename.
+    /// Service already wrote a fresh, non-empty regular file at `target_path`; cancel browser transfer.
     CancelBrowserTargetExists,
-    /// Final `/api/list` probe confirmed an active/completed service task owns `target_path`; cancel browser transfer.
-    CancelBrowserTaskConfirmed(String),
-    /// Neither target file nor active/completed service task was observed; safe to fall back to browser download.
+    /// Final `/api/list` probe confirmed an active/fresh-completed service task owns `target_path`; cancel browser transfer.
+    CancelBrowserTaskConfirmed(Task),
+    /// Neither fresh target file nor active/fresh service task was observed; safe to fall back to browser download.
     ReleaseToBrowser,
+}
+
+fn canonicalize_target_for_match(raw_path: &Path) -> String {
+    let raw_str = raw_path.to_string_lossy();
+    let stripped = raw_str
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw_str.strip_prefix("//?/"))
+        .unwrap_or(&raw_str);
+    let p = Path::new(stripped);
+    let resolved = if let Ok(c) = std::fs::canonicalize(p) {
+        c
+    } else if let (Some(parent), Some(fname)) = (p.parent(), p.file_name()) {
+        let base = if parent.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            std::fs::canonicalize(parent).unwrap_or_else(|_| {
+                if parent.is_relative() {
+                    std::env::current_dir()
+                        .map(|cwd| cwd.join(parent))
+                        .unwrap_or_else(|_| parent.to_path_buf())
+                } else {
+                    parent.to_path_buf()
+                }
+            })
+        };
+        base.join(fname)
+    } else {
+        p.to_path_buf()
+    };
+    let s = resolved.to_string_lossy().replace('\\', "/");
+    let stripped_res = s.strip_prefix("//?/").unwrap_or(&s);
+    // Collapse redundant slashes
+    let mut collapsed = String::with_capacity(stripped_res.len());
+    let mut prev_slash = false;
+    for ch in stripped_res.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+    #[cfg(windows)]
+    {
+        collapsed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        collapsed
+    }
 }
 
 fn normalized_target_match(managed_target: &str, target_path: &Path) -> bool {
@@ -471,44 +524,82 @@ fn normalized_target_match(managed_target: &str, target_path: &Path) -> bool {
     if mt == target_path {
         return true;
     }
-    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(mt), std::fs::canonicalize(target_path)) {
-        if a == b {
-            return true;
-        }
+    canonicalize_target_for_match(mt) == canonicalize_target_for_match(target_path)
+}
+
+/// Fast, non-blocking local check: returns `true` iff `target_path` is a non-symlink regular file
+/// with `len > 0` whose mtime is at or after `started_at_secs` (preventing 0-byte placeholders
+/// or stale files from an earlier download from falsely cancelling today's transfer).
+pub fn local_target_freshly_landed(target_path: &Path, started_at_secs: i64) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(target_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return false;
     }
-    // Case-insensitive match on Windows paths / normalized separators
-    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-    norm(mt) == norm(target_path)
+    if started_at_secs <= 0 {
+        return true;
+    }
+    match meta.modified() {
+        Ok(mtime) => {
+            let mtime_secs = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            // Allow 2s filesystem timestamp granularity skew
+            mtime_secs + 2 >= started_at_secs
+        }
+        Err(_) => false,
+    }
 }
 
 /// Decides how to handle a `submit_unknown` timeout (`RESOLVE_LIMIT_MS` elapsed) before
 /// releasing a download back to the browser (`ACS-DOWNLOADS-UNKNOWN-FALLBACK-DUP`).
 ///
-/// Prevents WebView2 from auto-renaming to `file (1).bin` when `downloads-service`
-/// already landed or owns `target_path`.
-pub fn decide_unknown_timeout_fallback(
+/// Safe to execute off the UI thread inside a background worker.
+pub fn decide_unknown_timeout_fallback_since(
     target_path: &Path,
     client: &Client,
+    started_at_secs: i64,
 ) -> UnknownTimeoutDecision {
-    // 1. Check whether the service already landed a regular non-symlink file at `target_path`.
-    if let Ok(meta) = std::fs::symlink_metadata(target_path) {
-        if meta.file_type().is_file() {
-            return UnknownTimeoutDecision::CancelBrowserTargetExists;
-        }
+    // 1. Fresh, non-empty regular file already landed on disk?
+    if local_target_freshly_landed(target_path, started_at_secs) {
+        return UnknownTimeoutDecision::CancelBrowserTargetExists;
     }
-    // 2. Final probe of `/api/list` to catch an in-progress or just-completed task before releasing.
+    // 2. Final probe of `/api/list` covering all active states (matching Task::in_progress)
+    //    plus freshly completed tasks (`updated_at >= started_at_secs`).
     if let Ok(tasks) = client.list() {
         for task in tasks {
-            let owned_state = matches!(
+            if !normalized_target_match(&task.managed_target, target_path) {
+                continue;
+            }
+            let is_active = matches!(
                 task.state.as_str(),
-                "queued" | "running" | "paused" | "completed" | "finished" | "done"
+                "queued"
+                    | "resolving"
+                    | "running"
+                    | "verifying"
+                    | "paused"
+                    | "awaiting_selection"
             );
-            if owned_state && normalized_target_match(&task.managed_target, target_path) {
-                return UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task.task_id);
+            let is_fresh_completed = matches!(
+                task.state.as_str(),
+                "completed" | "finished" | "done"
+            ) && (started_at_secs <= 0 || task.updated_at + 2 >= started_at_secs);
+            if is_active || is_fresh_completed {
+                return UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task);
             }
         }
     }
     UnknownTimeoutDecision::ReleaseToBrowser
+}
+
+/// Convenience wrapper for callers without an explicit start timestamp (uses `0` = accept any fresh task/file).
+pub fn decide_unknown_timeout_fallback(
+    target_path: &Path,
+    client: &Client,
+) -> UnknownTimeoutDecision {
+    decide_unknown_timeout_fallback_since(target_path, client, 0)
 }
 
 pub struct Client {
@@ -1354,6 +1445,8 @@ pub mod platform {
         Submitting,
         /// The submit answer was lost: the same `request_id` is sent again.
         Resolving,
+        /// Deadline expired; probing `/api/list` off the UI thread before deciding to cancel or release.
+        ProbingTimeout,
         /// The service owns the task; the browser is being seen to stop.
         Cancelling,
         /// Handed back to the browser: kept until its download reaches a final state,
@@ -1375,10 +1468,13 @@ pub mod platform {
         deferral: ICoreWebView2Deferral,
         phase: Phase,
         phase_since: Instant,
+        /// Unix timestamp (seconds) when this download candidate started, for freshness checks.
+        started_at_secs: i64,
         /// Set when a submit answer is first lost: resolving ends at this instant.
         resolve_deadline: Option<Instant>,
         task_id: Option<String>,
         worker: Option<Worker<Task>>,
+        timeout_probe: Option<Arc<Mutex<Option<UnknownTimeoutDecision>>>>,
     }
 
     /// A document request the page made just now, with the context it carried.
@@ -1739,64 +1835,115 @@ pub mod platform {
                 }
             }
             Phase::Submitting | Phase::Resolving => {
+                // Check whether a submit answer already arrived BEFORE enforcing resolve_deadline.
+                if let Some(result) = take_result(candidate) {
+                    match result {
+                        Ok(task) => {
+                            candidate.task_id = Some(task.task_id.clone());
+                            state.last_task = Some(task.task_id.clone());
+                            let pending = state.pending_control.take();
+                            record(state, candidate, "submitted", None);
+                            show_task(state, task);
+                            if let Some(action) = pending {
+                                start_control(
+                                    state,
+                                    &candidate.task_id.clone().unwrap_or_default(),
+                                    &action,
+                                );
+                            }
+                            unsafe {
+                                let _ = candidate.op.Cancel();
+                            }
+                            candidate.worker = None;
+                            candidate.resolve_deadline = None;
+                            candidate.phase = Phase::Cancelling;
+                            candidate.phase_since = now;
+                        }
+                        Err(CallError::Refused(code)) => {
+                            candidate.worker = None;
+                            release(state, candidate, &format!("refused:{code}"));
+                        }
+                        Err(CallError::Unknown(_)) => {
+                            candidate.resolve_deadline.get_or_insert_with(|| {
+                                now + std::time::Duration::from_millis(RESOLVE_LIMIT_MS)
+                            });
+                            let (id, url, target, headers) = submit_parts(state, candidate);
+                            candidate.worker = Some(spawn_worker(client, move |client| {
+                                client.submit(&id, &url, &target, &headers)
+                            }));
+                            candidate.phase = Phase::Resolving;
+                            candidate.phase_since = now;
+                        }
+                    }
+                    return false;
+                }
                 if candidate.phase == Phase::Resolving
                     && candidate
                         .resolve_deadline
                         .is_some_and(|deadline| now >= deadline)
                 {
                     let target_path = state.config.target_for(&candidate.file_name);
-                    match decide_unknown_timeout_fallback(&target_path, &client) {
-                        UnknownTimeoutDecision::CancelBrowserTargetExists => {
-                            record(
-                                state,
-                                candidate,
-                                "submit_unknown_target_exists",
-                                None,
-                            );
-                            unsafe {
-                                let _ = candidate.op.Cancel();
-                            }
-                            candidate.phase = Phase::Cancelling;
-                            candidate.phase_since = now;
-                            return false;
+                    // Fast non-blocking local file check first
+                    if local_target_freshly_landed(&target_path, candidate.started_at_secs) {
+                        record(state, candidate, "submit_unknown_target_exists", None);
+                        unsafe {
+                            let _ = candidate.op.Cancel();
                         }
-                        UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task_id) => {
-                            candidate.task_id = Some(task_id.clone());
-                            state.last_task = Some(task_id);
-                            record(
-                                state,
-                                candidate,
-                                "submit_unknown_confirmed_via_list",
-                                None,
-                            );
-                            unsafe {
-                                let _ = candidate.op.Cancel();
-                            }
-                            candidate.phase = Phase::Cancelling;
-                            candidate.phase_since = now;
-                            return false;
-                        }
-                        UnknownTimeoutDecision::ReleaseToBrowser => {
-                            record(
-                                state,
-                                candidate,
-                                "submit_unknown",
-                                Some("service_unreachable".to_owned()),
-                            );
-                            release(state, candidate, "service_unavailable");
-                            return true;
-                        }
+                        candidate.worker = None;
+                        candidate.resolve_deadline = None;
+                        candidate.phase = Phase::Cancelling;
+                        candidate.phase_since = now;
+                        return false;
                     }
+                    // Offload final `/api/list` probe to a background thread (never block UI thread!)
+                    let started_at = candidate.started_at_secs;
+                    let slot: Arc<Mutex<Option<UnknownTimeoutDecision>>> =
+                        Arc::new(Mutex::new(None));
+                    let sink = Arc::clone(&slot);
+                    let probe_client = Arc::clone(&client);
+                    std::thread::spawn(move || {
+                        let decision = decide_unknown_timeout_fallback_since(
+                            &target_path,
+                            &probe_client,
+                            started_at,
+                        );
+                        if let Ok(mut guard) = sink.lock() {
+                            *guard = Some(decision);
+                        }
+                    });
+                    candidate.worker = None;
+                    candidate.resolve_deadline = None;
+                    candidate.timeout_probe = Some(slot);
+                    candidate.phase = Phase::ProbingTimeout;
+                    candidate.phase_since = now;
+                    return false;
                 }
-                let Some(result) = take_result(candidate) else {
+                return false;
+            }
+            Phase::ProbingTimeout => {
+                let decision = candidate.timeout_probe.as_ref().and_then(|slot| {
+                    slot.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                });
+                let Some(decision) = decision else {
                     return false;
                 };
-                match result {
-                    Ok(task) => {
+                candidate.timeout_probe = None;
+                match decision {
+                    UnknownTimeoutDecision::CancelBrowserTargetExists => {
+                        record(state, candidate, "submit_unknown_target_exists", None);
+                        unsafe {
+                            let _ = candidate.op.Cancel();
+                        }
+                        candidate.phase = Phase::Cancelling;
+                        candidate.phase_since = now;
+                    }
+                    UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task) => {
                         candidate.task_id = Some(task.task_id.clone());
                         state.last_task = Some(task.task_id.clone());
                         let pending = state.pending_control.take();
-                        record(state, candidate, "submitted", None);
+                        record(state, candidate, "submit_unknown_confirmed_via_list", None);
                         show_task(state, task);
                         if let Some(action) = pending {
                             start_control(
@@ -1811,21 +1958,15 @@ pub mod platform {
                         candidate.phase = Phase::Cancelling;
                         candidate.phase_since = now;
                     }
-                    Err(CallError::Refused(code)) => {
-                        release(state, candidate, &format!("refused:{code}"));
-                    }
-                    Err(CallError::Unknown(_)) => {
-                        // The service may have created the task. The same
-                        // `request_id` is sent again until it answers either way.
-                        candidate.resolve_deadline.get_or_insert_with(|| {
-                            now + std::time::Duration::from_millis(RESOLVE_LIMIT_MS)
-                        });
-                        let (id, url, target, headers) = submit_parts(state, candidate);
-                        candidate.worker = Some(spawn_worker(client, move |client| {
-                            client.submit(&id, &url, &target, &headers)
-                        }));
-                        candidate.phase = Phase::Resolving;
-                        candidate.phase_since = now;
+                    UnknownTimeoutDecision::ReleaseToBrowser => {
+                        record(
+                            state,
+                            candidate,
+                            "submit_unknown",
+                            Some("service_unreachable".to_owned()),
+                        );
+                        release(state, candidate, "service_unavailable");
+                        return true;
                     }
                 }
             }
@@ -2070,6 +2211,10 @@ pub mod platform {
             }
             None => Vec::new(),
         };
+        let started_at_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let mut candidate = Candidate {
             id: mint_id(),
             tab_id,
@@ -2081,9 +2226,11 @@ pub mod platform {
             deferral,
             phase: Phase::Submitting,
             phase_since: now,
+            started_at_secs,
             resolve_deadline: None,
             task_id: None,
             worker: None,
+            timeout_probe: None,
         };
         state.journal.append(&JournalEntry {
             download_id: candidate.id.clone(),
