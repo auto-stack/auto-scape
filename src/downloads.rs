@@ -1858,24 +1858,29 @@ pub mod platform {
                             candidate.resolve_deadline = None;
                             candidate.phase = Phase::Cancelling;
                             candidate.phase_since = now;
+                            return false;
                         }
                         Err(CallError::Refused(code)) => {
                             candidate.worker = None;
                             release(state, candidate, &format!("refused:{code}"));
+                            return false;
                         }
                         Err(CallError::Unknown(_)) => {
-                            candidate.resolve_deadline.get_or_insert_with(|| {
+                            let deadline = *candidate.resolve_deadline.get_or_insert_with(|| {
                                 now + std::time::Duration::from_millis(RESOLVE_LIMIT_MS)
                             });
-                            let (id, url, target, headers) = submit_parts(state, candidate);
-                            candidate.worker = Some(spawn_worker(client, move |client| {
-                                client.submit(&id, &url, &target, &headers)
-                            }));
                             candidate.phase = Phase::Resolving;
-                            candidate.phase_since = now;
+                            if now < deadline {
+                                let (id, url, target, headers) = submit_parts(state, candidate);
+                                candidate.worker = Some(spawn_worker(client, move |client| {
+                                    client.submit(&id, &url, &target, &headers)
+                                }));
+                                candidate.phase_since = now;
+                                return false;
+                            }
+                            // Deadline already reached on fast-failing Err(Unknown): fall through to timeout probe!
                         }
                     }
-                    return false;
                 }
                 if candidate.phase == Phase::Resolving
                     && candidate
