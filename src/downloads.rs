@@ -453,6 +453,64 @@ pub enum CallError {
     Refused(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnknownTimeoutDecision {
+    /// Service already wrote a regular file at `target_path`; cancel browser transfer to prevent duplicate rename.
+    CancelBrowserTargetExists,
+    /// Final `/api/list` probe confirmed an active/completed service task owns `target_path`; cancel browser transfer.
+    CancelBrowserTaskConfirmed(String),
+    /// Neither target file nor active/completed service task was observed; safe to fall back to browser download.
+    ReleaseToBrowser,
+}
+
+fn normalized_target_match(managed_target: &str, target_path: &Path) -> bool {
+    if managed_target.trim().is_empty() {
+        return false;
+    }
+    let mt = Path::new(managed_target);
+    if mt == target_path {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(mt), std::fs::canonicalize(target_path)) {
+        if a == b {
+            return true;
+        }
+    }
+    // Case-insensitive match on Windows paths / normalized separators
+    let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm(mt) == norm(target_path)
+}
+
+/// Decides how to handle a `submit_unknown` timeout (`RESOLVE_LIMIT_MS` elapsed) before
+/// releasing a download back to the browser (`ACS-DOWNLOADS-UNKNOWN-FALLBACK-DUP`).
+///
+/// Prevents WebView2 from auto-renaming to `file (1).bin` when `downloads-service`
+/// already landed or owns `target_path`.
+pub fn decide_unknown_timeout_fallback(
+    target_path: &Path,
+    client: &Client,
+) -> UnknownTimeoutDecision {
+    // 1. Check whether the service already landed a regular non-symlink file at `target_path`.
+    if let Ok(meta) = std::fs::symlink_metadata(target_path) {
+        if meta.file_type().is_file() {
+            return UnknownTimeoutDecision::CancelBrowserTargetExists;
+        }
+    }
+    // 2. Final probe of `/api/list` to catch an in-progress or just-completed task before releasing.
+    if let Ok(tasks) = client.list() {
+        for task in tasks {
+            let owned_state = matches!(
+                task.state.as_str(),
+                "queued" | "running" | "paused" | "completed" | "finished" | "done"
+            );
+            if owned_state && normalized_target_match(&task.managed_target, target_path) {
+                return UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task.task_id);
+            }
+        }
+    }
+    UnknownTimeoutDecision::ReleaseToBrowser
+}
+
 pub struct Client {
     daemon_url: String,
     cred: String,
@@ -1686,14 +1744,49 @@ pub mod platform {
                         .resolve_deadline
                         .is_some_and(|deadline| now >= deadline)
                 {
-                    record(
-                        state,
-                        candidate,
-                        "submit_unknown",
-                        Some("service_unreachable".to_owned()),
-                    );
-                    release(state, candidate, "service_unavailable");
-                    return true;
+                    let target_path = state.config.target_for(&candidate.file_name);
+                    match decide_unknown_timeout_fallback(&target_path, &client) {
+                        UnknownTimeoutDecision::CancelBrowserTargetExists => {
+                            record(
+                                state,
+                                candidate,
+                                "submit_unknown_target_exists",
+                                None,
+                            );
+                            unsafe {
+                                let _ = candidate.op.Cancel();
+                            }
+                            candidate.phase = Phase::Cancelling;
+                            candidate.phase_since = now;
+                            return false;
+                        }
+                        UnknownTimeoutDecision::CancelBrowserTaskConfirmed(task_id) => {
+                            candidate.task_id = Some(task_id.clone());
+                            state.last_task = Some(task_id);
+                            record(
+                                state,
+                                candidate,
+                                "submit_unknown_confirmed_via_list",
+                                None,
+                            );
+                            unsafe {
+                                let _ = candidate.op.Cancel();
+                            }
+                            candidate.phase = Phase::Cancelling;
+                            candidate.phase_since = now;
+                            return false;
+                        }
+                        UnknownTimeoutDecision::ReleaseToBrowser => {
+                            record(
+                                state,
+                                candidate,
+                                "submit_unknown",
+                                Some("service_unreachable".to_owned()),
+                            );
+                            release(state, candidate, "service_unavailable");
+                            return true;
+                        }
+                    }
                 }
                 let Some(result) = take_result(candidate) else {
                     return false;

@@ -1,15 +1,20 @@
-//! AutoLens Region & Structured Context Capture (PLAN-044, Design 35).
+//! AutoLens Region & Structured Context Capture (PLAN-044, Design 35, ACS-21A/C alignment).
 //!
-//! Aligns with `auto-notes/docs/specs/notes/entry-and-knowledge-adapters.md` (`producer="lens"`):
+//! Aligns with `auto-notes/docs/specs/notes/entry-and-knowledge-adapters.md` (`producer="lens"`)
+//! and AutoOS `acs.lens/1` (`PLAN-139`):
 //! - Deterministic structured extraction of headings, links, fenced code blocks, keywords & summary.
-//! - Region snapshot SVG rendering under `<storage_dir>/lens/<capture_id>.svg` with real SHA-256 `source_hash`.
+//! - Pre-write privacy gate (blocks InPrivate & sensitive URLs BEFORE creating `<storage_dir>/lens/`
+//!   or writing any artifact).
+//! - Explicit `artifact_kind = Some("derived_svg_card")` classification, XML 1.0 control-char
+//!   sanitization, atomic write & `0o600` Unix permissions.
 //! - Honest capability reporting (`live_ocr: false` when no external OCR/vision endpoint is configured).
 
 use crate::page_memory::tokenize_multilingual;
 use crate::web_clipper::{sha256_hex, validate_frozen_source, NotesFpSourceSnapshot, NotesSourceLocator};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,10 +26,93 @@ fn now_ms() -> u64 {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        // Strip XML 1.0 illegal control characters (keep TAB, LF, CR) and non-characters
+        let code = c as u32;
+        if (code < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+            || code == 0x7F
+            || code == 0xFFFE
+            || code == 0xFFFF
+        {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Returns `true` if `url` is a sensitive/restricted URL that must NOT be persisted to disk
+/// or exported by AutoLens (`file://`, `about:`, `chrome://`, `edge://`, `data:`, `javascript:`,
+/// `blob:`, `view-source:`, embedded credentials `user:pass@host`, or auth/banking endpoints).
+pub fn is_sensitive_lens_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for bad_scheme in [
+        "file:",
+        "chrome:",
+        "edge:",
+        "data:",
+        "javascript:",
+        "blob:",
+        "view-source:",
+    ] {
+        if lower.starts_with(bad_scheme) {
+            return true;
+        }
+    }
+    if lower.starts_with("about:") && lower != "about:start" {
+        return true;
+    }
+    // Check embedded userinfo credentials (e.g. https://user:pass@host/...)
+    if let Some((_, rest)) = lower.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+        let path_part = rest
+            .find('/')
+            .map(|i| &rest[i..])
+            .unwrap_or("");
+        for sensitive_seg in [
+            "/login",
+            "/signin",
+            "/sign-in",
+            "/oauth",
+            "/auth",
+            "/password",
+            "/vault",
+            "/bank",
+            "/checkout",
+        ] {
+            if path_part.contains(sensitive_seg) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Enforces AutoLens pre-write privacy gate (ACS-21A / ACS-LENS-NOTES).
+/// Must run BEFORE creating `<storage_dir>/lens/` or writing any file.
+pub fn check_lens_privacy(url: &str, in_private: bool) -> Result<(), String> {
+    if in_private {
+        return Err("lens capture blocked: in_private browsing mode".into());
+    }
+    if is_sensitive_lens_url(url) {
+        return Err(format!("lens capture blocked: sensitive url rejected ({})", url.trim()));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,6 +179,8 @@ pub struct LensContextSnapshot {
     pub summary: String,
     pub region: Option<LensRegion>,
     pub artifact_path: Option<PathBuf>,
+    #[serde(default)]
+    pub artifact_kind: Option<String>,
     pub capabilities: LensCapabilityReport,
 }
 
@@ -183,6 +273,7 @@ pub fn extract_lens_context(url: &str, title: &str, body: &str) -> LensContextSn
         summary,
         region: None,
         artifact_path: None,
+        artifact_kind: None,
         capabilities: LensCapabilityReport::default(),
     }
 }
@@ -195,13 +286,38 @@ pub fn capture_lens_region(
     region: LensRegion,
     note: &str,
 ) -> Result<LensContextSnapshot, String> {
-    if region.width <= 0.0 || region.height <= 0.0 {
-        return Err("lens region width and height must be positive".into());
+    capture_lens_region_checked(storage_dir, url, title, body, region, note, false)
+}
+
+pub fn capture_lens_region_checked(
+    storage_dir: &Path,
+    url: &str,
+    title: &str,
+    body: &str,
+    region: LensRegion,
+    note: &str,
+    in_private: bool,
+) -> Result<LensContextSnapshot, String> {
+    // Pre-write privacy gate MUST execute BEFORE any directory creation or file write!
+    check_lens_privacy(url, in_private)?;
+
+    if region.width <= 0.0 || region.height <= 0.0 || !region.width.is_finite() || !region.height.is_finite() {
+        return Err("lens region width and height must be positive finite numbers".into());
     }
-    let mut snap = extract_lens_context(url, title, body);
+    if storage_dir.is_symlink() {
+        return Err("lens storage_dir must not be a symlink".into());
+    }
     let lens_dir = storage_dir.join("lens");
+    if lens_dir.is_symlink() {
+        return Err("lens directory must not be a symlink".into());
+    }
+
+    let mut snap = extract_lens_context(url, title, body);
     fs::create_dir_all(&lens_dir).map_err(|e| format!("create lens dir: {e}"))?;
     let svg_path = lens_dir.join(format!("{}.svg", snap.capture_id));
+    if svg_path.is_symlink() {
+        return Err("lens svg destination must not be a symlink".into());
+    }
 
     let w = region.width.round().max(120.0) as i32;
     let h = region.height.round().max(80.0) as i32;
@@ -226,9 +342,32 @@ pub fn capture_lens_region(
         cs = xml_escape(&region.coord_system),
         note_y = (h - 18).max(110),
     );
-    fs::write(&svg_path, svg.as_bytes()).map_err(|e| format!("write lens svg: {e}"))?;
+
+    // Atomic write with 0o600 permissions on Unix
+    let tmp_path = lens_dir.join(format!(".{}.{}.tmp", snap.capture_id, std::process::id()));
+    {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| format!("open tmp lens svg: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod lens svg: {e}"))?;
+        }
+        f.write_all(svg.as_bytes()).map_err(|e| format!("write lens svg: {e}"))?;
+        f.sync_all().map_err(|e| format!("sync lens svg: {e}"))?;
+    }
+    fs::rename(&tmp_path, &svg_path).map_err(|e| format!("rename lens svg: {e}"))?;
+
     snap.region = Some(region);
     snap.artifact_path = Some(svg_path);
+    snap.artifact_kind = Some("derived_svg_card".into());
     Ok(snap)
 }
 
@@ -279,7 +418,8 @@ pub fn build_lens_notes_payload(
     let attach_path = artifact.to_string_lossy().to_string();
     let attach_name = artifact
         .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| format!("{}.svg", snap.capture_id));
+        .and_then(|n| n.to_str())
+        .unwrap_or("lens-region.svg")
+        .to_string();
     Ok((src, attach_path, attach_name))
 }

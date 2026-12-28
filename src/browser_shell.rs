@@ -4083,13 +4083,14 @@ impl AutoscapeHost {
             page.title
         };
         let storage_root = self.store.root().to_path_buf();
-        let snap = crate::autolens::capture_lens_region(
+        let snap = crate::autolens::capture_lens_region_checked(
             &storage_root,
             &url,
             &title,
             &page.compact_text,
             region,
             note,
+            self.in_private,
         )?;
         let idx_url = format!("{url}#{}", snap.capture_id);
         let _ = self.page_memory.index_typed_document(
