@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [string] $MirrorRoot,
-    [switch] $CheckOnly
+    [switch] $CheckOnly,
+    [string] $OmegaRoot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -71,4 +72,34 @@ foreach ($pin in $pins.PSObject.Properties) {
         }
     }
     Write-Output "$name $actual"
+}
+
+# AutoGet's shared crate has not yet been published at a pinned Git revision.
+# Stage only these pinned inputs, with no checkout or build script from AutoGet.
+$omega = Join-Path $parent 'auto-get/crates/auto-omega'
+if ($MirrorRoot -and (Test-Path -LiteralPath (Join-Path $MirrorRoot 'auto-get/crates/auto-omega'))) {
+    $OmegaRoot = Join-Path $MirrorRoot 'auto-get/crates/auto-omega'
+}
+$omegaPins = @{
+    'Cargo.toml' = '738897EAB34DBBB3BBC481F8CF171D2CBEDAEEDDCC5E6D723BB41E77CDF74647'
+    'src/lib.rs' = '8BAF1B55F7F0ADD1AE6186CE6716F6B3C7E36B18707E7B8F47E599D71927E189'
+    'src/proxy.rs' = '2907339FE7195E7379545BC3EF684437DB2A18EACF17BF9EBBFF4051EC169F7C'
+}
+if (Test-Path -LiteralPath (Join-Path $omega 'build.rs')) {
+    throw "Unexpected build script in $omega."
+}
+foreach ($part in $omegaPins.Keys) {
+    $file = Join-Path $omega $part
+    if (-not (Test-Path -LiteralPath $file)) {
+        if ($CheckOnly -or -not $OmegaRoot) { throw "Missing $file. Supply the AutoGet sibling or -OmegaRoot." }
+        $source = Join-Path $OmegaRoot $part
+        if ((Get-FileHash -LiteralPath $source).Hash -ne $omegaPins[$part]) {
+            throw "Unpinned AutoGet input at $source."
+        }
+        New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
+        [System.IO.File]::Copy($source, $file, $false)
+    }
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $omegaPins[$part]) {
+        throw "Unpinned AutoGet input at $file."
+    }
 }

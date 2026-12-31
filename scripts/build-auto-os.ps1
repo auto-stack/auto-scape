@@ -37,7 +37,7 @@ if ((Invoke-Git -C $buildApp rev-parse HEAD) -ne $revision -or
     throw "The build checkout at $buildApp must be clean and at $revision."
 }
 
-$setupArgs = @{}
+$setupArgs = @{ OmegaRoot = Join-Path (Split-Path -Parent $app) 'auto-get/crates/auto-omega' }
 if ($MirrorRoot) {
     $setupArgs.MirrorRoot = (Resolve-Path -LiteralPath $MirrorRoot).Path
 }

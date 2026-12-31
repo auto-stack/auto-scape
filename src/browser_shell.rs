@@ -1228,8 +1228,31 @@ impl AutoscapeHost {
         let search_store = crate::daily_browsing::SearchEngineStore::new(config_root.clone());
         let search_engine = search_store.load();
         let zoom = crate::daily_browsing::ZoomManager::load(config_root.clone());
-        let mut proxy_manager = crate::proxy_manager::ProxyManager::open(config_root.clone());
-        let zero_omega = crate::zero_omega::OmegaStore::open(config_root.clone());
+        // Only the main profile shares Omega. Explicit test roots, private windows
+        // and headless contexts must never change another profile's proxy settings.
+        let proxy_root = if autoscape_config_root().as_ref() == Some(&config_root) {
+            auto_omega::config_root().unwrap_or_else(|| config_root.clone())
+        } else {
+            config_root.clone()
+        };
+        let mut proxy_manager = crate::proxy_manager::ProxyManager::open(proxy_root.clone());
+        let zero_omega = match auto_omega::OmegaStore::try_open(proxy_root.clone()) {
+            Ok(Some(store)) => {
+                if let Err(err) = crate::zero_omega::refresh_browser_policy(
+                    &mut proxy_manager,
+                    &store,
+                    proxy_root.join("proxy.json").exists(),
+                ) {
+                    errors.push(format!("zero_omega: {err}"));
+                }
+                store
+            }
+            Ok(None) => auto_omega::OmegaStore::new(proxy_root),
+            Err(err) => {
+                errors.push(format!("zero_omega: {err}"));
+                auto_omega::OmegaStore::new(proxy_root)
+            }
+        };
         if let Some(err) = proxy_manager.load_error.take() {
             errors.push(format!("proxy_manager: {err}"));
         }
@@ -4988,16 +5011,11 @@ impl AutoscapeHost {
     }
 
     fn reapply_zero_omega_if_active(&mut self) {
+        if !self.proxy_manager.is_enabled() {
+            return;
+        }
         let active = self.zero_omega.active_profile().to_string();
-        let owned_by_omega = self.proxy_manager.owner()
-            == &crate::proxy_manager::ProxyPolicyOwner::ApePlugin(
-                crate::zero_omega::ZERO_OMEGA_PLUGIN_ID.into(),
-            );
-        let is_pac = matches!(
-            self.proxy_manager.active_policy(),
-            crate::proxy_manager::ProxyConfig::PacScript { .. }
-        );
-        if owned_by_omega || is_pac {
+        if crate::zero_omega::controls_policy(&self.proxy_manager) {
             let _ = self.zero_omega_activate_profile(&active);
         }
     }
@@ -5287,10 +5305,7 @@ impl AutoscapeHost {
         self.ape_host
             .revoke(plugin_id)
             .map_err(|e| e.to_string())?;
-        if self.proxy_manager.revert_if_owned_by(plugin_id) {
-            self.sync_proxy_to_host_and_webview();
-        }
-        Ok(())
+        self.revert_plugin_proxy(plugin_id)
     }
 
     /// PLAN-022：卸载 APE 插件，若当前代理策略由其持有则自动回退内建策略。
@@ -5298,8 +5313,20 @@ impl AutoscapeHost {
         self.ape_host
             .uninstall(plugin_id)
             .map_err(|e| e.to_string())?;
+        self.revert_plugin_proxy(plugin_id)
+    }
+
+    fn revert_plugin_proxy(&mut self, plugin_id: &str) -> Result<(), String> {
         if self.proxy_manager.revert_if_owned_by(plugin_id) {
             self.sync_proxy_to_host_and_webview();
+            if plugin_id == crate::zero_omega::ZERO_OMEGA_PLUGIN_ID {
+                // Revocation must not leave a plugin-selected proxy active for downloads.
+                let fallback = match self.proxy_manager.active_policy() {
+                    crate::proxy_manager::ProxyConfig::Direct => "direct",
+                    _ => "system",
+                };
+                self.zero_omega.set_active_profile(fallback)?;
+            }
         }
         Ok(())
     }
@@ -6280,19 +6307,25 @@ impl AutoscapeHost {
     }
 
     pub fn set_proxy_enabled(&mut self, enabled: bool) -> Result<u64, String> {
-        let rev = self.proxy_manager.set_enabled(enabled)?;
+        let previous = self.proxy_manager.is_enabled();
+        self.proxy_manager.set_enabled(enabled)?;
+        if let Err(err) = self.zero_omega.set_enabled(enabled) {
+            let _ = self.proxy_manager.set_enabled(previous);
+            return Err(err);
+        }
+        if enabled {
+            self.reapply_zero_omega_if_active();
+        }
         self.sync_proxy_to_host_and_webview();
         self.proxy_panel_error.clear();
         self.proxy_panel_status = self.proxy_manager.status_json().to_string();
-        Ok(rev)
+        Ok(self.proxy_manager.revision())
     }
 
     pub fn toggle_proxy_enabled(&mut self) -> Result<bool, String> {
-        let next = self.proxy_manager.toggle_enabled()?;
-        self.sync_proxy_to_host_and_webview();
-        self.proxy_panel_error.clear();
-        self.proxy_panel_status = self.proxy_manager.status_json().to_string();
-        Ok(next)
+        let enabled = !self.proxy_manager.is_enabled();
+        self.set_proxy_enabled(enabled)?;
+        Ok(enabled)
     }
 
     pub fn apply_builtin_proxy_mode(&mut self, mode: &str, host_port: &str) -> Result<u64, String> {
@@ -6411,7 +6444,7 @@ impl AutoscapeHost {
             Ok(rev) => {
                 if let Some((https_only, scheme, host, port)) = sync_omega_proxy {
                     let srv = crate::zero_omega::OmegaProxyServer { scheme, host, port };
-                    let _ = self.zero_omega.upsert_profile(
+                    self.zero_omega.upsert_profile(
                         crate::zero_omega::OmegaProfile::FixedProfile {
                             name: "proxy".into(),
                             color: "#3b82f6".into(),
@@ -6425,7 +6458,10 @@ impl AutoscapeHost {
                                 "<local>".into(),
                             ],
                         },
-                    );
+                    )?;
+                    self.zero_omega.set_active_profile("proxy")?;
+                } else {
+                    self.zero_omega.set_active_profile(&mode.trim().to_ascii_lowercase())?;
                 }
                 self.proxy_panel_error.clear();
                 self.proxy_panel_status = if let Some(notice) = auto_detected_notice {

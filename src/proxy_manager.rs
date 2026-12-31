@@ -23,9 +23,10 @@ pub const MAX_BYPASS_ENTRY_BYTES: usize = 128;
 pub const MAX_PAC_RULES: usize = 256;
 pub const MAX_PATTERN_BYTES: usize = 253;
 pub const MAX_PAC_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
-/// PLAN-054: Verified working default proxy combination (global SOCKS5 `127.0.0.1:10808`).
-pub const DEFAULT_PROXY_HOST: &str = "127.0.0.1";
-pub const DEFAULT_PROXY_PORT: u16 = 10808;
+pub use auto_omega::{
+    ProxyConfig, ProxyEndpoint, ProxyRule, ProxyScheme, ProxyTarget, DEFAULT_PROXY_HOST,
+    DEFAULT_PROXY_PORT,
+};
 pub const DEFAULT_PROXY_HOST_PORT: &str = "127.0.0.1:10808";
 
 pub fn default_proxy_config() -> ProxyConfig {
@@ -62,97 +63,6 @@ pub fn probe_local_proxy_protocol(host: &str, port: u16) -> Option<ProxyScheme> 
     let mut reply = [0u8; 2];
     stream.read_exact(&mut reply).ok()?;
     (reply[0] == 0x05).then_some(ProxyScheme::Socks5)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyScheme {
-    Http,
-    Https,
-    Socks4,
-    Socks5,
-}
-
-impl ProxyScheme {
-    pub fn cli_scheme(self) -> &'static str {
-        match self {
-            ProxyScheme::Http => "http",
-            ProxyScheme::Https => "https",
-            ProxyScheme::Socks4 => "socks4",
-            ProxyScheme::Socks5 => "socks5",
-        }
-    }
-
-    pub fn pac_keyword(self) -> &'static str {
-        match self {
-            ProxyScheme::Http => "PROXY",
-            ProxyScheme::Https => "HTTPS",
-            ProxyScheme::Socks4 => "SOCKS",
-            ProxyScheme::Socks5 => "SOCKS5",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyEndpoint {
-    pub scheme: ProxyScheme,
-    pub host: String,
-    pub port: u16,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ProxyTarget {
-    Direct,
-    Fixed(ProxyEndpoint),
-}
-
-impl ProxyTarget {
-    fn pac_directive(&self) -> String {
-        match self {
-            ProxyTarget::Direct => "DIRECT".to_string(),
-            ProxyTarget::Fixed(ep) => format!("{} {}:{}", ep.scheme.pac_keyword(), ep.host, ep.port),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProxyRule {
-    pub pattern: String,
-    pub target: ProxyTarget,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ProxyConfig {
-    Direct,
-    System,
-    Fixed {
-        endpoint: ProxyEndpoint,
-        #[serde(default)]
-        bypass_list: Vec<String>,
-    },
-    /// PLAN-050: per-protocol mapping (e.g. `https=socks5://127.0.0.1:1080;http=http://127.0.0.1:7890`).
-    ProtocolMap {
-        #[serde(default)]
-        http: Option<ProxyEndpoint>,
-        #[serde(default)]
-        https: Option<ProxyEndpoint>,
-        #[serde(default)]
-        fallback: Option<ProxyEndpoint>,
-        #[serde(default)]
-        bypass_list: Vec<String>,
-    },
-    AutoSwitch {
-        rules: Vec<ProxyRule>,
-        fallback: ProxyTarget,
-    },
-    /// PLAN-051: full custom PAC script (used by ZeroOmega Switch/RuleList/Pac profiles).
-    PacScript {
-        script: String,
-        #[serde(default)]
-        label: String,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

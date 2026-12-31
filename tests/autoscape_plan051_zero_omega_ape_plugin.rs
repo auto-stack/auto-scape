@@ -268,12 +268,51 @@ fn plan051_zero_omega_ape_plugin_sandbox_apply_and_revoke_revert() {
     let pac_resp = http_get_raw(&pac_url);
     assert!(pac_resp.contains("FindProxyForURL"), "unexpected PAC: {pac_resp}");
     assert!(pac_resp.contains("github.com"));
+    assert!(pac_resp.contains("githubusercontent.com"));
+    let read_shared = || auto_omega::OmegaStore::try_open(cfg.path().to_path_buf()).unwrap().unwrap();
+    let url = "https://release-assets.githubusercontent.com/example";
+    assert!(matches!(read_shared().route(url), Ok(auto_omega::OmegaRoute::Proxy(_))));
 
     // Revoking plugin automatically reverts to baseline Direct policy.
     host.revoke_ape_plugin(ZERO_OMEGA_PLUGIN_ID).unwrap();
     assert!(!host.zero_omega_plugin_installed());
     assert_eq!(host.proxy_manager().owner(), &ProxyPolicyOwner::Builtin);
     assert_eq!(host.proxy_manager().active_policy(), &ProxyConfig::Direct);
+    assert_eq!(read_shared().route(url).unwrap(), auto_omega::OmegaRoute::Direct);
+}
+
+#[test]
+fn shared_omega_profile_tracks_browser_and_downloads_after_restart() {
+    use auto_omega::{OmegaRoute, OmegaStore, ProxyEndpoint};
+    let fixture = resolve_fixture_root().expect("fixture root");
+    let cfg = TempDir::new().unwrap();
+    let root = || cfg.path().to_path_buf();
+    let route = |url| OmegaStore::try_open(root()).unwrap().unwrap().route(url).unwrap();
+    let github = "https://github.com/example";
+    let direct = "https://pacs.auto-lang.cn/index";
+    let mut store = OmegaStore::open(root());
+    store.set_active_profile("auto_switch").unwrap();
+    let mut host = AutoscapeHost::with_roots(fixture.clone(), root());
+    assert!(matches!(host.proxy_manager().active_policy(), ProxyConfig::PacScript { .. }));
+    host.apply_builtin_proxy_mode("socks5", "127.0.0.1:12345").unwrap();
+    let proxy = OmegaRoute::Proxy(ProxyEndpoint {
+        scheme: ProxyScheme::Socks5, host: "127.0.0.1".into(), port: 12345,
+    });
+    assert_eq!(route(direct), proxy);
+    host.zero_omega_activate_profile("auto_switch").unwrap();
+    assert_eq!(route(github), proxy);
+    assert_eq!(route(direct), OmegaRoute::Direct);
+    host.set_proxy_enabled(false).unwrap();
+    assert_eq!(route(github), OmegaRoute::Direct);
+    drop(host);
+    let mut host = AutoscapeHost::with_roots(fixture, root());
+    assert!(!host.proxy_enabled());
+    host.toggle_proxy_enabled().unwrap();
+    assert_eq!(route(github), proxy);
+    host.apply_builtin_proxy_mode("direct", "").unwrap();
+    assert_eq!(route(github), OmegaRoute::Direct);
+    host.apply_builtin_proxy_mode("system", "").unwrap();
+    assert_eq!(route(github), OmegaRoute::System);
 }
 
 #[test]

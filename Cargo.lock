@@ -1072,6 +1072,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-omega"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "auto-parser-core"
 version = "0.1.0"
 dependencies = [
@@ -1103,6 +1113,7 @@ dependencies = [
  "ase-m0",
  "auto-ape",
  "auto-host-runtime",
+ "auto-omega",
  "auto-ui-runtime",
  "base64 0.22.1",
  "dirs",

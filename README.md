@@ -12,9 +12,17 @@ cargo build --locked
 cargo run --locked
 ```
 
+Keep the matching AutoGet checkout alongside AutoScape. Both applications link the same `../auto-get/crates/auto-omega` crate. Until its Git revision is published, the setup script verifies the crate inputs by SHA-256 and accepts a local mirror with the same directory layout.
+
 Cargo uses the sibling repositories in [upstreams.json](upstreams.json), including AutoUI's Iced widget and GPU patches. The setup script verifies each exact commit and tracked working tree. It also checks the original Todo source and tutorial bytes, which must match the Gallery's registered digests. A local mirror can supply the same commits with `-MirrorRoot <parent-of-mirrors>`. This initial revision requires that mirror while the AutoLang, AutoUI and AutoWeb pins are awaiting publication. Keep the checked-out source siblings alongside the app for this source-build prototype. The binary can run from another current directory.
 
 The browser saves favorites in its user profile. `--config-home <dir>` or `AUTOSCAPE_HOME` isolates that profile. Todo uses in-memory state by default. Create an empty directory and launch with `--todo-data <absolute-dir>` to persist Todo there. Use the same directory on the next launch.
+
+## Shared proxy rules
+
+Choose **自动分流** in the ZeroOmega settings to share domain rules with AutoGet and Auto Store. The default rules for new profiles cover both `*.github.com` and `*.githubusercontent.com`, including redirects to release assets. Existing rules are kept unchanged. The downloader reads the active profile from `zero-omega.json` for each new transfer, so AutoScape does not need to be running. Use domain rules for downloads. Path-based URL conditions and custom PAC scripts require the browser.
+
+The default path is `~/.config/autoos/apps/autoscape/zero-omega.json`. Set `AUTO_OMEGA_HOME` to share a dedicated proxy directory across processes. It takes precedence over `AUTOSCAPE_HOME` for proxy settings only. Private windows and explicitly isolated browser profiles use their own directories.
 
 ## AutoOS application
 

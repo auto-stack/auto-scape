@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+auto-omega = { path = "../auto-get/crates/auto-omega" }
 auto-ui-runtime = { path = "../auto-ui/crates/auto-ui-runtime", features = ["ace-bridge"] }
 auto-host-runtime = { path = "../auto-lang/crates/auto-host-runtime" }
 auto-ape = { path = "../auto-lang/crates/auto-ape", features = ["av"] }

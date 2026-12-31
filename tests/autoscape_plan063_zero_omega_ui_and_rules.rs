@@ -126,7 +126,7 @@ fn plan063_domain_normalization_and_switch_rule_crud() {
         "proxy"
     );
     assert!(host.zero_omega_remove_switch_rule(0).unwrap());
-    assert_eq!(host.zero_omega().switch_rules("auto_switch").len(), 2);
+    assert_eq!(host.zero_omega().switch_rules("auto_switch").len(), 3);
 }
 
 #[test]
@@ -441,7 +441,7 @@ fn plan063_quick_popup_layout_and_full_settings_ui_flow() {
         &[AceStateValue::Int(0)],
     )
     .unwrap();
-    assert_eq!(host.zero_omega().switch_rules("auto_switch").len(), 2);
+    assert_eq!(host.zero_omega().switch_rules("auto_switch").len(), 3);
 
     // URL tester through UI messages.
     rt.dispatch_ui_event(
