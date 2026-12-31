@@ -6,18 +6,7 @@ version = 4
 name = "a2r-std"
 version = "0.1.0"
 dependencies = [
- "chrono",
- "futures",
- "getrandom 0.2.17",
- "redis",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "sysinfo",
- "tokio",
- "zip",
+ "auto-native-std",
 ]
 
 [[package]]
@@ -262,6 +251,8 @@ dependencies = [
  "ace-lowering",
  "ace-source-cte",
  "ace-source-query",
+ "ace-syntax-runtime",
+ "auto-api-contract",
  "auto-tool-execution",
  "base64 0.22.1",
  "blake3",
@@ -1000,16 +991,17 @@ dependencies = [
 name = "auto-host-runtime"
 version = "0.1.0"
 dependencies = [
- "a2r-std",
  "auto-ace-session",
  "auto-atom",
  "auto-bindgen",
  "auto-diagnostics",
  "auto-media-core",
+ "auto-native-std",
  "auto-terminal-core",
  "auto-text-core",
  "auto-val",
  "auto-web-contract",
+ "blake3",
  "cap-fs-ext",
  "cap-std",
  "dirs",
@@ -1027,6 +1019,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "windows-sys 0.61.2",
@@ -1072,6 +1065,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-native-std"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "getrandom 0.2.17",
+ "redis",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sysinfo",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "auto-omega"
 version = "0.1.0"
 dependencies = [
@@ -1106,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "auto-scape"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ace-av",
  "ace-core",
@@ -1133,10 +1144,10 @@ dependencies = [
 name = "auto-stdlib-assembly"
 version = "0.1.0"
 dependencies = [
- "a2r-std",
  "ace-semantics-contract",
  "auto-diagnostics",
  "auto-host-runtime",
+ "auto-native-std",
  "auto-val",
  "dirs",
  "miette",
@@ -1209,7 +1220,6 @@ dependencies = [
 name = "auto-ui-runtime"
 version = "0.2.0"
 dependencies = [
- "a2r-std",
  "accesskit",
  "accesskit_windows",
  "ace-a2x-core",
@@ -1228,10 +1238,12 @@ dependencies = [
  "auto-ace-config",
  "auto-ape",
  "auto-api-contract",
+ "auto-atom",
  "auto-diagnostics",
  "auto-host-runtime",
  "auto-lang-ace-host",
  "auto-media-core",
+ "auto-native-std",
  "auto-parser-core",
  "auto-terminal-core",
  "auto-text-core",
